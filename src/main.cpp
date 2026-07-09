@@ -2830,6 +2830,8 @@ private:
             }
             else
             {
+                if (HandleBrilliantWhyClick(static_cast<float>(x), static_cast<float>(y)))
+                    return 0;
                 if (HandleAnalysisLineClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
                 if (HandleQualityNavClick(static_cast<float>(x), static_cast<float>(y)))
@@ -7468,7 +7470,7 @@ private:
         }
     }
 
-    std::wstring FocusedBrilliantWhyText() const
+    int FocusedBrilliantHistoryIndex() const
     {
         int index = -1;
         if (IsViewingHistory())
@@ -7482,16 +7484,26 @@ private:
         }
 
         if (index < 0 || index >= static_cast<int>(history_.size()))
-            return L"";
+            return -1;
 
         const MoveRecord& record = history_[static_cast<size_t>(index)];
-        if (record.qualityKind != MoveQualityKind::Brilliant)
+        if (record.qualityKind != MoveQualityKind::Brilliant || record.brilliantWhyText.empty())
+            return -1;
+        return index;
+    }
+
+    std::wstring FocusedBrilliantWhyText() const
+    {
+        const int index = FocusedBrilliantHistoryIndex();
+        if (index < 0)
             return L"";
-        return record.brilliantWhyText;
+        return history_[static_cast<size_t>(index)].brilliantWhyText;
     }
 
     void DrawBrilliantWhyPanel()
     {
+        brilliantWhyMoveHits_.clear();
+
         if (brilliantWhyPanelHeight_ <= 0.0f || brilliantWhyPanelWidth_ <= 0.0f)
             return;
 
@@ -7501,8 +7513,8 @@ private:
 
         why = StripLeadingSeparatorForUi(why);
         std::wstring text = L"Why? " + why;
-        if (text.size() > 145)
-            text = text.substr(0, 142) + L"...";
+        if (text.size() > 170)
+            text = text.substr(0, 167) + L"...";
 
         D2D1_RECT_F panel = D2D1::RectF(
             brilliantWhyPanelLeft_,
@@ -7535,7 +7547,7 @@ private:
 
         ComPtr<IDWriteTextFormat> whyFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI",
+            L"Consolas",
             nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
@@ -7555,6 +7567,81 @@ private:
         const float textLeft = panel.left + 31.0f;
         D2D1_RECT_F textRect = D2D1::RectF(textLeft, panel.top + 1.0f, panel.right - 8.0f, panel.bottom - 1.0f);
         renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), whyFormat.Get(), textRect, whyTextBrush.Get());
+
+        const int focusedIndex = FocusedBrilliantHistoryIndex();
+        if (focusedIndex >= 0 && focusedIndex < static_cast<int>(history_.size()))
+        {
+            const MoveRecord& record = history_[static_cast<size_t>(focusedIndex)];
+            const float charW = 6.7f;
+            const float y = panel.top + 2.0f;
+            bool addedLineHits = false;
+
+            size_t linePos = 0;
+            while ((linePos = text.find(L"line ", linePos)) != std::wstring::npos)
+            {
+                const size_t segmentStart = linePos + 5;
+                size_t segmentEnd = text.find(L",", segmentStart);
+                if (segmentEnd == std::wstring::npos)
+                    segmentEnd = text.size();
+
+                const std::wstring segment = text.substr(segmentStart, segmentEnd - segmentStart);
+                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(segment));
+                if (!whyMoves.empty() && !record.uci.empty())
+                {
+                    std::string pv = record.uci;
+                    for (const std::string& move : whyMoves)
+                        pv += " " + move;
+
+                    size_t searchPos = segmentStart;
+                    for (size_t i = 0; i < whyMoves.size(); ++i)
+                    {
+                        const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
+                        const size_t tokenPos = text.find(wideMove, searchPos);
+                        if (tokenPos == std::wstring::npos || tokenPos >= segmentEnd)
+                            continue;
+                        searchPos = tokenPos + wideMove.size();
+
+                        const float left = textLeft + static_cast<float>(tokenPos) * charW;
+                        AnalysisLineMoveHit hit{};
+                        hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + static_cast<float>(wideMove.size()) * charW + 6.0f, panel.bottom + 2.0f);
+                        hit.pv = pv;
+                        hit.moveCount = static_cast<int>(i) + 2;
+                        brilliantWhyMoveHits_.push_back(hit);
+                        addedLineHits = true;
+                    }
+                }
+
+                linePos = segmentEnd;
+            }
+
+            if (!addedLineHits)
+            {
+                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(text));
+                if (!whyMoves.empty() && !record.uci.empty())
+                {
+                    std::string pv = record.uci;
+                    for (const std::string& move : whyMoves)
+                        pv += " " + move;
+
+                    size_t searchPos = 0;
+                    for (size_t i = 0; i < whyMoves.size(); ++i)
+                    {
+                        const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
+                        const size_t tokenPos = text.find(wideMove, searchPos);
+                        if (tokenPos == std::wstring::npos)
+                            continue;
+                        searchPos = tokenPos + wideMove.size();
+
+                        const float left = textLeft + static_cast<float>(tokenPos) * charW;
+                        AnalysisLineMoveHit hit{};
+                        hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + static_cast<float>(wideMove.size()) * charW + 6.0f, panel.bottom + 2.0f);
+                        hit.pv = pv;
+                        hit.moveCount = static_cast<int>(i) + 2;
+                        brilliantWhyMoveHits_.push_back(hit);
+                    }
+                }
+            }
+        }
     }
 
     void DrawAnalysisLinesPanel()
@@ -11597,6 +11684,45 @@ private:
         return true;
     }
 
+    static bool IsUciMoveTokenText(const std::string& token)
+    {
+        if (token.size() != 4 && token.size() != 5)
+            return false;
+        const auto fileOk = [](char ch) { return ch >= 'a' && ch <= 'h'; };
+        const auto rankOk = [](char ch) { return ch >= '1' && ch <= '8'; };
+        if (!fileOk(token[0]) || !rankOk(token[1]) || !fileOk(token[2]) || !rankOk(token[3]))
+            return false;
+        if (token.size() == 5)
+        {
+            const char promo = static_cast<char>(std::tolower(static_cast<unsigned char>(token[4])));
+            return promo == 'q' || promo == 'r' || promo == 'b' || promo == 'n';
+        }
+        return true;
+    }
+
+    static std::vector<std::string> ExtractUciMoveTokens(const std::string& text)
+    {
+        std::vector<std::string> moves;
+        std::string token;
+        const auto flushToken = [&]()
+            {
+                if (IsUciMoveTokenText(token))
+                    moves.push_back(token);
+                token.clear();
+            };
+
+        for (char ch : text)
+        {
+            const unsigned char uch = static_cast<unsigned char>(ch);
+            if (std::isalnum(uch))
+                token.push_back(static_cast<char>(std::tolower(uch)));
+            else
+                flushToken();
+        }
+        flushToken();
+        return moves;
+    }
+
     static std::vector<std::string> SplitUciPvMoves(const std::string& pv)
     {
         std::vector<std::string> moves;
@@ -11810,6 +11936,7 @@ private:
         const StockfishAnalysisResult& captureAnalysis,
         PieceColor mover,
         int materialBeforeOpponentCapture,
+        int minimumPlyForMaterialGoal = 0,
         std::wstring* outcomeNote = nullptr)
     {
         if (outcomeNote)
@@ -11833,12 +11960,35 @@ private:
         }
 
         bool queenCapturedByMover = false;
+        int firstMaterialGoalPly = 0;
+        int firstMaterialGoalGain = 0;
+        bool firstMaterialGoalWasQueen = false;
         std::vector<std::string> pvMoves;
         if (!captureAnalysis.lines.empty() && !captureAnalysis.lines[0].pv.empty())
             pvMoves = SplitUciPvMoves(captureAnalysis.lines[0].pv);
         else if (!captureAnalysis.bestMove.empty())
             pvMoves.push_back(captureAnalysis.bestMove);
 
+        auto rememberMaterialGoal = [&](int plyAfterSacrifice)
+            {
+                const int currentMaterial = ChesskitMaterialForMover(lineBoard, mover);
+                const int currentGain = currentMaterial - materialBeforeOpponentCapture;
+                const bool significant = currentGain >= 5;
+                const bool queenEnough = queenCapturedByMover && currentGain >= 2;
+                if (firstMaterialGoalPly == 0 && (significant || queenEnough))
+                {
+                    firstMaterialGoalPly = plyAfterSacrifice;
+                    firstMaterialGoalGain = currentGain;
+                    firstMaterialGoalWasQueen = queenEnough;
+                }
+            };
+
+        // afterCaptureFen is already one half-move after the sacrifice: the opponent
+        // has accepted the bait. Track this so non-check traps cannot be called
+        // Brilliant just because the bait exposed an already-pinned high-value piece.
+        rememberMaterialGoal(1);
+
+        int plyAfterSacrifice = 1;
         for (const std::string& move : pvMoves)
         {
             PieceColor capturingColor = PieceColor::None;
@@ -11850,6 +12000,8 @@ private:
             }
 
             ChesskitApplyUciMoveToBoard(lineBoard, move, lineEnPassant);
+            ++plyAfterSacrifice;
+            rememberMaterialGoal(plyAfterSacrifice);
         }
 
         const int finalMaterial = ChesskitMaterialForMover(lineBoard, mover);
@@ -11862,6 +12014,20 @@ private:
             if (outcomeNote)
                 *outcomeNote = L"mate in " + std::to_wstring(std::abs(captureAnalysis.whiteMate));
             return true;
+        }
+
+        if ((winsSignificantMaterial || winsQueenAndEnoughMaterial) &&
+            minimumPlyForMaterialGoal > 0 &&
+            firstMaterialGoalPly > 0 &&
+            firstMaterialGoalPly < minimumPlyForMaterialGoal)
+        {
+            if (outcomeNote)
+            {
+                *outcomeNote = firstMaterialGoalWasQueen
+                    ? (L"queen +" + std::to_wstring(firstMaterialGoalGain) + L" material too early at ply " + std::to_wstring(firstMaterialGoalPly))
+                    : (L"+" + std::to_wstring(firstMaterialGoalGain) + L" material too early at ply " + std::to_wstring(firstMaterialGoalPly));
+            }
+            return false;
         }
 
         if (winsSignificantMaterial)
@@ -11972,12 +12138,273 @@ private:
         return ChesskitPieceUnitValue(attacker.type);
     }
 
+    static bool ChesskitSliderCanAttackAlongDelta(PieceType type, int dr, int dc)
+    {
+        dr = (dr > 0) ? 1 : (dr < 0 ? -1 : 0);
+        dc = (dc > 0) ? 1 : (dc < 0 ? -1 : 0);
+        const bool diagonal = dr != 0 && dc != 0;
+        const bool orthogonal = (dr == 0) != (dc == 0);
+        if (type == PieceType::Queen)
+            return diagonal || orthogonal;
+        if (type == PieceType::Bishop)
+            return diagonal;
+        if (type == PieceType::Rook)
+            return orthogonal;
+        return false;
+    }
+
+    static bool ChesskitFindFirstPieceInDirection(const Board& board, Square origin, int dr, int dc, Square& outSquare, Piece& outPiece)
+    {
+        int row = origin.row + dr;
+        int col = origin.col + dc;
+        while (ChesskitSquareIsOnBoard(row, col))
+        {
+            const Piece piece = board[row][col];
+            if (piece.type != PieceType::None)
+            {
+                outSquare = Square{ row, col };
+                outPiece = piece;
+                return true;
+            }
+            row += dr;
+            col += dc;
+        }
+        outSquare = {};
+        outPiece = Piece{};
+        return false;
+    }
+
+    static bool ChesskitCaptureWouldUnpinHigherValuePiece(const Board& board, const std::string& captureUci, PieceColor mover, std::string* why = nullptr)
+    {
+        if (why)
+            why->clear();
+        if (captureUci.size() < 4)
+            return false;
+
+        const Square from = UciToSquare(captureUci, 0);
+        if (!from.valid())
+            return false;
+
+        const Piece pinned = board[from.row][from.col];
+        if (pinned.type == PieceType::None || pinned.color == mover)
+            return false;
+
+        const int pinnedValue = ChesskitPieceUnitValue(pinned.type);
+        if (pinnedValue <= 0)
+            return false;
+
+        static constexpr int dirs[8][2] = {
+            { -1, -1 }, { -1, 0 }, { -1, 1 },
+            { 0, -1 },             { 0, 1 },
+            { 1, -1 },  { 1, 0 },  { 1, 1 }
+        };
+
+        for (const auto& dir : dirs)
+        {
+            const int dr = dir[0];
+            const int dc = dir[1];
+
+            Square aSq{};
+            Piece aPiece{};
+            Square bSq{};
+            Piece bPiece{};
+            if (!ChesskitFindFirstPieceInDirection(board, from, dr, dc, aSq, aPiece))
+                continue;
+            if (!ChesskitFindFirstPieceInDirection(board, from, -dr, -dc, bSq, bPiece))
+                continue;
+
+            const auto checkPair = [&](Square sliderSq, Piece slider, Square victimSq, Piece victim) -> bool
+                {
+                    if (slider.color != mover || victim.color == mover)
+                        return false;
+                    if (!ChesskitSliderCanAttackAlongDelta(slider.type, from.row - sliderSq.row, from.col - sliderSq.col))
+                        return false;
+                    const int victimValue = ChesskitPieceUnitValue(victim.type);
+                    if (victimValue <= pinnedValue || victim.type == PieceType::King)
+                        return false;
+                    if (why)
+                    {
+                        std::ostringstream out;
+                        out << captureUci << " unpins " << ChesskitPieceTypeDebugName(victim.type)
+                            << " behind " << ChesskitPieceTypeDebugName(pinned.type);
+                        *why = out.str();
+                    }
+                    return true;
+                };
+
+            if (checkPair(aSq, aPiece, bSq, bPiece) || checkPair(bSq, bPiece, aSq, aPiece))
+                return true;
+        }
+
+        return false;
+    }
+
+    std::vector<std::string> ChesskitLegalUciMovesFromBoard(const Board& board, PieceColor turn, Square enPassant) const
+    {
+        std::vector<std::string> moves;
+        if (turn == PieceColor::None)
+            return moves;
+
+        const auto addIfLegal = [&](const std::string& uci)
+            {
+                if (uci.size() < 4)
+                    return;
+                Board after = board;
+                Square ep = enPassant;
+                ChesskitApplyUciMoveToBoard(after, uci, ep);
+                if (!IsKingInCheck(after, turn))
+                    moves.push_back(uci);
+            };
+
+        const auto addPromotionsOrMove = [&](Square from, Square to, Piece piece)
+            {
+                std::string base = SquareToUci(from) + SquareToUci(to);
+                const bool promotes = piece.type == PieceType::Pawn && (to.row == 0 || to.row == 7);
+                if (!promotes)
+                {
+                    addIfLegal(base);
+                    return;
+                }
+                for (char promo : { 'q', 'r', 'b', 'n' })
+                    addIfLegal(base + promo);
+            };
+
+        const auto canMoveTo = [&](int row, int col, PieceColor color) -> bool
+            {
+                if (!ChesskitSquareIsOnBoard(row, col))
+                    return false;
+                const Piece target = board[row][col];
+                return target.type == PieceType::None || (target.color != color && target.type != PieceType::King);
+            };
+
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Square from{ row, col };
+                const Piece piece = board[row][col];
+                if (piece.type == PieceType::None || piece.color != turn)
+                    continue;
+
+                if (piece.type == PieceType::Pawn)
+                {
+                    const int dir = turn == PieceColor::White ? -1 : 1;
+                    const int startRow = turn == PieceColor::White ? 6 : 1;
+                    const int oneRow = row + dir;
+                    if (ChesskitSquareIsOnBoard(oneRow, col) && board[oneRow][col].type == PieceType::None)
+                    {
+                        addPromotionsOrMove(from, Square{ oneRow, col }, piece);
+                        const int twoRow = row + dir * 2;
+                        if (row == startRow && ChesskitSquareIsOnBoard(twoRow, col) && board[twoRow][col].type == PieceType::None)
+                            addIfLegal(SquareToUci(from) + SquareToUci(Square{ twoRow, col }));
+                    }
+
+                    for (int dc : { -1, 1 })
+                    {
+                        const int targetRow = row + dir;
+                        const int targetCol = col + dc;
+                        if (!ChesskitSquareIsOnBoard(targetRow, targetCol))
+                            continue;
+                        const Square to{ targetRow, targetCol };
+                        const Piece target = board[targetRow][targetCol];
+                        if (target.type != PieceType::None && target.color != turn && target.type != PieceType::King)
+                            addPromotionsOrMove(from, to, piece);
+                        else if (enPassant.valid() && to == enPassant)
+                            addIfLegal(SquareToUci(from) + SquareToUci(to));
+                    }
+                    continue;
+                }
+
+                if (piece.type == PieceType::Knight)
+                {
+                    static constexpr int offsets[8][2] = {
+                        { -2, -1 }, { -2, 1 }, { -1, -2 }, { -1, 2 },
+                        { 1, -2 }, { 1, 2 }, { 2, -1 }, { 2, 1 }
+                    };
+                    for (const auto& offset : offsets)
+                    {
+                        const int tr = row + offset[0];
+                        const int tc = col + offset[1];
+                        if (canMoveTo(tr, tc, turn))
+                            addIfLegal(SquareToUci(from) + SquareToUci(Square{ tr, tc }));
+                    }
+                    continue;
+                }
+
+                if (piece.type == PieceType::King)
+                {
+                    for (int dr = -1; dr <= 1; ++dr)
+                    {
+                        for (int dc = -1; dc <= 1; ++dc)
+                        {
+                            if (dr == 0 && dc == 0)
+                                continue;
+                            const int tr = row + dr;
+                            const int tc = col + dc;
+                            if (canMoveTo(tr, tc, turn))
+                                addIfLegal(SquareToUci(from) + SquareToUci(Square{ tr, tc }));
+                        }
+                    }
+                    continue;
+                }
+
+                const int(*dirs)[2] = nullptr;
+                int dirCount = 0;
+                if (piece.type == PieceType::Bishop)
+                {
+                    dirs = bishopDirections_;
+                    dirCount = 4;
+                }
+                else if (piece.type == PieceType::Rook)
+                {
+                    dirs = rookDirections_;
+                    dirCount = 4;
+                }
+                else if (piece.type == PieceType::Queen)
+                {
+                    dirs = queenDirections_;
+                    dirCount = 8;
+                }
+
+                if (!dirs)
+                    continue;
+
+                for (int i = 0; i < dirCount; ++i)
+                {
+                    int tr = row + dirs[i][0];
+                    int tc = col + dirs[i][1];
+                    while (ChesskitSquareIsOnBoard(tr, tc))
+                    {
+                        const Piece target = board[tr][tc];
+                        if (target.type == PieceType::None)
+                        {
+                            addIfLegal(SquareToUci(from) + SquareToUci(Square{ tr, tc }));
+                        }
+                        else
+                        {
+                            if (target.color != turn && target.type != PieceType::King)
+                                addIfLegal(SquareToUci(from) + SquareToUci(Square{ tr, tc }));
+                            break;
+                        }
+                        tr += dirs[i][0];
+                        tc += dirs[i][1];
+                    }
+                }
+            }
+        }
+
+        std::sort(moves.begin(), moves.end());
+        moves.erase(std::unique(moves.begin(), moves.end()), moves.end());
+        return moves;
+    }
+
     static bool ChesskitAnalyzedDeclinedLowerValueCaptureHasBrilliantOutcome(
         const std::string& afterFen,
         const StockfishAnalysisResult& afterAnalysis,
         PieceColor mover,
         int materialBeforeInitialMove,
         const std::vector<std::string>& legalCaptureUcis,
+        int minimumPlyForMaterialGoal = 0,
         std::wstring* outcomeNote = nullptr,
         std::string* outDeclineMove = nullptr,
         std::string* outPv = nullptr)
@@ -12019,6 +12446,10 @@ private:
             pvMoves.push_back(firstMove);
 
         bool queenCapturedByMover = false;
+        int firstMaterialGoalPly = 0;
+        int firstMaterialGoalGain = 0;
+        bool firstMaterialGoalWasQueen = false;
+        int plyAfterSacrifice = 0;
         for (const std::string& move : pvMoves)
         {
             PieceColor capturingColor = PieceColor::None;
@@ -12030,6 +12461,18 @@ private:
             }
 
             ChesskitApplyUciMoveToBoard(lineBoard, move, lineEnPassant);
+            ++plyAfterSacrifice;
+
+            const int currentMaterial = ChesskitMaterialForMover(lineBoard, mover);
+            const int currentGain = currentMaterial - materialBeforeInitialMove;
+            const bool significant = currentGain >= 5;
+            const bool queenEnough = queenCapturedByMover && currentGain >= 2;
+            if (firstMaterialGoalPly == 0 && (significant || queenEnough))
+            {
+                firstMaterialGoalPly = plyAfterSacrifice;
+                firstMaterialGoalGain = currentGain;
+                firstMaterialGoalWasQueen = queenEnough;
+            }
         }
 
         const bool mateForMover =
@@ -12041,6 +12484,22 @@ private:
         const int materialGain = finalMaterial - materialBeforeInitialMove;
         const bool winsSignificantMaterial = materialGain >= 5;
         const bool winsQueenAndEnoughMaterial = queenCapturedByMover && materialGain >= 2;
+
+        if ((winsSignificantMaterial || winsQueenAndEnoughMaterial) &&
+            !mateForMover &&
+            minimumPlyForMaterialGoal > 0 &&
+            firstMaterialGoalPly > 0 &&
+            firstMaterialGoalPly < minimumPlyForMaterialGoal)
+        {
+            if (outcomeNote)
+            {
+                *outcomeNote = L"decline " + Utf8ToWide(firstMove) + L" -> ";
+                *outcomeNote += firstMaterialGoalWasQueen
+                    ? (L"queen +" + std::to_wstring(firstMaterialGoalGain) + L" material too early at ply " + std::to_wstring(firstMaterialGoalPly))
+                    : (L"+" + std::to_wstring(firstMaterialGoalGain) + L" material too early at ply " + std::to_wstring(firstMaterialGoalPly));
+            }
+            return false;
+        }
 
         if (!(mateForMover || winsSignificantMaterial || winsQueenAndEnoughMaterial))
         {
@@ -15982,6 +16441,24 @@ private:
         if (sideToMove != opponent)
             return failBrilliant("opponent is not side to move after the sacrifice");
 
+        const bool sacrificeGivesCheck = IsKingInCheck(afterBoard, opponent);
+        std::vector<std::string> legalRepliesAfterSacrifice;
+        bool checkSacrificeOnlyLegalCapture = false;
+        if (sacrificeGivesCheck)
+        {
+            legalRepliesAfterSacrifice = ChesskitLegalUciMovesFromBoard(afterBoard, opponent, enPassant);
+            checkSacrificeOnlyLegalCapture =
+                legalRepliesAfterSacrifice.size() == 1 &&
+                UciMoveEndsOnSquare(legalRepliesAfterSacrifice.front(), target);
+
+            std::ostringstream checkGate;
+            checkGate << "check sacrifice gate: legal replies=" << legalRepliesAfterSacrifice.size()
+                << ", only-capture=" << ChesskitBoolFlagText(checkSacrificeOnlyLegalCapture);
+            if (!legalRepliesAfterSacrifice.empty())
+                checkGate << ", reply=" << legalRepliesAfterSacrifice.front();
+            logBrilliant(checkGate.str());
+        }
+
         Board beforeBoard{};
         PieceColor beforeTurn = PieceColor::White;
         Square beforeEnPassant{};
@@ -15998,7 +16475,7 @@ private:
         // Any move that captures enemy material is only a Brilliant sacrifice if
         // the moved/sacrificed piece is worth MORE than the piece it captured.
         // Equal or lower-value captures are trades/wins, not sacrifice brilliants.
-        if (initialCapturedOpponentPiece && initialMovingValue <= initialCapturedValue)
+        if (!checkSacrificeOnlyLegalCapture && initialCapturedOpponentPiece && initialMovingValue <= initialCapturedValue)
         {
             std::ostringstream tradeReason;
             tradeReason << "initial capture is not a sacrifice: moved value "
@@ -16009,14 +16486,16 @@ private:
         bool lowerValueCaptureSacrifice = false;
         bool pureHangingPiece = false;
         bool higherValueCapturableByLower = false;
-        if (!ChesskitSacrificeBaitCandidate(beforeFen, afterFen, playedUci, mover, &lowerValueCaptureSacrifice, &pureHangingPiece, &higherValueCapturableByLower))
-            return failBrilliant("move is not a lower-value sacrifice, undefended hanging-piece bait, or higher-value piece capturable by lower material");
+        const bool normalSacrificeBait = ChesskitSacrificeBaitCandidate(beforeFen, afterFen, playedUci, mover, &lowerValueCaptureSacrifice, &pureHangingPiece, &higherValueCapturableByLower);
+        if (!normalSacrificeBait && !checkSacrificeOnlyLegalCapture)
+            return failBrilliant("move is not a lower-value sacrifice, undefended hanging-piece bait, higher-value piece capturable by lower material, or forced check capture sacrifice");
 
         {
             std::ostringstream flags;
             flags << "sacrifice flags: lower-value=" << ChesskitBoolFlagText(lowerValueCaptureSacrifice)
                 << ", hanging=" << ChesskitBoolFlagText(pureHangingPiece)
-                << ", higher-value-capturable-by-lower=" << ChesskitBoolFlagText(higherValueCapturableByLower);
+                << ", higher-value-capturable-by-lower=" << ChesskitBoolFlagText(higherValueCapturableByLower)
+                << ", forced-check-capture=" << ChesskitBoolFlagText(checkSacrificeOnlyLegalCapture);
             logBrilliant(flags.str());
         }
 
@@ -16051,7 +16530,12 @@ private:
 
         std::vector<std::string> brilliantCaptures = legalCaptures;
         const int sacrificedValue = ChesskitPieceUnitValue(movedPiece.type);
-        if (!pureHangingPiece)
+        if (checkSacrificeOnlyLegalCapture)
+        {
+            brilliantCaptures.clear();
+            brilliantCaptures.push_back(legalRepliesAfterSacrifice.front());
+        }
+        else if (!pureHangingPiece)
         {
             brilliantCaptures.clear();
             for (const std::string& captureUci : legalCaptures)
@@ -16073,6 +16557,24 @@ private:
 
             if (brilliantCaptures.empty())
                 return failBrilliant("defended bait has no legal lower-value capturer; equal/higher-value captures are not Brilliant bait");
+        }
+
+        if (!checkSacrificeOnlyLegalCapture)
+        {
+            std::vector<std::string> unpinnedCaptures;
+            for (const std::string& captureUci : brilliantCaptures)
+            {
+                std::string pinReason;
+                if (ChesskitCaptureWouldUnpinHigherValuePiece(afterBoard, captureUci, mover, &pinReason))
+                {
+                    logBrilliant("skip capture path " + captureUci + ": capturer is pinned to higher material" + (pinReason.empty() ? std::string{} : (" | " + pinReason)));
+                    continue;
+                }
+                unpinnedCaptures.push_back(captureUci);
+            }
+            brilliantCaptures = unpinnedCaptures;
+            if (brilliantCaptures.empty())
+                return failBrilliant("all capture paths rely on a capturer pinned to higher material");
         }
 
         {
@@ -16105,12 +16607,22 @@ private:
                 mover,
                 materialBeforeInitialMove,
                 brilliantCaptures,
+                checkSacrificeOnlyLegalCapture ? 0 : 3,
                 &declineOutcome,
                 &declineMove,
                 &declinePv))
             {
                 verifiedByDeclinedLowerValueCapture = true;
                 captureSummary = declineOutcome;
+                const std::string declinedCompactSequence = ChesskitCompactMoveSequenceForWhy(
+                    declinePv.empty() ? declineMove : std::string{},
+                    declinePv,
+                    8);
+                if (!declinedCompactSequence.empty())
+                {
+                    captureSummary += L" | line ";
+                    captureSummary += Utf8ToWide(declinedCompactSequence);
+                }
 
                 std::ostringstream declinePass;
                 declinePass << "PASS declined lower-value capture sacrifice";
@@ -16158,6 +16670,7 @@ private:
                     captureAnalysis,
                     mover,
                     materialBeforeOpponentCapture,
+                    checkSacrificeOnlyLegalCapture ? 0 : 3,
                     &outcomeNote))
                 {
                     if (note)
@@ -16235,7 +16748,9 @@ private:
         quality.trapSacrifice = true;
         if (note)
         {
-            if (verifiedByDeclinedLowerValueCapture)
+            if (checkSacrificeOnlyLegalCapture)
+                *note = L" | forced-check capture sacrifice verified ";
+            else if (verifiedByDeclinedLowerValueCapture)
                 *note = L" | declined lower-value capture sacrifice verified ";
             else if (lowerValueCaptureSacrifice && pureHangingPiece && higherValueCapturableByLower)
                 *note = L" | lower-value/hanging/lower-capturer sacrifice verified ";
@@ -16591,6 +17106,31 @@ private:
 
         ExitVariationView();
         return true;
+    }
+
+    bool HandleBrilliantWhyClick(float x, float y)
+    {
+        if (brilliantWhyMoveHits_.empty())
+            return false;
+
+        const int focusedIndex = FocusedBrilliantHistoryIndex();
+        if (focusedIndex < 0 || focusedIndex >= static_cast<int>(history_.size()))
+            return false;
+
+        const std::string baseFen = history_[static_cast<size_t>(focusedIndex)].beforeFen;
+        if (baseFen.empty())
+            return false;
+
+        for (const AnalysisLineMoveHit& hit : brilliantWhyMoveHits_)
+        {
+            if (!PointInRect(x, y, hit.rect))
+                continue;
+
+            EnterVariationFromPv(hit.pv, hit.moveCount, baseFen);
+            return true;
+        }
+
+        return false;
     }
 
     bool HandleAnalysisLineClick(float x, float y)
@@ -19451,6 +19991,7 @@ private:
     std::vector<std::wstring> analysisLineTexts_;
     std::vector<std::string> analysisLinePvs_;
     std::vector<AnalysisLineMoveHit> analysisLineMoveHits_;
+    std::vector<AnalysisLineMoveHit> brilliantWhyMoveHits_;
     std::vector<QualityStatHit> qualityStatHits_;
     std::vector<QualityNavHit> qualityNavHits_;
     MoveQualityKind selectedMoveQualityKind_ = MoveQualityKind::None;
