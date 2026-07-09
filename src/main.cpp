@@ -2680,7 +2680,7 @@ private:
             if (id == ID_HUMAN_MOVE_CHECK || id == ID_HUMAN_TIME_CHECK || id == ID_INSTANT_REPLY_CHECK)
             {
                 if (id == ID_INSTANT_REPLY_CHECK)
-                    engineStatusText_ = IsInstantReplyEnabled() ? L"Instant reply enabled: depth-6 recaptures skip Human Time." : L"Instant reply disabled.";
+                    engineStatusText_ = IsInstantReplyEnabled() ? L"Instant reply enabled: secondary engine depth-8 probe skips Human Time for mate, promotion, and recapture." : L"Instant reply disabled.";
                 else
                     engineStatusText_ = IsHumanMoveEnabled()
                     ? L"Human bot enabled for primary engine move choice."
@@ -13628,6 +13628,20 @@ private:
         return false;
     }
 
+    static int HumanBoardPieceCount(const Board& board)
+    {
+        int count = 0;
+        for (const auto& row : board)
+        {
+            for (const Piece& piece : row)
+            {
+                if (piece.type != PieceType::None && piece.color != PieceColor::None)
+                    ++count;
+            }
+        }
+        return count;
+    }
+
     static int HumanMateForceLimitForElo(int elo)
     {
         elo = ClampInt(elo, 600, 3600);
@@ -13849,11 +13863,15 @@ private:
             const bool escapesPieceDanger = HumanMoveEscapesPieceDanger(parsed, turn, result.bestMove);
             const bool ownClockUnder15 = humanClockActive && remainingMs > 0 && remainingMs < 15000;
             const bool opponentClockUnder15 = humanClockActive && opponentRemainingMs > 0 && opponentRemainingMs < 15000;
-            if (sideInCheck || firstSixPgnHalfMoves || chosenCaptures || escapesPieceDanger || ownClockUnder15 || opponentClockUnder15)
+            const int totalPiecesOnBoard = HumanBoardPieceCount(parsed);
+            const bool lowPieceCount = totalPiecesOnBoard < 14;
+            if (lowPieceCount || sideInCheck || firstSixPgnHalfMoves || chosenCaptures || escapesPieceDanger || ownClockUnder15 || opponentClockUnder15)
             {
                 result.humanDelayTargetMs = 0;
                 result.humanDelayMs = 0;
-                if (sideInCheck)
+                if (lowPieceCount)
+                    result.humanDelayBucket = "HT skipped piece count <14";
+                else if (sideInCheck)
                     result.humanDelayBucket = "HT skipped check";
                 else if (firstSixPgnHalfMoves)
                     result.humanDelayBucket = "HT skipped opening PGN";
@@ -18324,6 +18342,54 @@ private:
         return to.valid() && to == square;
     }
 
+    static bool UciMoveIsPromotion(const std::string& uci)
+    {
+        if (uci.size() < 5)
+            return false;
+
+        const char promo = static_cast<char>(std::tolower(static_cast<unsigned char>(uci[4])));
+        return promo == 'q' || promo == 'r' || promo == 'b' || promo == 'n';
+    }
+
+    static bool PvContainsPromotionWithinPlies(const std::string& pv, int maxPlies)
+    {
+        if (maxPlies <= 0)
+            return false;
+
+        std::istringstream stream(pv);
+        std::string move;
+        int plies = 0;
+        while (plies < maxPlies && stream >> move)
+        {
+            ++plies;
+            if (UciMoveIsPromotion(move))
+                return true;
+        }
+
+        return false;
+    }
+
+    static bool InstantProbeMainLineHasMate(const StockfishSearchResult& probe)
+    {
+        if (probe.hasMate)
+            return true;
+        return !probe.lines.empty() && probe.lines.front().hasMate;
+    }
+
+    static bool InstantProbeMainLineHasPromotion(const StockfishSearchResult& probe)
+    {
+        std::string first = probe.bestMove;
+        if (!probe.lines.empty())
+        {
+            const std::string pvFirst = FirstMoveFromPv(probe.lines.front().pv);
+            if (!pvFirst.empty())
+                first = pvFirst;
+        }
+
+        return UciMoveIsPromotion(first) ||
+            (!probe.lines.empty() && PvContainsPromotionWithinPlies(probe.lines.front().pv, 8));
+    }
+
     void MaybeStartEngineMove()
     {
         if (maybeStartEngineMoveActive_)
@@ -18415,8 +18481,26 @@ private:
 
         const std::string fen = BuildFen();
         const EngineSettings settings = slot == 2 ? ReadSecondaryEngineSettings() : ReadPrimaryEngineSettings();
+        EngineSettings instantProbeSettings = ReadSecondaryEngineSettings();
+        instantProbeSettings.maximumStrength = true;
+        instantProbeSettings.depth = 8;
+        instantProbeSettings.clockEnabled = false;
+        instantProbeSettings.humanClockEnabled = false;
+        instantProbeSettings.humanMove = false;
+        instantProbeSettings.humanTime = false;
+        instantProbeSettings.instantReply = false;
+        instantProbeSettings.randomizeLines = false;
+        instantProbeSettings.randomizeLineCount = 1;
+
+        Board instantReplyBoard{};
+        PieceColor instantReplyTurn = PieceColor::None;
+        Square instantReplyEp{};
+        const bool instantReplyBoardParsed = ChesskitParseFenBoard(fen, instantReplyBoard, instantReplyTurn, instantReplyEp);
+        const bool instantReplyPositionInCheck = instantReplyBoardParsed && IsKingInCheck(instantReplyBoard, instantReplyTurn);
+
         Square instantReplyTarget{};
-        const bool instantReplyCandidate = settings.instantReply && LastMoveWasOpponentCaptureOfCurrentSide(&instantReplyTarget);
+        const bool instantReplyRecaptureCandidate = settings.instantReply && LastMoveWasOpponentCaptureOfCurrentSide(&instantReplyTarget);
+        const bool instantProbeAvailable = settings.instantReply && secondaryEngineReady_ && secondaryEngine_.IsRunning();
         const unsigned int token = ++engineSearchToken_;
 
         engineThinking_ = true;
@@ -18431,38 +18515,71 @@ private:
         else if (slot == 1 && (settings.humanMove || settings.humanTime))
             moveMultiPv = HumanMultiPvForElo(settings.humanElo);
 
-        std::thread([this, fen, settings, token, searchEngine, slot, moveMultiPv, instantReplyCandidate, instantReplyTarget]() {
+        std::thread([this, fen, settings, instantProbeSettings, token, searchEngine, slot, moveMultiPv, instantProbeAvailable, instantReplyRecaptureCandidate, instantReplyTarget, instantReplyBoard, instantReplyTurn, instantReplyPositionInCheck]() {
             StockfishSearchResult search;
             bool instantReplyUsed = false;
+            bool instantProbeSkipHumanTime = false;
+            std::string instantProbeSkipReason;
             DWORD instantProbeElapsedMs = 0;
-            if (instantReplyCandidate)
+            if (instantProbeAvailable)
             {
-                const int quickTimeoutMs = settings.timeoutMs <= 0 ? 0 : std::max(1000, settings.timeoutMs);
-                StockfishSearchResult quick = searchEngine->GetBestMove(
+                const int quickTimeoutMs = instantProbeSettings.timeoutMs <= 0 ? 0 : std::max(1000, instantProbeSettings.timeoutMs);
+                StockfishSearchResult quick = secondaryEngine_.GetBestMove(
                     fen,
                     true,
-                    settings.elo,
-                    6,
+                    instantProbeSettings.elo,
+                    8,
                     1,
                     quickTimeoutMs,
-                    settings.threads,
+                    instantProbeSettings.threads,
                     false,
                     0,
                     0,
-                    settings.eloOptionName);
+                    instantProbeSettings.eloOptionName);
                 instantProbeElapsedMs = quick.elapsedMs;
-                if (!quick.engineError && !quick.timedOut && !quick.abandoned && UciMoveEndsOnSquare(quick.bestMove, instantReplyTarget))
+
+                if (!quick.engineError && !quick.timedOut && !quick.abandoned)
                 {
-                    search = quick;
-                    search.instantReply = true;
-                    search.humanDelayMs = 0;
-                    search.humanDelayTargetMs = 0;
-                    search.humanDelayBucket = "A instant";
-                    instantReplyUsed = true;
+                    const bool instantRecaptureLandsOnTarget =
+                        instantReplyRecaptureCandidate && UciMoveEndsOnSquare(quick.bestMove, instantReplyTarget);
+                    const bool instantRecaptureGivesCheck =
+                        instantRecaptureLandsOnTarget &&
+                        HumanMoveGivesCheckCheap(instantReplyBoard, instantReplyTurn, quick.bestMove);
+                    const bool instantRecaptureBlockedByCheck =
+                        instantRecaptureLandsOnTarget &&
+                        (instantReplyPositionInCheck || instantRecaptureGivesCheck);
+
+                    if (instantRecaptureLandsOnTarget && !instantRecaptureBlockedByCheck)
+                    {
+                        search = quick;
+                        search.instantReply = true;
+                        search.humanDelayMs = 0;
+                        search.humanDelayTargetMs = 0;
+                        search.humanDelayBucket = "A instant secondary depth 8 recapture";
+                        instantReplyUsed = true;
+                    }
+                    else if (InstantProbeMainLineHasMate(quick))
+                    {
+                        instantProbeSkipHumanTime = true;
+                        instantProbeSkipReason = "HT skipped instant secondary depth 8 mate";
+                    }
+                    else if (InstantProbeMainLineHasPromotion(quick))
+                    {
+                        instantProbeSkipHumanTime = true;
+                        instantProbeSkipReason = "HT skipped instant secondary depth 8 promotion";
+                    }
                 }
             }
             if (!instantReplyUsed)
                 search = SearchBestMoveWithPolicy(searchEngine, fen, settings, moveMultiPv);
+
+            if (!instantReplyUsed && instantProbeSkipHumanTime)
+            {
+                search.instantReply = true;
+                search.humanDelayMs = 0;
+                search.humanDelayTargetMs = 0;
+                search.humanDelayBucket = instantProbeSkipReason;
+            }
 
             if (search.humanDelayMs > 0)
             {
@@ -18939,7 +19056,7 @@ private:
             engineStatusText_ += L" played ";
             engineStatusText_ += moveText;
             if (reply->instantReply)
-                engineStatusText_ += L" | Instant reply d6 recapture";
+                engineStatusText_ += L" | Instant reply secondary depth 8";
             if (reply->randomizeMoveSelected)
             {
                 engineStatusText_ += L" | Randomized line ";
