@@ -11906,6 +11906,22 @@ private:
         return false;
     }
 
+    static bool TryGetChesskitAlternativeLineMoverScoreCp(const StockfishAnalysisResult& before, const std::string& playedUci, PieceColor mover, int& outMoverScore)
+    {
+        for (const StockfishAnalysisLine& line : before.lines)
+        {
+            if (line.pv.empty())
+                continue;
+            if (FirstMoveFromPv(line.pv) == playedUci)
+                continue;
+
+            const int whiteScore = ScoreForComparison(line.hasMate, line.whiteMate, line.whiteScoreCp);
+            outMoverScore = mover == PieceColor::White ? whiteScore : -whiteScore;
+            return true;
+        }
+        return false;
+    }
+
     static int ChesskitMoveAccuracyLossCp(const StockfishAnalysisResult& before, const StockfishAnalysisResult& after, PieceColor mover)
     {
         const int beforeWhite = before.ScoreForComparisons();
@@ -11913,6 +11929,43 @@ private:
         const int beforeMover = mover == PieceColor::White ? beforeWhite : -beforeWhite;
         const int afterMover = mover == PieceColor::White ? afterWhite : -afterWhite;
         return std::max(0, beforeMover - afterMover);
+    }
+
+    static int ChesskitMoveEvalGainCp(const StockfishAnalysisResult& before, const StockfishAnalysisResult& after, PieceColor mover)
+    {
+        const int beforeWhite = before.ScoreForComparisons();
+        const int afterWhite = after.ScoreForComparisons();
+        const int beforeMover = mover == PieceColor::White ? beforeWhite : -beforeWhite;
+        const int afterMover = mover == PieceColor::White ? afterWhite : -afterWhite;
+        return afterMover - beforeMover;
+    }
+
+    static constexpr int kPerfectTopEngineMoveEvalGainCp = 125;
+
+    static bool ChesskitTopEngineMoveIsPerfectByEvalGain(const StockfishAnalysisResult& before, const StockfishAnalysisResult& after, PieceColor mover, bool engineTopMove)
+    {
+        if (!engineTopMove)
+            return false;
+
+        return ChesskitMoveEvalGainCp(before, after, mover) >= kPerfectTopEngineMoveEvalGainCp;
+    }
+
+    static bool ChesskitTopEngineMoveIsPerfectBySinglePassEvalGap(const StockfishAnalysisResult& before, PieceColor mover, const std::string& playedUci, bool engineTopMove)
+    {
+        if (!engineTopMove || before.lines.empty() || before.lines[0].pv.empty())
+            return false;
+        if (FirstMoveFromPv(before.lines[0].pv) != playedUci)
+            return false;
+
+        const StockfishAnalysisLine& topLine = before.lines[0];
+        const int topWhiteScore = ScoreForComparison(topLine.hasMate, topLine.whiteMate, topLine.whiteScoreCp);
+        const int topMoverScore = mover == PieceColor::White ? topWhiteScore : -topWhiteScore;
+
+        int alternativeMoverScore = 0;
+        if (!TryGetChesskitAlternativeLineMoverScoreCp(before, playedUci, mover, alternativeMoverScore))
+            return false;
+
+        return topMoverScore - alternativeMoverScore >= kPerfectTopEngineMoveEvalGainCp;
     }
 
     static int ChesskitPieceUnitValue(PieceType type)
@@ -12344,6 +12397,84 @@ private:
         std::sort(captures.begin(), captures.end());
         captures.erase(std::unique(captures.begin(), captures.end()), captures.end());
         return captures;
+    }
+
+
+    static bool ChesskitTopEngineSacrificeMainLineKeepsMoverBehindMaterial(
+        const std::string& afterFen,
+        const StockfishAnalysisResult& afterAnalysis,
+        PieceColor mover,
+        std::wstring* reason = nullptr)
+    {
+        if (reason)
+            reason->clear();
+
+        if (!afterAnalysis.ok || afterAnalysis.engineError || afterAnalysis.timedOut)
+        {
+            if (reason)
+                *reason = L"top-engine material-deficit check has no usable after-position analysis";
+            return false;
+        }
+
+        std::vector<std::string> pvMoves;
+        if (!afterAnalysis.lines.empty() && !afterAnalysis.lines[0].pv.empty())
+            pvMoves = SplitUciPvMoves(afterAnalysis.lines[0].pv);
+        else if (!afterAnalysis.bestMove.empty())
+            pvMoves.push_back(afterAnalysis.bestMove);
+
+        if (pvMoves.empty())
+        {
+            if (reason)
+                *reason = L"top-engine material-deficit check has no main-line moves";
+            return false;
+        }
+
+        Board lineBoard{};
+        PieceColor turn = PieceColor::White;
+        Square lineEnPassant{};
+        if (!ChesskitParseFenBoard(afterFen, lineBoard, turn, lineEnPassant))
+        {
+            if (reason)
+                *reason = L"top-engine material-deficit check could not parse after-position FEN";
+            return false;
+        }
+
+        int plyAfterSacrifice = 0;
+        for (const std::string& move : pvMoves)
+        {
+            const Square from = UciToSquare(move, 0);
+            const Square to = UciToSquare(move, 2);
+            if (!from.valid() || !to.valid() || lineBoard[from.row][from.col].type == PieceType::None)
+            {
+                if (reason)
+                    *reason = L"top-engine material-deficit check hit an invalid PV move " + Utf8ToWide(move);
+                return false;
+            }
+
+            ChesskitApplyUciMoveToBoard(lineBoard, move, lineEnPassant);
+            ++plyAfterSacrifice;
+
+            const int moverMaterial = ChesskitMaterialForMover(lineBoard, mover);
+            if (moverMaterial >= 0)
+            {
+                if (reason)
+                {
+                    *reason = L"top-engine shortcut skipped: material is ";
+                    if (moverMaterial == 0)
+                        *reason += L"equal";
+                    else
+                        *reason += L"+" + std::to_wstring(moverMaterial);
+                    *reason += L" for mover at ply ";
+                    *reason += std::to_wstring(plyAfterSacrifice);
+                    *reason += L" of the main line";
+                }
+                return false;
+            }
+        }
+
+        if (reason)
+            *reason = L"top-engine main line keeps opponent at least +1 material";
+        return true;
     }
 
     static bool ChesskitAnalyzedCaptureContinuationHasBrilliantOutcome(
@@ -13296,6 +13427,12 @@ private:
         result.hasAlternative = TryGetChesskitAlternativeLineWinPercentage(before, playedUci, alternativeWinPercentage);
         result.alternativeWinPercentage = result.hasAlternative ? alternativeWinPercentage : 50.0;
 
+        if (ChesskitTopEngineMoveIsPerfectByEvalGain(before, after, mover, result.engineTopMove))
+        {
+            result.kind = MoveQualityKind::Great; // Perfect: top engine move improves eval by >= 125 cp
+            return result;
+        }
+
         if (ChesskitIsPerfectMove(
             lastPositionWinPercentage,
             positionWinPercentage,
@@ -13413,6 +13550,12 @@ private:
         double alternativeWinPercentage = 0.0;
         result.hasAlternative = TryGetChesskitAlternativeLineWinPercentage(before, playedUci, alternativeWinPercentage);
         result.alternativeWinPercentage = result.hasAlternative ? alternativeWinPercentage : 50.0;
+
+        if (ChesskitTopEngineMoveIsPerfectBySinglePassEvalGap(before, mover, playedUci, result.engineTopMove))
+        {
+            result.kind = MoveQualityKind::Great; // Perfect: top engine move is >= 125 cp better than the next line
+            return result;
+        }
 
         if (foundPlayedLine && ChesskitIsPerfectMove(
             lastPositionWinPercentage,
@@ -15333,30 +15476,33 @@ private:
         std::thread([this, beforeFen, afterFen, mover, playedUci, materialBefore, materialAfter, fenTwoMovesAgo, previousUci, settings, fixedDepth, token, historyIndex, analysisEngine, batchMode, moveMultiPv]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
             StockfishAnalysisResult before = AnalyzePositionWithPolicy(analysisEngine, beforeFen, settings, moveMultiPv, fixedDepth);
+            StockfishAnalysisResult after = AnalyzePositionWithPolicy(analysisEngine, afterFen, settings, 1, fixedDepth);
             StockfishAnalysisResult singlePassPlayed = BuildSinglePassPlayedMoveResult(before, playedUci);
-            StockfishAnalysisResult afterForBrilliant{};
-            bool ranAfterForBrilliant = false;
+            const bool afterUsableForQuality = after.ok && !after.engineError && !after.timedOut;
+            bool ranAfterForQuality = afterUsableForQuality;
 
             AnalysisReply* reply = new AnalysisReply{};
             reply->token = token;
             reply->isMoveAnalysis = true;
             reply->batchMoveAnalysis = batchMode;
-            reply->ok = before.ok && !before.engineError && !before.timedOut;
-            reply->engineError = before.engineError;
-            reply->engineRecovered = before.recoveredAfterError;
-            reply->timedOut = before.timedOut;
-            reply->abandoned = before.abandoned;
-            reply->retryAttempts = before.retryAttempts;
+            reply->ok = before.ok && afterUsableForQuality;
+            reply->engineError = before.engineError || after.engineError;
+            reply->engineRecovered = before.recoveredAfterError || after.recoveredAfterError;
+            reply->timedOut = before.timedOut || after.timedOut;
+            reply->abandoned = before.abandoned || after.abandoned;
+            reply->retryAttempts = std::max(before.retryAttempts, after.retryAttempts);
             if (before.engineError || before.timedOut)
                 reply->engineErrorText = Utf8ToWide(before.errorLine);
-            reply->whiteScoreCp = singlePassPlayed.whiteScoreCp;
-            reply->hasMate = singlePassPlayed.hasMate;
-            reply->whiteMate = singlePassPlayed.whiteMate;
-            reply->reachedDepth = before.reachedDepth;
+            else if (after.engineError || after.timedOut)
+                reply->engineErrorText = Utf8ToWide(after.errorLine);
+            reply->whiteScoreCp = afterUsableForQuality ? after.whiteScoreCp : singlePassPlayed.whiteScoreCp;
+            reply->hasMate = afterUsableForQuality ? after.hasMate : singlePassPlayed.hasMate;
+            reply->whiteMate = afterUsableForQuality ? after.whiteMate : singlePassPlayed.whiteMate;
+            reply->reachedDepth = std::max(before.reachedDepth, after.reachedDepth);
             reply->requestedDepth = settings.depth;
-            reply->terminalPosition = IsTerminalNoBestMoveResult(before);
-            reply->elapsedMs = before.elapsedMs;
-            reply->evalText = FormatEvalText(singlePassPlayed);
+            reply->terminalPosition = IsTerminalNoBestMoveResult(before) || IsTerminalNoBestMoveResult(after);
+            reply->elapsedMs = before.elapsedMs + after.elapsedMs;
+            reply->evalText = afterUsableForQuality ? FormatEvalText(after) : FormatEvalText(singlePassPlayed);
             reply->moveTo = UciToSquare(playedUci, 2);
             reply->historyIndex = historyIndex;
             reply->bestMoveUci = before.bestMove;
@@ -15375,30 +15521,21 @@ private:
             }
             else
             {
-                MoveQualityResult quality = EvaluateMoveQualityFromSinglePositionAnalysis(before, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci);
+                MoveQualityResult quality = afterUsableForQuality
+                    ? EvaluateMoveQuality(before, after, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci)
+                    : EvaluateMoveQualityFromSinglePositionAnalysis(before, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci);
                 std::wstring captureTrapNote;
                 std::wstring brilliantWhyText;
-                if (IsPotentialBrilliantCandidateFromBoardOnly(beforeFen, afterFen, playedUci, mover))
+                if (afterUsableForQuality && IsPotentialBrilliantCandidateFromBoardOnly(beforeFen, afterFen, playedUci, mover))
                 {
-                    afterForBrilliant = AnalyzePositionWithPolicy(analysisEngine, afterFen, settings, 1, fixedDepth);
-                    ranAfterForBrilliant = true;
-                    reply->elapsedMs += afterForBrilliant.elapsedMs;
-                    reply->engineError = reply->engineError || afterForBrilliant.engineError;
-                    reply->timedOut = reply->timedOut || afterForBrilliant.timedOut;
-                    reply->abandoned = reply->abandoned || afterForBrilliant.abandoned;
-                    reply->engineRecovered = reply->engineRecovered || afterForBrilliant.recoveredAfterError;
-                    reply->retryAttempts = std::max(reply->retryAttempts, afterForBrilliant.retryAttempts);
-                    if (afterForBrilliant.engineError || afterForBrilliant.timedOut)
-                        reply->engineErrorText = Utf8ToWide(afterForBrilliant.errorLine);
-                    if (!reply->engineError && !reply->timedOut)
-                        TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, afterForBrilliant, beforeFen, afterFen, mover, playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
+                    TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after, beforeFen, afterFen, mover, playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
                 }
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
                 reply->engineTopMove = quality.engineTopMove;
                 reply->qualityLossCp = quality.lossCp;
                 reply->qualityText = FormatMoveQualityText(quality);
-                reply->qualityText += ranAfterForBrilliant ? L" | brilliant verification" : L" | reused single search";
+                reply->qualityText += ranAfterForQuality ? L" | before/after eval" : L" | reused single search";
                 if (!captureTrapNote.empty())
                     reply->qualityText += captureTrapNote;
             }
@@ -17011,44 +17148,54 @@ private:
             if (topEngineLegalCaptures.empty())
                 return failBrilliant("top-engine sacrifice relies only on capturers pinned to higher material");
 
-            std::wstring sacrificeKind;
-            if (lowerValueCaptureSacrifice && pureHangingPiece)
-                sacrificeKind = L"lower-value/hanging";
-            else if (lowerValueCaptureSacrifice)
-                sacrificeKind = L"lower-value";
+            std::wstring materialDeficitReason;
+            if (!ChesskitTopEngineSacrificeMainLineKeepsMoverBehindMaterial(afterFen, after, mover, &materialDeficitReason))
+            {
+                logBrilliant("skip top-engine sacrifice shortcut: " + WideToUtf8(materialDeficitReason));
+            }
             else
-                sacrificeKind = L"hanging";
-
-            std::wstring captureSummary = L"top engine move " + sacrificeKind + L" sacrifice";
-
-            std::string topEnginePv;
-            if (!after.lines.empty() && !after.lines[0].pv.empty())
-                topEnginePv = after.lines[0].pv;
-            const std::string compactSequence = ChesskitCompactMoveSequenceForWhy(
-                topEnginePv.empty() ? after.bestMove : std::string{},
-                topEnginePv,
-                8);
-            if (!compactSequence.empty())
             {
-                captureSummary += L" | line ";
-                captureSummary += Utf8ToWide(compactSequence);
+                std::wstring sacrificeKind;
+                if (lowerValueCaptureSacrifice && pureHangingPiece)
+                    sacrificeKind = L"lower-value/hanging";
+                else if (lowerValueCaptureSacrifice)
+                    sacrificeKind = L"lower-value";
+                else
+                    sacrificeKind = L"hanging";
+
+                std::wstring captureSummary = L"top engine move " + sacrificeKind + L" sacrifice";
+                captureSummary += L" | ";
+                captureSummary += materialDeficitReason;
+
+                std::string topEnginePv;
+                if (!after.lines.empty() && !after.lines[0].pv.empty())
+                    topEnginePv = after.lines[0].pv;
+                const std::string compactSequence = ChesskitCompactMoveSequenceForWhy(
+                    topEnginePv.empty() ? after.bestMove : std::string{},
+                    topEnginePv,
+                    8);
+                if (!compactSequence.empty())
+                {
+                    captureSummary += L" | line ";
+                    captureSummary += Utf8ToWide(compactSequence);
+                }
+
+                quality.kind = MoveQualityKind::Brilliant;
+                quality.trapSacrifice = true;
+
+                if (note)
+                {
+                    *note = L" | top-engine ";
+                    *note += sacrificeKind;
+                    *note += L" sacrifice verified ";
+                    *note += captureSummary;
+                }
+                if (whyText)
+                    *whyText = StripLeadingSeparatorForUi(captureSummary);
+
+                logBrilliant("PASS: top engine move simple sacrifice classified as Brilliant | " + WideToUtf8(captureSummary));
+                return true;
             }
-
-            quality.kind = MoveQualityKind::Brilliant;
-            quality.trapSacrifice = true;
-
-            if (note)
-            {
-                *note = L" | top-engine ";
-                *note += sacrificeKind;
-                *note += L" sacrifice verified ";
-                *note += captureSummary;
-            }
-            if (whyText)
-                *whyText = StripLeadingSeparatorForUi(captureSummary);
-
-            logBrilliant("PASS: top engine move simple sacrifice classified as Brilliant | " + WideToUtf8(captureSummary));
-            return true;
         }
 
         std::vector<std::string> brilliantCaptures = legalCaptures;
@@ -18499,8 +18646,15 @@ private:
                     : depth;
 
                 StockfishAnalysisResult singlePassPlayed = BuildSinglePassPlayedMoveResult(before, record.uci);
-                StockfishAnalysisResult afterForBrilliant{};
-                bool ranAfterForBrilliant = false;
+                StockfishAnalysisResult after{};
+                bool afterUsableForQuality = false;
+                bool ranAfterForQuality = false;
+                if (!usablePartialProgress && !cancelled())
+                {
+                    after = analyzeCached(record.afterFen, settings, 1);
+                    ranAfterForQuality = true;
+                    afterUsableForQuality = after.ok && !after.engineError && !after.timedOut;
+                }
 
                 AnalysisReply* reply = new AnalysisReply{};
                 reply->token = token;
@@ -18509,14 +18663,18 @@ private:
                 reply->pgnPartialProgress = usablePartialProgress;
                 reply->analyzedBeforeFen = record.beforeFen;
                 reply->analyzedUci = record.uci;
-                reply->ok = (before.ok || usablePartialProgress) && !before.engineError && !before.timedOut;
-                reply->engineError = before.engineError;
-                reply->engineRecovered = before.recoveredAfterError;
-                reply->timedOut = before.timedOut;
-                reply->abandoned = before.abandoned;
-                reply->retryAttempts = before.retryAttempts;
+                reply->ok = (before.ok || usablePartialProgress) &&
+                    !before.engineError && !before.timedOut &&
+                    (usablePartialProgress || afterUsableForQuality);
+                reply->engineError = before.engineError || (!usablePartialProgress && after.engineError);
+                reply->engineRecovered = before.recoveredAfterError || after.recoveredAfterError;
+                reply->timedOut = before.timedOut || (!usablePartialProgress && after.timedOut);
+                reply->abandoned = before.abandoned || after.abandoned;
+                reply->retryAttempts = std::max(before.retryAttempts, after.retryAttempts);
                 if (before.engineError || before.timedOut)
                     reply->engineErrorText = Utf8ToWide(before.errorLine);
+                else if (!usablePartialProgress && (after.engineError || after.timedOut))
+                    reply->engineErrorText = Utf8ToWide(after.errorLine);
 
                 const bool terminalPosition = IsTerminalNoBestMoveResult(before);
                 if (terminalPosition && historyIndex >= 0 && historyIndex < static_cast<int>(stopFurtherDepthForMove.size()))
@@ -18541,10 +18699,10 @@ private:
                     AddDebugLogLine(terminalDebug.str());
                 }
 
-                reply->whiteScoreCp = singlePassPlayed.whiteScoreCp;
-                reply->hasMate = singlePassPlayed.hasMate;
-                reply->whiteMate = singlePassPlayed.whiteMate;
-                reply->reachedDepth = before.reachedDepth;
+                reply->whiteScoreCp = afterUsableForQuality ? after.whiteScoreCp : singlePassPlayed.whiteScoreCp;
+                reply->hasMate = afterUsableForQuality ? after.hasMate : singlePassPlayed.hasMate;
+                reply->whiteMate = afterUsableForQuality ? after.whiteMate : singlePassPlayed.whiteMate;
+                reply->reachedDepth = std::max(before.reachedDepth, after.reachedDepth);
                 reply->requestedDepth = savedDepthForThisReply;
                 if (fixedDepth || terminalPosition)
                     reply->pgnMoveNextDepth = maxDepth + 1;
@@ -18554,10 +18712,10 @@ private:
                     reply->pgnMoveNextDepth = depth + kProgressiveDepthStep;
                 reply->progressiveEndDepth = maxDepth;
                 reply->progressiveComplete = !usablePartialProgress && (terminalPosition || depth >= maxDepth);
-                reply->terminalPosition = terminalPosition;
+                reply->terminalPosition = terminalPosition || IsTerminalNoBestMoveResult(after);
                 reply->pgnFullAnalysisComplete = completedSearches >= totalSearches;
-                reply->elapsedMs = before.elapsedMs;
-                reply->evalText = FormatEvalText(singlePassPlayed);
+                reply->elapsedMs = before.elapsedMs + after.elapsedMs;
+                reply->evalText = afterUsableForQuality ? FormatEvalText(after) : FormatEvalText(singlePassPlayed);
                 reply->moveTo = record.to.valid() ? record.to : UciToSquare(record.uci, 2);
                 reply->historyIndex = historyIndex;
                 reply->bestMoveUci = before.bestMove;
@@ -18590,28 +18748,17 @@ private:
                         previousUci = previousRecord.uci;
                     }
 
-                    MoveQualityResult quality = EvaluateMoveQualityFromSinglePositionAnalysis(before, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci);
+                    MoveQualityResult quality = afterUsableForQuality
+                        ? EvaluateMoveQuality(before, after, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci)
+                        : EvaluateMoveQualityFromSinglePositionAnalysis(before, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci);
                     std::wstring captureTrapNote;
                     std::wstring brilliantWhyText;
                     const bool brilliantCandidate = IsPotentialBrilliantCandidateFromBoardOnly(record.beforeFen, record.afterFen, record.uci, record.mover);
                     bool brilliantVerificationFinished = false;
-                    if (!usablePartialProgress && brilliantCandidate && !cancelled())
+                    if (afterUsableForQuality && brilliantCandidate && !cancelled())
                     {
-                        afterForBrilliant = analyzeCached(record.afterFen, settings, 1);
-                        ranAfterForBrilliant = true;
-                        reply->elapsedMs += afterForBrilliant.elapsedMs;
-                        reply->engineError = reply->engineError || afterForBrilliant.engineError;
-                        reply->timedOut = reply->timedOut || afterForBrilliant.timedOut;
-                        reply->abandoned = reply->abandoned || afterForBrilliant.abandoned;
-                        reply->engineRecovered = reply->engineRecovered || afterForBrilliant.recoveredAfterError;
-                        reply->retryAttempts = std::max(reply->retryAttempts, afterForBrilliant.retryAttempts);
-                        if (afterForBrilliant.engineError || afterForBrilliant.timedOut)
-                            reply->engineErrorText = Utf8ToWide(afterForBrilliant.errorLine);
-                        if (!cancelled() && !reply->engineError && !reply->timedOut)
-                        {
-                            TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, afterForBrilliant, record.beforeFen, record.afterFen, record.mover, record.uci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
-                            brilliantVerificationFinished = true;
-                        }
+                        TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after, record.beforeFen, record.afterFen, record.mover, record.uci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
+                        brilliantVerificationFinished = true;
                     }
 
                     // If the user navigates away after the main one-pass move search
@@ -18640,7 +18787,7 @@ private:
                     reply->engineTopMove = quality.engineTopMove;
                     reply->qualityLossCp = quality.lossCp;
                     reply->qualityText = FormatMoveQualityText(quality);
-                    reply->qualityText += ranAfterForBrilliant ? L" | brilliant verification" : L" | reused single search";
+                    reply->qualityText += ranAfterForQuality ? L" | before/after eval" : L" | reused single search";
                     if (usablePartialProgress)
                         reply->qualityText += L" | interrupted checkpoint";
                     if (!captureTrapNote.empty())
