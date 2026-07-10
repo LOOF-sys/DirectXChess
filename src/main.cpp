@@ -5739,6 +5739,12 @@ private:
     {
         if (optionsPopup_ && IsWindow(optionsPopup_))
         {
+            // Commit any text still sitting in the popup edit boxes before the
+            // click-away auto-close destroys those HWNDs.  Without this, values
+            // typed into the HT max boxes could be lost if the popup closed
+            // before a later application-close save happened.
+            SaveHumanTimeInstantSettingsFile();
+
             HWND popup = optionsPopup_;
             optionsPopup_ = nullptr;
             DestroyWindow(popup);
