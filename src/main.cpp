@@ -16904,6 +16904,24 @@ private:
         if (!ChesskitParseFenBoard(beforeFen, beforeBoard, beforeTurn, beforeEnPassant))
             return failBrilliant("could not parse before-move FEN");
 
+        const Square source = UciToSquare(playedUci, 0);
+        if (!source.valid())
+            return failBrilliant("sacrificed source square is invalid");
+
+        const Piece sacrificedSourcePiece = beforeBoard[source.row][source.col];
+        if (sacrificedSourcePiece.type == PieceType::None || sacrificedSourcePiece.color != mover)
+            return failBrilliant("could not identify sacrificed piece before the move");
+
+        const int sacrificedSourceValue = ChesskitPieceUnitValue(sacrificedSourcePiece.type);
+        if (sacrificedSourceValue <= 1)
+        {
+            std::ostringstream pawnSacrificeReason;
+            pawnSacrificeReason << "sacrificed piece value must be greater than 1; "
+                << ChesskitPieceTypeDebugName(sacrificedSourcePiece.type)
+                << " value=" << sacrificedSourceValue;
+            return failBrilliant(pawnSacrificeReason.str());
+        }
+
         bool initialCapturedOpponentPiece = false;
         int initialMovingValue = 0;
         int initialCapturedValue = 0;
@@ -16966,6 +16984,72 @@ private:
 
         if (legalCaptures.empty())
             return failBrilliant("all capture candidates were illegal; no legal capture path was checked");
+
+        const bool topEngineSimpleSacrifice =
+            quality.engineTopMove &&
+            (lowerValueCaptureSacrifice || pureHangingPiece);
+
+        if (topEngineSimpleSacrifice)
+        {
+            std::vector<std::string> topEngineLegalCaptures = legalCaptures;
+            if (!checkSacrificeOnlyLegalCapture)
+            {
+                std::vector<std::string> unpinnedTopEngineCaptures;
+                for (const std::string& captureUci : topEngineLegalCaptures)
+                {
+                    std::string pinReason;
+                    if (ChesskitCaptureWouldUnpinHigherValuePiece(afterBoard, captureUci, mover, &pinReason))
+                    {
+                        logBrilliant("skip top-engine sacrifice capture path " + captureUci + ": capturer is pinned to higher material" + (pinReason.empty() ? std::string{} : (" | " + pinReason)));
+                        continue;
+                    }
+                    unpinnedTopEngineCaptures.push_back(captureUci);
+                }
+                topEngineLegalCaptures = unpinnedTopEngineCaptures;
+            }
+
+            if (topEngineLegalCaptures.empty())
+                return failBrilliant("top-engine sacrifice relies only on capturers pinned to higher material");
+
+            std::wstring sacrificeKind;
+            if (lowerValueCaptureSacrifice && pureHangingPiece)
+                sacrificeKind = L"lower-value/hanging";
+            else if (lowerValueCaptureSacrifice)
+                sacrificeKind = L"lower-value";
+            else
+                sacrificeKind = L"hanging";
+
+            std::wstring captureSummary = L"top engine move " + sacrificeKind + L" sacrifice";
+
+            std::string topEnginePv;
+            if (!after.lines.empty() && !after.lines[0].pv.empty())
+                topEnginePv = after.lines[0].pv;
+            const std::string compactSequence = ChesskitCompactMoveSequenceForWhy(
+                topEnginePv.empty() ? after.bestMove : std::string{},
+                topEnginePv,
+                8);
+            if (!compactSequence.empty())
+            {
+                captureSummary += L" | line ";
+                captureSummary += Utf8ToWide(compactSequence);
+            }
+
+            quality.kind = MoveQualityKind::Brilliant;
+            quality.trapSacrifice = true;
+
+            if (note)
+            {
+                *note = L" | top-engine ";
+                *note += sacrificeKind;
+                *note += L" sacrifice verified ";
+                *note += captureSummary;
+            }
+            if (whyText)
+                *whyText = StripLeadingSeparatorForUi(captureSummary);
+
+            logBrilliant("PASS: top engine move simple sacrifice classified as Brilliant | " + WideToUtf8(captureSummary));
+            return true;
+        }
 
         std::vector<std::string> brilliantCaptures = legalCaptures;
         const int sacrificedValue = ChesskitPieceUnitValue(movedPiece.type);
