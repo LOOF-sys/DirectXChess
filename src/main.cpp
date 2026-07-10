@@ -126,6 +126,12 @@ static constexpr int ID_SECONDARY_CUSTOM_SCROLL = 1058;
 static constexpr int ID_MOVE_DELAY_EDIT = 1059;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
+static constexpr int kHumanTimeBucketMultiplierCount = 5;
+static constexpr int kHumanTimeSkipCheckCount = 7;
+static constexpr int kInstantReplyConditionCount = 5;
+static constexpr int ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE = 1300;
+static constexpr int ID_HUMAN_TIME_SKIP_CHECK_BASE = 1310;
+static constexpr int ID_INSTANT_REPLY_CONDITION_CHECK_BASE = 1330;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -503,6 +509,9 @@ struct EngineSettings
     bool humanTime = false;
     bool instantReply = false;
     int moveDelayMs = 0;
+    std::array<double, kHumanTimeBucketMultiplierCount> humanTimeBucketMultipliers = { 1.0, 1.0, 1.0, 1.0, 1.0 };
+    std::array<bool, kHumanTimeSkipCheckCount> humanTimeSkipChecks = { true, true, true, true, true, true, true };
+    std::array<bool, kInstantReplyConditionCount> instantReplyConditions = { true, true, true, true, true };
     bool randomizeLines = false;
     int randomizeLineCount = 1;
     std::string eloOptionName = "UCI_Elo";
@@ -2242,6 +2251,7 @@ class ChessApp
 public:
     ~ChessApp()
     {
+        CloseOptionsPopup();
         BeginApplicationShutdown(false);
         DestroyCustomOptionLabelFonts();
     }
@@ -2405,6 +2415,33 @@ public:
 private:
     using Board = std::array<std::array<Piece, 8>, 8>;
 
+    enum class OptionsPopupKind
+    {
+        None,
+        HumanTime,
+        InstantReply
+    };
+
+    enum HumanTimeSkipCheckIndex
+    {
+        kHtSkipLowPieceCount = 0,
+        kHtSkipInCheck,
+        kHtSkipOpeningPgn,
+        kHtSkipCapture,
+        kHtSkipSafety,
+        kHtSkipOwnClock,
+        kHtSkipOpponentClock
+    };
+
+    enum InstantReplyConditionIndex
+    {
+        kInstantReplyConditionRecapture = 0,
+        kInstantReplyConditionMate,
+        kInstantReplyConditionPromotion,
+        kInstantReplyConditionBlockInCheck,
+        kInstantReplyConditionBlockGivesCheck
+    };
+
     struct AnalysisJobGuard
     {
         std::atomic<int>& count;
@@ -2430,6 +2467,52 @@ private:
 
         if (app)
             return app->HandleMessage(message, wParam, lParam);
+
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    static LRESULT CALLBACK OptionsPopupWndProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        ChessApp* app = nullptr;
+
+        if (message == WM_NCCREATE)
+        {
+            auto create = reinterpret_cast<CREATESTRUCTW*>(lParam);
+            app = reinterpret_cast<ChessApp*>(create->lpCreateParams);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
+        }
+        else
+        {
+            app = reinterpret_cast<ChessApp*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        }
+
+        switch (message)
+        {
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && app)
+            {
+                app->CloseOptionsPopup();
+                return 0;
+            }
+            break;
+
+        case WM_COMMAND:
+            if (app && app->HandleOptionsPopupCommand(LOWORD(wParam), HIWORD(wParam)))
+                return 0;
+            break;
+
+        case WM_CLOSE:
+            if (app)
+                app->CloseOptionsPopup();
+            else
+                DestroyWindow(hwnd);
+            return 0;
+
+        case WM_NCDESTROY:
+            if (app)
+                app->OnOptionsPopupDestroyed(hwnd);
+            break;
+        }
 
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
@@ -2523,6 +2606,42 @@ private:
             POINT screenPoint{ static_cast<SHORT>(LOWORD(lParam)), static_cast<SHORT>(HIWORD(lParam)) };
             if (HandleCustomOptionMouseWheel(screenPoint, GET_WHEEL_DELTA_WPARAM(wParam)))
                 return 0;
+            break;
+        }
+
+        case WM_CONTEXTMENU:
+        {
+            HWND source = reinterpret_cast<HWND>(wParam);
+            POINT screenPoint{};
+            if (static_cast<LONG>(lParam) == -1)
+            {
+                RECT rect{};
+                if (source && GetWindowRect(source, &rect))
+                {
+                    screenPoint.x = rect.left;
+                    screenPoint.y = rect.bottom;
+                }
+                else
+                {
+                    GetCursorPos(&screenPoint);
+                }
+            }
+            else
+            {
+                screenPoint.x = GET_X_LPARAM(lParam);
+                screenPoint.y = GET_Y_LPARAM(lParam);
+            }
+
+            if (source == humanTimeCheck_)
+            {
+                ShowHumanTimeOptionsPopup(screenPoint);
+                return 0;
+            }
+            if (source == instantReplyCheck_)
+            {
+                ShowInstantReplyOptionsPopup(screenPoint);
+                return 0;
+            }
             break;
         }
 
@@ -2680,7 +2799,7 @@ private:
             if (id == ID_HUMAN_MOVE_CHECK || id == ID_HUMAN_TIME_CHECK || id == ID_INSTANT_REPLY_CHECK)
             {
                 if (id == ID_INSTANT_REPLY_CHECK)
-                    engineStatusText_ = IsInstantReplyEnabled() ? L"Instant reply enabled: secondary engine depth-8 probe skips Human Time for mate, promotion, and recapture." : L"Instant reply disabled.";
+                    engineStatusText_ = IsInstantReplyEnabled() ? L"Instant reply enabled: right-click for secondary depth-8 instant conditions." : L"Instant reply disabled.";
                 else
                     engineStatusText_ = IsHumanMoveEnabled()
                     ? L"Human bot enabled for primary engine move choice."
@@ -2821,6 +2940,7 @@ private:
 
         case WM_LBUTTONDOWN:
         {
+            CloseOptionsPopup();
             SetFocus(hwnd_);
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
@@ -2856,6 +2976,7 @@ private:
 
         case WM_RBUTTONDOWN:
         {
+            CloseOptionsPopup();
             SetFocus(hwnd_);
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
@@ -3333,8 +3454,10 @@ private:
         pastePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Paste PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_PASTE_PGN_BUTTON), instance_, nullptr);
         copyPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Copy PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_COPY_PGN_BUTTON), instance_, nullptr);
         savePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Save PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_PGN_BUTTON), instance_, nullptr);
-        moveDelayLabel_ = CreateWindowExW(0, L"STATIC", L"Delay:", WS_CHILD | WS_VISIBLE, 0, 0, 44, 24, hwnd_, nullptr, instance_, nullptr);
-        moveDelayEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_MOVE_DELAY_EDIT), instance_, nullptr);
+        // Legacy fixed extra move-delay controls are kept hidden for settings compatibility.
+        // Human Time tuning now lives under the HT right-click dropdown.
+        moveDelayLabel_ = CreateWindowExW(0, L"STATIC", L"Delay:", WS_CHILD, 0, 0, 44, 24, hwnd_, nullptr, instance_, nullptr);
+        moveDelayEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_MOVE_DELAY_EDIT), instance_, nullptr);
         swapEngineSidesButton_ = CreateWindowExW(0, L"BUTTON", L"Swap W/B", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 102, 24, hwnd_, reinterpret_cast<HMENU>(ID_SWAP_ENGINE_SIDES_BUTTON), instance_, nullptr);
         soundToggleButton_ = CreateWindowExW(0, L"BUTTON", L"Sound: On", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_SOUND_TOGGLE_BUTTON), instance_, nullptr);
         humanMoveCheck_ = CreateWindowExW(0, L"BUTTON", L"Human", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 78, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_MOVE_CHECK), instance_, nullptr);
@@ -3505,9 +3628,10 @@ private:
         x += 96;
         SetWindowPos(savePgnButton_, nullptr, x, row6, 82, 24, SWP_NOZORDER);
         x += 90;
-        SetWindowPos(moveDelayLabel_, nullptr, x, row6 + 4, 42, 24, SWP_NOZORDER);
-        x += 44;
-        SetWindowPos(moveDelayEdit_, nullptr, x, row6, 42, 24, SWP_NOZORDER);
+        if (moveDelayLabel_)
+            ShowWindow(moveDelayLabel_, SW_HIDE);
+        if (moveDelayEdit_)
+            ShowWindow(moveDelayEdit_, SW_HIDE);
         UpdateMoveNavButtons();
 
         ShowWindow(uciConfigSwitchButton_, SW_HIDE);
@@ -5017,6 +5141,36 @@ private:
         return static_cast<int>(value);
     }
 
+    double ReadDoubleEditNoWrite(HWND edit, double fallback, double minValue, double maxValue) const
+    {
+        if (!edit)
+            return fallback;
+
+        wchar_t buffer[64]{};
+        GetWindowTextW(edit, buffer, 64);
+        wchar_t* end = nullptr;
+        double value = wcstod(buffer, &end);
+        if (end == buffer || !std::isfinite(value))
+            value = fallback;
+
+        if (minValue <= maxValue)
+            value = std::max(minValue, std::min(maxValue, value));
+        return value;
+    }
+
+    static std::wstring FormatMultiplierText(double value)
+    {
+        value = std::max(0.0, std::min(10.0, value));
+        wchar_t buffer[32]{};
+        swprintf_s(buffer, L"%.2f", value);
+        std::wstring text = buffer;
+        while (text.size() > 1 && text.back() == L'0')
+            text.pop_back();
+        if (!text.empty() && text.back() == L'.')
+            text.pop_back();
+        return text;
+    }
+
     void ResetEngineSettingsToDefaults()
     {
         if (maxStrengthCheck_)
@@ -5053,6 +5207,9 @@ private:
             SendMessageW(fullContinuousAnalysisCheck_, BM_SETCHECK, BST_CHECKED, 0);
         if (secondaryUseForAnalysisCheck_)
             SendMessageW(secondaryUseForAnalysisCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+        humanTimeBucketMultipliers_ = { 1.0, 1.0, 1.0, 1.0, 1.0 };
+        humanTimeSkipChecks_ = { true, true, true, true, true, true, true };
+        instantReplyConditions_ = { true, true, true, true, true };
 
         ApplyEngineEloRangesToEdits();
         UpdateControlEnabledState();
@@ -5246,6 +5403,255 @@ private:
                 font = nullptr;
             }
         }
+    }
+
+    void EnsureOptionsPopupClass()
+    {
+        static ATOM popupClassAtom = 0;
+        if (popupClassAtom != 0)
+            return;
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = ChessApp::OptionsPopupWndProc;
+        wc.hInstance = instance_;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.lpszClassName = L"DirectXChessOptionsPopupClass";
+
+        popupClassAtom = RegisterClassExW(&wc);
+        if (popupClassAtom == 0 && GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+            popupClassAtom = 1;
+    }
+
+    POINT ClampPopupToWorkArea(POINT screenPoint, int width, int height) const
+    {
+        HMONITOR monitor = MonitorFromPoint(screenPoint, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (monitor && GetMonitorInfoW(monitor, &mi))
+        {
+            screenPoint.x = std::max(mi.rcWork.left, std::min(screenPoint.x, mi.rcWork.right - width));
+            screenPoint.y = std::max(mi.rcWork.top, std::min(screenPoint.y, mi.rcWork.bottom - height));
+        }
+        return screenPoint;
+    }
+
+    void ApplyPopupFont(HWND child)
+    {
+        if (child)
+            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    }
+
+    HWND CreatePopupLabel(const wchar_t* text, int x, int y, int w, int h)
+    {
+        HWND child = CreateWindowExW(0, L"STATIC", text, WS_CHILD | WS_VISIBLE, x, y, w, h, optionsPopup_, nullptr, instance_, nullptr);
+        ApplyPopupFont(child);
+        return child;
+    }
+
+    HWND CreatePopupEdit(const std::wstring& text, int id, int x, int y, int w, int h)
+    {
+        HWND child = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", text.c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, x, y, w, h, optionsPopup_, reinterpret_cast<HMENU>(id), instance_, nullptr);
+        ApplyPopupFont(child);
+        return child;
+    }
+
+    HWND CreatePopupCheck(const wchar_t* text, int id, bool checked, int x, int y, int w, int h)
+    {
+        HWND child = CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, x, y, w, h, optionsPopup_, reinterpret_cast<HMENU>(id), instance_, nullptr);
+        ApplyPopupFont(child);
+        SendMessageW(child, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+        return child;
+    }
+
+    void CloseOptionsPopup()
+    {
+        if (optionsPopup_ && IsWindow(optionsPopup_))
+        {
+            HWND popup = optionsPopup_;
+            optionsPopup_ = nullptr;
+            DestroyWindow(popup);
+        }
+        OnOptionsPopupDestroyed(nullptr);
+    }
+
+    void OnOptionsPopupDestroyed(HWND destroyed)
+    {
+        if (destroyed && optionsPopup_ && destroyed != optionsPopup_)
+            return;
+
+        if (!destroyed || destroyed == optionsPopup_)
+            optionsPopup_ = nullptr;
+        optionsPopupKind_ = OptionsPopupKind::None;
+        humanTimeMultiplierEdits_.fill(nullptr);
+        humanTimeSkipChecksControls_.fill(nullptr);
+        instantReplyConditionChecks_.fill(nullptr);
+    }
+
+    void ShowHumanTimeOptionsPopup(POINT screenPoint)
+    {
+        CloseOptionsPopup();
+        EnsureOptionsPopupClass();
+
+        const int popupW = 312;
+        const int popupH = 314;
+        screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
+        optionsPopupKind_ = OptionsPopupKind::HumanTime;
+        optionsPopup_ = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            L"DirectXChessOptionsPopupClass",
+            L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            screenPoint.x,
+            screenPoint.y,
+            popupW,
+            popupH,
+            hwnd_,
+            nullptr,
+            instance_,
+            this);
+        if (!optionsPopup_)
+            return;
+
+        CreatePopupLabel(L"Human Time multipliers", 10, 8, 180, 18);
+        static const wchar_t* multiplierLabels[kHumanTimeBucketMultiplierCount] = {
+            L"Obvious x", L"Routine x", L"Trade x", L"Tactical x", L"Critical x"
+        };
+        for (int i = 0; i < kHumanTimeBucketMultiplierCount; ++i)
+        {
+            const int y = 32 + i * 26;
+            HWND label = CreatePopupLabel(multiplierLabels[i], 12, y + 3, 112, 20);
+            FitCustomOptionLabelFont(label, 112, 20);
+            humanTimeMultiplierEdits_[static_cast<size_t>(i)] = CreatePopupEdit(
+                FormatMultiplierText(humanTimeBucketMultipliers_[static_cast<size_t>(i)]),
+                ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE + i,
+                130, y, 54, 22);
+        }
+
+        CreatePopupLabel(L"Skip HT when", 10, 166, 160, 18);
+        static const wchar_t* skipLabels[kHumanTimeSkipCheckCount] = {
+            L"Piece count < 14",
+            L"Side to move is in check",
+            L"First 6 PGN half-moves",
+            L"Chosen move captures",
+            L"Move escapes piece danger",
+            L"Own clock < 15s",
+            L"Opponent clock < 15s"
+        };
+        for (int i = 0; i < kHumanTimeSkipCheckCount; ++i)
+        {
+            humanTimeSkipChecksControls_[static_cast<size_t>(i)] = CreatePopupCheck(
+                skipLabels[i],
+                ID_HUMAN_TIME_SKIP_CHECK_BASE + i,
+                humanTimeSkipChecks_[static_cast<size_t>(i)],
+                12, 190 + i * 17, 280, 18);
+        }
+
+        ShowWindow(optionsPopup_, SW_SHOWNORMAL);
+        SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
+        if (humanTimeMultiplierEdits_[0])
+            SetFocus(humanTimeMultiplierEdits_[0]);
+    }
+
+    void ShowInstantReplyOptionsPopup(POINT screenPoint)
+    {
+        CloseOptionsPopup();
+        EnsureOptionsPopupClass();
+
+        const int popupW = 318;
+        const int popupH = 142;
+        screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
+        optionsPopupKind_ = OptionsPopupKind::InstantReply;
+        optionsPopup_ = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            L"DirectXChessOptionsPopupClass",
+            L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            screenPoint.x,
+            screenPoint.y,
+            popupW,
+            popupH,
+            hwnd_,
+            nullptr,
+            instance_,
+            this);
+        if (!optionsPopup_)
+            return;
+
+        CreatePopupLabel(L"Instant Reply checks", 10, 8, 180, 18);
+        static const wchar_t* conditionLabels[kInstantReplyConditionCount] = {
+            L"Use secondary depth-8 recapture",
+            L"Skip HT on depth-8 mate line",
+            L"Skip HT on depth-8 promotion line",
+            L"Block recapture while in check",
+            L"Block recapture if it gives check"
+        };
+        for (int i = 0; i < kInstantReplyConditionCount; ++i)
+        {
+            instantReplyConditionChecks_[static_cast<size_t>(i)] = CreatePopupCheck(
+                conditionLabels[i],
+                ID_INSTANT_REPLY_CONDITION_CHECK_BASE + i,
+                instantReplyConditions_[static_cast<size_t>(i)],
+                12, 32 + i * 20, 288, 20);
+        }
+
+        ShowWindow(optionsPopup_, SW_SHOWNORMAL);
+        SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
+        if (instantReplyConditionChecks_[0])
+            SetFocus(instantReplyConditionChecks_[0]);
+    }
+
+    bool HandleOptionsPopupCommand(int id, int code)
+    {
+        if (id >= ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE && id < ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE + kHumanTimeBucketMultiplierCount)
+        {
+            const int index = id - ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE;
+            if (code == EN_CHANGE || code == EN_KILLFOCUS)
+            {
+                humanTimeBucketMultipliers_[static_cast<size_t>(index)] = ReadDoubleEditNoWrite(
+                    humanTimeMultiplierEdits_[static_cast<size_t>(index)],
+                    humanTimeBucketMultipliers_[static_cast<size_t>(index)],
+                    0.0,
+                    10.0);
+                engineStatusText_ = L"Human Time multiplier updated.";
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+
+        if (id >= ID_HUMAN_TIME_SKIP_CHECK_BASE && id < ID_HUMAN_TIME_SKIP_CHECK_BASE + kHumanTimeSkipCheckCount)
+        {
+            const int index = id - ID_HUMAN_TIME_SKIP_CHECK_BASE;
+            if (code == BN_CLICKED)
+            {
+                HWND check = humanTimeSkipChecksControls_[static_cast<size_t>(index)];
+                humanTimeSkipChecks_[static_cast<size_t>(index)] = check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                engineStatusText_ = L"Human Time skip rule updated.";
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+
+        if (id >= ID_INSTANT_REPLY_CONDITION_CHECK_BASE && id < ID_INSTANT_REPLY_CONDITION_CHECK_BASE + kInstantReplyConditionCount)
+        {
+            const int index = id - ID_INSTANT_REPLY_CONDITION_CHECK_BASE;
+            if (code == BN_CLICKED)
+            {
+                HWND check = instantReplyConditionChecks_[static_cast<size_t>(index)];
+                instantReplyConditions_[static_cast<size_t>(index)] = check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                engineStatusText_ = L"Instant Reply condition updated.";
+                ScheduleMaybeStartEngineMove();
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return true;
+        }
+
+        return false;
     }
 
     std::vector<std::pair<std::string, std::string>> UciConfigOptionsForSlot(int slot) const
@@ -5646,6 +6052,7 @@ private:
         settings.moveDelayMs = ReadMoveDelayMs();
         settings.humanElo = ReadHumanElo();
         settings.humanDepthOffset = ReadHumanDepthOffset();
+        FillHumanTimingAndInstantSettings(settings);
         return settings;
     }
 
@@ -5664,6 +6071,7 @@ private:
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
         settings.instantReply = IsInstantReplyEnabled();
+        FillHumanTimingAndInstantSettings(settings);
         return settings;
     }
 
@@ -6108,6 +6516,13 @@ private:
     bool IsInstantReplyEnabled() const
     {
         return instantReplyCheck_ && SendMessageW(instantReplyCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    }
+
+    void FillHumanTimingAndInstantSettings(EngineSettings& settings) const
+    {
+        settings.humanTimeBucketMultipliers = humanTimeBucketMultipliers_;
+        settings.humanTimeSkipChecks = humanTimeSkipChecks_;
+        settings.instantReplyConditions = instantReplyConditions_;
     }
 
     bool IsRandomizeLinesEnabled() const
@@ -13686,6 +14101,19 @@ private:
         }
     }
 
+    static int HumanDelayBucketIndex(HumanDelayBucket bucket)
+    {
+        switch (bucket)
+        {
+        case HumanDelayBucket::Obvious: return 0;
+        case HumanDelayBucket::Routine: return 1;
+        case HumanDelayBucket::Trade: return 2;
+        case HumanDelayBucket::Tactical: return 3;
+        case HumanDelayBucket::Critical: return 4;
+        default: return 1;
+        }
+    }
+
     static double HumanDelayEloMultiplier(int elo, HumanDelayBucket bucket)
     {
         elo = ClampInt(elo, 600, 3600);
@@ -14324,21 +14752,28 @@ private:
             const bool opponentClockUnder15 = humanClockActive && opponentRemainingMs > 0 && opponentRemainingMs < 15000;
             const int totalPiecesOnBoard = HumanBoardPieceCount(parsed);
             const bool lowPieceCount = totalPiecesOnBoard < 14;
-            if (lowPieceCount || sideInCheck || firstSixPgnHalfMoves || chosenCaptures || escapesPieceDanger || ownClockUnder15 || opponentClockUnder15)
+            const bool skipLowPieceCount = settings.humanTimeSkipChecks[kHtSkipLowPieceCount] && lowPieceCount;
+            const bool skipSideInCheck = settings.humanTimeSkipChecks[kHtSkipInCheck] && sideInCheck;
+            const bool skipOpeningPgn = settings.humanTimeSkipChecks[kHtSkipOpeningPgn] && firstSixPgnHalfMoves;
+            const bool skipChosenCaptures = settings.humanTimeSkipChecks[kHtSkipCapture] && chosenCaptures;
+            const bool skipSafetyMove = settings.humanTimeSkipChecks[kHtSkipSafety] && escapesPieceDanger;
+            const bool skipOwnClock = settings.humanTimeSkipChecks[kHtSkipOwnClock] && ownClockUnder15;
+            const bool skipOpponentClock = settings.humanTimeSkipChecks[kHtSkipOpponentClock] && opponentClockUnder15;
+            if (skipLowPieceCount || skipSideInCheck || skipOpeningPgn || skipChosenCaptures || skipSafetyMove || skipOwnClock || skipOpponentClock)
             {
                 result.humanDelayTargetMs = 0;
                 result.humanDelayMs = 0;
-                if (lowPieceCount)
+                if (skipLowPieceCount)
                     result.humanDelayBucket = "HT skipped piece count <14";
-                else if (sideInCheck)
+                else if (skipSideInCheck)
                     result.humanDelayBucket = "HT skipped check";
-                else if (firstSixPgnHalfMoves)
+                else if (skipOpeningPgn)
                     result.humanDelayBucket = "HT skipped opening PGN";
-                else if (chosenCaptures)
+                else if (skipChosenCaptures)
                     result.humanDelayBucket = "HT skipped capture";
-                else if (escapesPieceDanger)
+                else if (skipSafetyMove)
                     result.humanDelayBucket = "HT skipped safety";
-                else if (ownClockUnder15)
+                else if (skipOwnClock)
                     result.humanDelayBucket = "HT skipped own clock";
                 else
                     result.humanDelayBucket = "HT skipped opponent clock";
@@ -14434,7 +14869,11 @@ private:
 
             const double eloMultiplier = HumanDelayEloMultiplier(result.humanTargetElo, bucket);
             const double skew = bucket == HumanDelayBucket::Obvious ? sampleRange(0.75, 1.25) : HumanDelaySkew(rng);
-            int delay = static_cast<int>(baseDelayMs * complexity * eloMultiplier * skew);
+            const int bucketIndex = HumanDelayBucketIndex(bucket);
+            const double bucketMultiplier = bucketIndex >= 0 && bucketIndex < kHumanTimeBucketMultiplierCount
+                ? std::max(0.0, std::min(10.0, settings.humanTimeBucketMultipliers[static_cast<size_t>(bucketIndex)]))
+                : 1.0;
+            int delay = static_cast<int>(baseDelayMs * complexity * eloMultiplier * skew * bucketMultiplier);
 
             if (openingish)
             {
@@ -19039,8 +19478,12 @@ private:
         const bool instantReplyPositionInCheck = instantReplyBoardParsed && IsKingInCheck(instantReplyBoard, instantReplyTurn);
 
         Square instantReplyTarget{};
-        const bool instantReplyRecaptureCandidate = settings.instantReply && LastMoveWasOpponentCaptureOfCurrentSide(&instantReplyTarget);
-        const bool instantProbeAvailable = settings.instantReply && secondaryEngineReady_ && secondaryEngine_.IsRunning();
+        const bool instantRecaptureEnabled = settings.instantReply && settings.instantReplyConditions[kInstantReplyConditionRecapture];
+        const bool instantMateEnabled = settings.instantReply && settings.instantReplyConditions[kInstantReplyConditionMate];
+        const bool instantPromotionEnabled = settings.instantReply && settings.instantReplyConditions[kInstantReplyConditionPromotion];
+        const bool instantReplyRecaptureCandidate = instantRecaptureEnabled && LastMoveWasOpponentCaptureOfCurrentSide(&instantReplyTarget);
+        const bool instantProbeHasEnabledCheck = instantRecaptureEnabled || instantMateEnabled || instantPromotionEnabled;
+        const bool instantProbeAvailable = settings.instantReply && instantProbeHasEnabledCheck && secondaryEngineReady_ && secondaryEngine_.IsRunning();
         const unsigned int token = ++engineSearchToken_;
 
         engineThinking_ = true;
@@ -19084,10 +19527,11 @@ private:
                         instantReplyRecaptureCandidate && UciMoveEndsOnSquare(quick.bestMove, instantReplyTarget);
                     const bool instantRecaptureGivesCheck =
                         instantRecaptureLandsOnTarget &&
+                        settings.instantReplyConditions[kInstantReplyConditionBlockGivesCheck] &&
                         HumanMoveGivesCheckCheap(instantReplyBoard, instantReplyTurn, quick.bestMove);
                     const bool instantRecaptureBlockedByCheck =
                         instantRecaptureLandsOnTarget &&
-                        (instantReplyPositionInCheck || instantRecaptureGivesCheck);
+                        ((settings.instantReplyConditions[kInstantReplyConditionBlockInCheck] && instantReplyPositionInCheck) || instantRecaptureGivesCheck);
 
                     if (instantRecaptureLandsOnTarget && !instantRecaptureBlockedByCheck)
                     {
@@ -19098,12 +19542,12 @@ private:
                         search.humanDelayBucket = "A instant secondary depth 8 recapture";
                         instantReplyUsed = true;
                     }
-                    else if (InstantProbeMainLineHasMate(quick))
+                    else if (settings.instantReplyConditions[kInstantReplyConditionMate] && InstantProbeMainLineHasMate(quick))
                     {
                         instantProbeSkipHumanTime = true;
                         instantProbeSkipReason = "HT skipped instant secondary depth 8 mate";
                     }
-                    else if (InstantProbeMainLineHasPromotion(quick))
+                    else if (settings.instantReplyConditions[kInstantReplyConditionPromotion] && InstantProbeMainLineHasPromotion(quick))
                     {
                         instantProbeSkipHumanTime = true;
                         instantProbeSkipReason = "HT skipped instant secondary depth 8 promotion";
@@ -19780,6 +20224,14 @@ private:
     HWND humanEloEdit_ = nullptr;
     HWND humanTimeCheck_ = nullptr;
     HWND instantReplyCheck_ = nullptr;
+    HWND optionsPopup_ = nullptr;
+    OptionsPopupKind optionsPopupKind_ = OptionsPopupKind::None;
+    std::array<double, kHumanTimeBucketMultiplierCount> humanTimeBucketMultipliers_ = { 1.0, 1.0, 1.0, 1.0, 1.0 };
+    std::array<bool, kHumanTimeSkipCheckCount> humanTimeSkipChecks_ = { true, true, true, true, true, true, true };
+    std::array<bool, kInstantReplyConditionCount> instantReplyConditions_ = { true, true, true, true, true };
+    std::array<HWND, kHumanTimeBucketMultiplierCount> humanTimeMultiplierEdits_{};
+    std::array<HWND, kHumanTimeSkipCheckCount> humanTimeSkipChecksControls_{};
+    std::array<HWND, kInstantReplyConditionCount> instantReplyConditionChecks_{};
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
