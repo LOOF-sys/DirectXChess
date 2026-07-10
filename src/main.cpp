@@ -128,7 +128,7 @@ static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
 static constexpr int kHumanTimeSkipCheckCount = 7;
-static constexpr int kHumanTimeThresholdEditCount = 3;
+static constexpr int kHumanTimeThresholdEditCount = 4;
 static constexpr int kInstantReplyConditionCount = 5;
 static constexpr int ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE = 1300;
 static constexpr int ID_HUMAN_TIME_MULTIPLIER_MAX_EDIT_BASE = 1310;
@@ -516,6 +516,7 @@ struct EngineSettings
     std::array<double, kHumanTimeBucketMultiplierCount> humanTimeBucketMultiplierMaxes = { 0.0, 0.0, 0.0, 0.0, 0.0 };
     std::array<bool, kHumanTimeSkipCheckCount> humanTimeSkipChecks = { true, true, true, true, true, true, true };
     int humanTimeOpeningHalfMoveLimit = 6;
+    int humanTimePieceCountSkipThreshold = 14;
     int humanTimeOwnClockSkipMs = 15000;
     int humanTimeOpponentClockSkipMs = 15000;
     std::array<bool, kInstantReplyConditionCount> instantReplyConditions = { true, true, true, true, true };
@@ -2265,6 +2266,8 @@ public:
 
     void ForceTerminateEverythingNow()
     {
+        SaveHumanTimeInstantSettingsFile();
+
         // Absolute hard-close path.  Do not run remote-server cleanup, save paths,
         // normal destructors, polite UCI quit, or any waits.  Kill all known engine
         // child processes first, then kill this process immediately.
@@ -2299,6 +2302,8 @@ public:
             ForceTerminateEverythingNow();
             return;
         }
+
+        SaveHumanTimeInstantSettingsFile();
 
         const bool alreadyStarted = shutdownStarted_.exchange(true, std::memory_order_acq_rel);
         closing_.store(true, std::memory_order_relaxed);
@@ -2443,6 +2448,7 @@ private:
     enum HumanTimeThresholdEditIndex
     {
         kHtThresholdOpeningHalfMoves = 0,
+        kHtThresholdPieceCount,
         kHtThresholdOwnClockSeconds,
         kHtThresholdOpponentClockSeconds
     };
@@ -3492,6 +3498,7 @@ private:
         LoadUciConfigFiles();
         LoadUciConfigEditorText();
         UpdateUciConfigSwitchButtonText();
+        LoadHumanTimeInstantSettingsFile();
         ResetGameClockFromInput(false);
         UpdateControlEnabledState();
 
@@ -5255,6 +5262,7 @@ private:
         humanTimeBucketMultipliers_ = { 1.0, 1.0, 1.0, 1.0, 1.0 };
         humanTimeBucketMultiplierMaxes_ = { 0.0, 0.0, 0.0, 0.0, 0.0 };
         humanTimeOpeningHalfMoveLimit_ = 6;
+        humanTimePieceCountSkipThreshold_ = 14;
         humanTimeOwnClockSkipSeconds_ = 15;
         humanTimeOpponentClockSkipSeconds_ = 15;
         humanTimeSkipChecks_ = { true, true, true, true, true, true, true };
@@ -5270,6 +5278,218 @@ private:
         GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
         const std::wstring dir = DirectoryOf(modulePath);
         return dir + (primary ? L"\\primary_config.txt" : L"\\secondary_config.txt");
+    }
+
+    std::wstring HumanTimeInstantSettingsFilePath() const
+    {
+        wchar_t modulePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        return DirectoryOf(modulePath) + L"\\ht_instant_settings.txt";
+    }
+
+    void FlushHumanTimeInstantPopupControls()
+    {
+        for (int i = 0; i < kHumanTimeBucketMultiplierCount; ++i)
+        {
+            const size_t index = static_cast<size_t>(i);
+            if (humanTimeMultiplierEdits_[index])
+            {
+                humanTimeBucketMultipliers_[index] = ReadDoubleEditNoWrite(
+                    humanTimeMultiplierEdits_[index],
+                    humanTimeBucketMultipliers_[index],
+                    0.0,
+                    10.0);
+            }
+            if (humanTimeMultiplierMaxEdits_[index])
+            {
+                double parsed = 0.0;
+                humanTimeBucketMultiplierMaxes_[index] = TryReadDoubleEditNoWrite(
+                    humanTimeMultiplierMaxEdits_[index],
+                    parsed,
+                    0.0,
+                    10.0) ? parsed : 0.0;
+            }
+        }
+
+        if (humanTimeThresholdEdits_[kHtThresholdOpeningHalfMoves])
+        {
+            humanTimeOpeningHalfMoveLimit_ = ReadIntEditNoWrite(
+                humanTimeThresholdEdits_[kHtThresholdOpeningHalfMoves],
+                humanTimeOpeningHalfMoveLimit_,
+                0,
+                80);
+        }
+        if (humanTimeThresholdEdits_[kHtThresholdPieceCount])
+        {
+            humanTimePieceCountSkipThreshold_ = ReadIntEditNoWrite(
+                humanTimeThresholdEdits_[kHtThresholdPieceCount],
+                humanTimePieceCountSkipThreshold_,
+                0,
+                32);
+        }
+        if (humanTimeThresholdEdits_[kHtThresholdOwnClockSeconds])
+        {
+            humanTimeOwnClockSkipSeconds_ = ReadIntEditNoWrite(
+                humanTimeThresholdEdits_[kHtThresholdOwnClockSeconds],
+                humanTimeOwnClockSkipSeconds_,
+                0,
+                3600);
+        }
+        if (humanTimeThresholdEdits_[kHtThresholdOpponentClockSeconds])
+        {
+            humanTimeOpponentClockSkipSeconds_ = ReadIntEditNoWrite(
+                humanTimeThresholdEdits_[kHtThresholdOpponentClockSeconds],
+                humanTimeOpponentClockSkipSeconds_,
+                0,
+                3600);
+        }
+
+        for (int i = 0; i < kHumanTimeSkipCheckCount; ++i)
+        {
+            HWND check = humanTimeSkipChecksControls_[static_cast<size_t>(i)];
+            if (check)
+                humanTimeSkipChecks_[static_cast<size_t>(i)] = SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        }
+
+        for (int i = 0; i < kInstantReplyConditionCount; ++i)
+        {
+            HWND check = instantReplyConditionChecks_[static_cast<size_t>(i)];
+            if (check)
+                instantReplyConditions_[static_cast<size_t>(i)] = SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        }
+    }
+
+    void SaveHumanTimeInstantSettingsFile()
+    {
+        FlushHumanTimeInstantPopupControls();
+
+        std::ostringstream out;
+        out << "# DirectXChess Human Time / Instant Reply settings\n";
+        out << "ht_enabled=" << (IsHumanTimeEnabled() ? 1 : 0) << '\n';
+        out << "instant_reply_enabled=" << (IsInstantReplyEnabled() ? 1 : 0) << '\n';
+
+        for (int i = 0; i < kHumanTimeBucketMultiplierCount; ++i)
+        {
+            out << "ht_multiplier_min_" << i << '=' << humanTimeBucketMultipliers_[static_cast<size_t>(i)] << '\n';
+            out << "ht_multiplier_max_" << i << '=' << humanTimeBucketMultiplierMaxes_[static_cast<size_t>(i)] << '\n';
+        }
+
+        out << "ht_opening_half_moves=" << humanTimeOpeningHalfMoveLimit_ << '\n';
+        out << "ht_piece_count_threshold=" << humanTimePieceCountSkipThreshold_ << '\n';
+        out << "ht_own_clock_min_seconds=" << humanTimeOwnClockSkipSeconds_ << '\n';
+        out << "ht_opponent_clock_min_seconds=" << humanTimeOpponentClockSkipSeconds_ << '\n';
+
+        for (int i = 0; i < kHumanTimeSkipCheckCount; ++i)
+            out << "ht_skip_" << i << '=' << (humanTimeSkipChecks_[static_cast<size_t>(i)] ? 1 : 0) << '\n';
+
+        for (int i = 0; i < kInstantReplyConditionCount; ++i)
+            out << "instant_condition_" << i << '=' << (instantReplyConditions_[static_cast<size_t>(i)] ? 1 : 0) << '\n';
+
+        WriteUtf8TextFile(HumanTimeInstantSettingsFilePath(), out.str());
+    }
+
+    void LoadHumanTimeInstantSettingsFile()
+    {
+        const std::string text = ReadUtf8TextFile(HumanTimeInstantSettingsFilePath());
+        if (text.empty())
+            return;
+
+        auto parseBool = [](const std::string& value, bool fallback) -> bool {
+            std::string lower = TrimAscii(value);
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+                });
+            if (lower == "1" || lower == "true" || lower == "yes" || lower == "on")
+                return true;
+            if (lower == "0" || lower == "false" || lower == "no" || lower == "off")
+                return false;
+            return fallback;
+            };
+
+        auto parseInt = [](const std::string& value, int fallback, int low, int high) -> int {
+            char* end = nullptr;
+            long parsed = strtol(value.c_str(), &end, 10);
+            if (end == value.c_str())
+                return fallback;
+            return ClampInt(static_cast<int>(parsed), low, high);
+            };
+
+        auto parseDouble = [](const std::string& value, double fallback, double low, double high) -> double {
+            char* end = nullptr;
+            double parsed = strtod(value.c_str(), &end);
+            if (end == value.c_str() || !std::isfinite(parsed))
+                return fallback;
+            return std::max(low, std::min(high, parsed));
+            };
+
+        std::istringstream input(text);
+        std::string line;
+        while (std::getline(input, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            line = TrimAscii(line);
+            if (line.empty() || line[0] == '#' || line.rfind("//", 0) == 0)
+                continue;
+
+            const size_t equals = line.find('=');
+            if (equals == std::string::npos)
+                continue;
+
+            const std::string key = TrimAscii(line.substr(0, equals));
+            const std::string value = TrimAscii(line.substr(equals + 1));
+
+            if (key == "ht_enabled")
+            {
+                if (humanTimeCheck_)
+                    SendMessageW(humanTimeCheck_, BM_SETCHECK, parseBool(value, IsHumanTimeEnabled()) ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+            else if (key == "instant_reply_enabled")
+            {
+                if (instantReplyCheck_)
+                    SendMessageW(instantReplyCheck_, BM_SETCHECK, parseBool(value, IsInstantReplyEnabled()) ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+            else if (key == "ht_opening_half_moves")
+            {
+                humanTimeOpeningHalfMoveLimit_ = parseInt(value, humanTimeOpeningHalfMoveLimit_, 0, 80);
+            }
+            else if (key == "ht_piece_count_threshold")
+            {
+                humanTimePieceCountSkipThreshold_ = parseInt(value, humanTimePieceCountSkipThreshold_, 0, 32);
+            }
+            else if (key == "ht_own_clock_min_seconds")
+            {
+                humanTimeOwnClockSkipSeconds_ = parseInt(value, humanTimeOwnClockSkipSeconds_, 0, 3600);
+            }
+            else if (key == "ht_opponent_clock_min_seconds")
+            {
+                humanTimeOpponentClockSkipSeconds_ = parseInt(value, humanTimeOpponentClockSkipSeconds_, 0, 3600);
+            }
+            else if (key.rfind("ht_multiplier_min_", 0) == 0)
+            {
+                const int index = parseInt(key.substr(18), -1, -1, kHumanTimeBucketMultiplierCount - 1);
+                if (index >= 0)
+                    humanTimeBucketMultipliers_[static_cast<size_t>(index)] = parseDouble(value, humanTimeBucketMultipliers_[static_cast<size_t>(index)], 0.0, 10.0);
+            }
+            else if (key.rfind("ht_multiplier_max_", 0) == 0)
+            {
+                const int index = parseInt(key.substr(18), -1, -1, kHumanTimeBucketMultiplierCount - 1);
+                if (index >= 0)
+                    humanTimeBucketMultiplierMaxes_[static_cast<size_t>(index)] = parseDouble(value, humanTimeBucketMultiplierMaxes_[static_cast<size_t>(index)], 0.0, 10.0);
+            }
+            else if (key.rfind("ht_skip_", 0) == 0)
+            {
+                const int index = parseInt(key.substr(8), -1, -1, kHumanTimeSkipCheckCount - 1);
+                if (index >= 0)
+                    humanTimeSkipChecks_[static_cast<size_t>(index)] = parseBool(value, humanTimeSkipChecks_[static_cast<size_t>(index)]);
+            }
+            else if (key.rfind("instant_condition_", 0) == 0)
+            {
+                const int index = parseInt(key.substr(18), -1, -1, kInstantReplyConditionCount - 1);
+                if (index >= 0)
+                    instantReplyConditions_[static_cast<size_t>(index)] = parseBool(value, instantReplyConditions_[static_cast<size_t>(index)]);
+            }
+        }
     }
 
     void LoadUciConfigFiles()
@@ -5547,7 +5767,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 370;
-        const int popupH = 432;
+        const int popupH = 458;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::HumanTime;
         optionsPopup_ = CreateWindowExW(
@@ -5593,21 +5813,27 @@ private:
             ID_HUMAN_TIME_THRESHOLD_EDIT_BASE + kHtThresholdOpeningHalfMoves,
             178, 188, 54, 22);
 
-        CreatePopupLabel(L"Our clock min sec", 12, 216, 148, 20);
+        CreatePopupLabel(L"Piece count ignore below", 12, 216, 162, 20);
+        humanTimeThresholdEdits_[kHtThresholdPieceCount] = CreatePopupEdit(
+            std::to_wstring(humanTimePieceCountSkipThreshold_),
+            ID_HUMAN_TIME_THRESHOLD_EDIT_BASE + kHtThresholdPieceCount,
+            178, 214, 54, 22);
+
+        CreatePopupLabel(L"Our clock min sec", 12, 242, 148, 20);
         humanTimeThresholdEdits_[kHtThresholdOwnClockSeconds] = CreatePopupEdit(
             std::to_wstring(humanTimeOwnClockSkipSeconds_),
             ID_HUMAN_TIME_THRESHOLD_EDIT_BASE + kHtThresholdOwnClockSeconds,
-            178, 214, 54, 22);
+            178, 240, 54, 22);
 
-        CreatePopupLabel(L"Opponent clock min sec", 12, 242, 160, 20);
+        CreatePopupLabel(L"Opponent clock min sec", 12, 268, 160, 20);
         humanTimeThresholdEdits_[kHtThresholdOpponentClockSeconds] = CreatePopupEdit(
             std::to_wstring(humanTimeOpponentClockSkipSeconds_),
             ID_HUMAN_TIME_THRESHOLD_EDIT_BASE + kHtThresholdOpponentClockSeconds,
-            178, 240, 54, 22);
+            178, 266, 54, 22);
 
-        CreatePopupLabel(L"Skip HT when", 10, 274, 160, 18);
+        CreatePopupLabel(L"Skip HT when", 10, 300, 160, 18);
         static const wchar_t* skipLabels[kHumanTimeSkipCheckCount] = {
-            L"Piece count < 14",
+            L"Piece count below threshold",
             L"Side to move is in check",
             L"Before opening half-move limit",
             L"Chosen move captures",
@@ -5621,7 +5847,7 @@ private:
                 skipLabels[i],
                 ID_HUMAN_TIME_SKIP_CHECK_BASE + i,
                 humanTimeSkipChecks_[static_cast<size_t>(i)],
-                12, 298 + i * 17, 330, 18);
+                12, 324 + i * 17, 330, 18);
         }
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
@@ -5727,6 +5953,14 @@ private:
                         humanTimeOpeningHalfMoveLimit_,
                         0,
                         80);
+                }
+                else if (index == kHtThresholdPieceCount)
+                {
+                    humanTimePieceCountSkipThreshold_ = ReadIntEditNoWrite(
+                        humanTimeThresholdEdits_[kHtThresholdPieceCount],
+                        humanTimePieceCountSkipThreshold_,
+                        0,
+                        32);
                 }
                 else if (index == kHtThresholdOwnClockSeconds)
                 {
@@ -6653,6 +6887,7 @@ private:
         settings.humanTimeBucketMultiplierMaxes = humanTimeBucketMultiplierMaxes_;
         settings.humanTimeSkipChecks = humanTimeSkipChecks_;
         settings.humanTimeOpeningHalfMoveLimit = humanTimeOpeningHalfMoveLimit_;
+        settings.humanTimePieceCountSkipThreshold = humanTimePieceCountSkipThreshold_;
         settings.humanTimeOwnClockSkipMs = std::max(0, humanTimeOwnClockSkipSeconds_) * 1000;
         settings.humanTimeOpponentClockSkipMs = std::max(0, humanTimeOpponentClockSkipSeconds_) * 1000;
         settings.instantReplyConditions = instantReplyConditions_;
@@ -15030,7 +15265,8 @@ private:
             const bool opponentClockUnderMin = humanClockActive && settings.humanTimeOpponentClockSkipMs > 0 &&
                 opponentRemainingMs > 0 && opponentRemainingMs < settings.humanTimeOpponentClockSkipMs;
             const int totalPiecesOnBoard = HumanBoardPieceCount(parsed);
-            const bool lowPieceCount = totalPiecesOnBoard < 14;
+            const bool lowPieceCount = settings.humanTimePieceCountSkipThreshold > 0 &&
+                totalPiecesOnBoard < settings.humanTimePieceCountSkipThreshold;
             const bool skipLowPieceCount = settings.humanTimeSkipChecks[kHtSkipLowPieceCount] && lowPieceCount;
             const bool skipSideInCheck = settings.humanTimeSkipChecks[kHtSkipInCheck] && sideInCheck;
             const bool skipOpeningPgn = settings.humanTimeSkipChecks[kHtSkipOpeningPgn] && firstConfiguredPgnHalfMoves;
@@ -15043,7 +15279,7 @@ private:
                 result.humanDelayTargetMs = 0;
                 result.humanDelayMs = 0;
                 if (skipLowPieceCount)
-                    result.humanDelayBucket = "HT skipped piece count <14";
+                    result.humanDelayBucket = "HT skipped piece count <" + std::to_string(settings.humanTimePieceCountSkipThreshold);
                 else if (skipSideInCheck)
                     result.humanDelayBucket = "HT skipped check";
                 else if (skipOpeningPgn)
@@ -20609,6 +20845,7 @@ private:
     std::array<double, kHumanTimeBucketMultiplierCount> humanTimeBucketMultiplierMaxes_ = { 0.0, 0.0, 0.0, 0.0, 0.0 };
     std::array<bool, kHumanTimeSkipCheckCount> humanTimeSkipChecks_ = { true, true, true, true, true, true, true };
     int humanTimeOpeningHalfMoveLimit_ = 6;
+    int humanTimePieceCountSkipThreshold_ = 14;
     int humanTimeOwnClockSkipSeconds_ = 15;
     int humanTimeOpponentClockSkipSeconds_ = 15;
     std::array<bool, kInstantReplyConditionCount> instantReplyConditions_ = { true, true, true, true, true };
