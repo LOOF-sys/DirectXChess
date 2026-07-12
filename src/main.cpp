@@ -49,6 +49,7 @@
 #pragma comment(lib, "dxguid.lib")
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Msimg32.lib")
+#pragma comment(lib, "Ole32.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -100,7 +101,7 @@ static constexpr int ID_MODE_REMOTE_PLAY_RADIO = 1030;
 static constexpr int ID_REMOTE_EVAL_CHECK = 1031;
 static constexpr int ID_REMOTE_PLAY_AS_ENGINE_CHECK = 1032;
 static constexpr int ID_ENGINE_TIMEOUT_EDIT = 1033;
-static constexpr int ID_RETRY_LOWER_DEPTH_CHECK = 1034;
+static constexpr int ID_DRAWS_CHECK = 1034;
 static constexpr int ID_CANCEL_ANALYSIS_BUTTON = 1035;
 static constexpr int ID_CANCEL_PLAY_ENGINE_BUTTON = 1036;
 static constexpr int ID_ENGINE_THREADS_EDIT = 1037;
@@ -127,6 +128,7 @@ static constexpr int ID_PRIMARY_CUSTOM_SCROLL = 1057;
 static constexpr int ID_SECONDARY_CUSTOM_SCROLL = 1058;
 static constexpr int ID_MOVE_DELAY_EDIT = 1059;
 static constexpr int ID_EXPORT_GIF_BUTTON = 1060;
+static constexpr int ID_LOAD_GIF_BUTTON = 1061;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
@@ -143,6 +145,7 @@ static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
 static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
 static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
 static constexpr int ID_GIF_EXPORT_SHOW_LINES_CHECK = 1392;
+static constexpr int ID_GIF_EXPORT_EMBED_PGN_CHECK = 1393;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -2387,7 +2390,7 @@ public:
 
         WNDCLASSEXW wc{};
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
         wc.lpfnWndProc = ChessApp::WndProc;
         wc.hInstance = instance_;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
@@ -2447,6 +2450,27 @@ public:
 
 private:
     using Board = std::array<std::array<Piece, 8>, 8>;
+
+    struct GifDecodedFrame
+    {
+        UINT width = 0;
+        UINT height = 0;
+        std::vector<BYTE> pixels;
+    };
+
+    struct GifBoardRect
+    {
+        int left = 0;
+        int top = 0;
+        int squareSize = 0;
+
+        bool valid() const
+        {
+            return squareSize > 0;
+        }
+    };
+
+    using GifObservedBoard = std::array<std::array<PieceColor, 8>, 8>;
 
     struct GifExportFrame
     {
@@ -2908,9 +2932,30 @@ private:
                 }
                 return 0;
             }
-            if (id == ID_ENGINE_TIMEOUT_EDIT || id == ID_ENGINE_THREADS_EDIT || id == ID_RETRY_LOWER_DEPTH_CHECK)
+            if (id == ID_DRAWS_CHECK)
             {
-                if (HIWORD(wParam) == EN_CHANGE || id == ID_RETRY_LOWER_DEPTH_CHECK)
+                if (HIWORD(wParam) == BN_CLICKED)
+                {
+                    if (!DrawsEnabled())
+                    {
+                        ClearOptionalDrawState();
+                        gameOver_ = false;
+                        engineStatusText_ = L"Optional draws disabled.";
+                    }
+                    else
+                    {
+                        CheckEnabledDrawRulesAfterMove();
+                        engineStatusText_ = L"Optional draws enabled: threefold repetition and lone-knight draw.";
+                    }
+                    ScheduleMaybeStartEngineMove();
+                    UpdateGameStatus();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (id == ID_ENGINE_TIMEOUT_EDIT || id == ID_ENGINE_THREADS_EDIT)
+            {
+                if (HIWORD(wParam) == EN_CHANGE)
                     RequestAnalysisRestartDeferred(L"engine analysis setting changed", false);
                 UpdateGameStatus();
                 return 0;
@@ -2988,6 +3033,11 @@ private:
                 LoadPgnFromFileDialog();
                 return 0;
             }
+            if (id == ID_LOAD_GIF_BUTTON)
+            {
+                LoadGifFromFileDialog();
+                return 0;
+            }
             if (id == ID_PASTE_PGN_BUTTON)
             {
                 PastePgnFromClipboard();
@@ -3031,6 +3081,17 @@ private:
             return 0;
         }
 
+        case WM_LBUTTONDBLCLK:
+        {
+            CloseOptionsPopup();
+            SetFocus(hwnd_);
+            const int x = GET_X_LPARAM(lParam);
+            const int y = GET_Y_LPARAM(lParam);
+            if (appMode_ == AppMode::NoOperation)
+                OnBoardEditDoubleClick(x, y);
+            return 0;
+        }
+
         case WM_LBUTTONDOWN:
         {
             CloseOptionsPopup();
@@ -3071,6 +3132,19 @@ private:
         {
             CloseOptionsPopup();
             SetFocus(hwnd_);
+
+            // In board-edit copy mode, right-click is a dedicated cancel action.
+            // Consume the click so the normal board-edit context menu does not
+            // open immediately after the floating copy piece is dismissed.
+            if (appMode_ == AppMode::NoOperation && boardEditCopyActive_)
+            {
+                ClearBoardEditCopyMode(false);
+                engineStatusText_ = L"Board-edit copy mode cancelled.";
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+
             const int x = GET_X_LPARAM(lParam);
             const int y = GET_Y_LPARAM(lParam);
             OnRightClick(x, y);
@@ -3087,7 +3161,12 @@ private:
                 OnPlayableMouseMove(x, y);
             if (boardEditDragging_)
                 OnBoardEditMouseMove(x, y);
-            if (hover_ != oldHover || boardEditDragging_ || playableDragging_)
+            if (boardEditCopyActive_)
+            {
+                boardEditCopyX_ = static_cast<float>(x);
+                boardEditCopyY_ = static_cast<float>(y);
+            }
+            if (hover_ != oldHover || boardEditDragging_ || playableDragging_ || boardEditCopyActive_)
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3613,7 +3692,8 @@ private:
         humanDepthOffsetEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 44, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_DEPTH_OFFSET_EDIT), instance_, nullptr);
         humanDepthOffsetUpButton_ = CreateWindowExW(0, L"BUTTON", L"+", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 18, 12, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_DEPTH_OFFSET_UP_BUTTON), instance_, nullptr);
         humanDepthOffsetDownButton_ = CreateWindowExW(0, L"BUTTON", L"-", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 18, 12, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_DEPTH_OFFSET_DOWN_BUTTON), instance_, nullptr);
-        retryLowerDepthCheck_ = CreateWindowExW(0, L"BUTTON", L"Retry with lower move count", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 190, 24, hwnd_, reinterpret_cast<HMENU>(ID_RETRY_LOWER_DEPTH_CHECK), instance_, nullptr);
+        drawsCheck_ = CreateWindowExW(0, L"BUTTON", L"Draws", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 95, 24, hwnd_, reinterpret_cast<HMENU>(ID_DRAWS_CHECK), instance_, nullptr);
+        SendMessageW(drawsCheck_, BM_SETCHECK, BST_CHECKED, 0);
         uciConfigSwitchButton_ = CreateWindowExW(0, L"BUTTON", L"Switch to secondary", WS_CHILD | BS_PUSHBUTTON, 0, 0, 132, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SWITCH_BUTTON), instance_, nullptr);
         uciConfigSaveButton_ = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | BS_PUSHBUTTON, 0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SAVE_BUTTON), instance_, nullptr);
         uciConfigEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN, 0, 0, 330, 88, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_EDIT), instance_, nullptr);
@@ -3637,6 +3717,7 @@ private:
         playWhiteRadio_ = CreateWindowExW(0, L"BUTTON", L"Play White", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_PLAY_WHITE_RADIO), instance_, nullptr);
         playBlackRadio_ = CreateWindowExW(0, L"BUTTON", L"Play Black", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_PLAY_BLACK_RADIO), instance_, nullptr);
         loadPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Load PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 84, 24, hwnd_, reinterpret_cast<HMENU>(ID_LOAD_PGN_BUTTON), instance_, nullptr);
+        loadGifButton_ = CreateWindowExW(0, L"BUTTON", L"Load GIF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_LOAD_GIF_BUTTON), instance_, nullptr);
         pastePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Paste PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_PASTE_PGN_BUTTON), instance_, nullptr);
         copyPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Copy PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_COPY_PGN_BUTTON), instance_, nullptr);
         savePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Save PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_PGN_BUTTON), instance_, nullptr);
@@ -3772,8 +3853,8 @@ private:
         x += 52;
         SetWindowPos(clockEdit_, nullptr, x, row5, 50, 24, SWP_NOZORDER);
         x += 60;
-        SetWindowPos(retryLowerDepthCheck_, nullptr, x, row5 + 1, 190, 24, SWP_NOZORDER);
-        x += 198;
+        SetWindowPos(drawsCheck_, nullptr, x, row5 + 1, 95, 24, SWP_NOZORDER);
+        x += 103;
         SetWindowPos(engineTimeoutLabel_, nullptr, x, row5 + 4, 78, 24, SWP_NOZORDER);
         x += 82;
         SetWindowPos(engineTimeoutEdit_, nullptr, x, row5, 48, 24, SWP_NOZORDER);
@@ -3795,6 +3876,8 @@ private:
         SetWindowPos(engineThreadsDownButton_, nullptr, x, row5, 22, 24, SWP_NOZORDER);
         x += 24;
         SetWindowPos(engineThreadsUpButton_, nullptr, x, row5, 22, 24, SWP_NOZORDER);
+        x += 30;
+        SetWindowPos(loadGifButton_, nullptr, x, row5, 82, 24, SWP_NOZORDER);
 
         x = 14;
         SetWindowPos(humanDepthOffsetLabel_, nullptr, x, row6 + 4, 118, 24, SWP_NOZORDER);
@@ -5222,8 +5305,8 @@ private:
             EnableWindow(engineThreadsDownButton_, engineConfigEnabled);
         if (engineThreadsUpButton_)
             EnableWindow(engineThreadsUpButton_, engineConfigEnabled);
-        if (retryLowerDepthCheck_)
-            EnableWindow(retryLowerDepthCheck_, engineConfigEnabled);
+        if (drawsCheck_)
+            EnableWindow(drawsCheck_, appMode_ == AppMode::NoOperation ? FALSE : TRUE);
         if (fixedDepthAnalysisCheck_)
             EnableWindow(fixedDepthAnalysisCheck_, (haveEngines && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
 
@@ -5941,6 +6024,8 @@ private:
             gifExportEvaluatePosition_ = SendMessageW(gifExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportShowLinesCheck_)
             gifExportShowLines_ = SendMessageW(gifExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportEmbedPgnCheck_)
+            gifExportEmbedPgn_ = SendMessageW(gifExportEmbedPgnCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -5985,6 +6070,7 @@ private:
         gifExportUseAssetPiecesCheck_ = nullptr;
         gifExportEvaluatePositionCheck_ = nullptr;
         gifExportShowLinesCheck_ = nullptr;
+        gifExportEmbedPgnCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6136,7 +6222,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 314;
+        const int popupH = 338;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6206,17 +6292,23 @@ private:
             gifExportShowLines_,
             12, 228, 240, 18);
 
-        CreatePopupLabel(L"Brilliant pause x", 12, 252, 108, 20);
+        gifExportEmbedPgnCheck_ = CreatePopupCheck(
+            L"Embed PGN metadata",
+            ID_GIF_EXPORT_EMBED_PGN_CHECK,
+            gifExportEmbedPgn_,
+            12, 250, 220, 18);
+
+        CreatePopupLabel(L"Brilliant pause x", 12, 276, 108, 20);
         gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBrilliantPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBrilliantPauseMultiplier,
-            126, 250, 54, 22);
+            126, 274, 54, 22);
 
-        CreatePopupLabel(L"Blunder pause x", 12, 278, 108, 20);
+        CreatePopupLabel(L"Blunder pause x", 12, 302, 108, 20);
         gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBlunderPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBlunderPauseMultiplier,
-            126, 276, 54, 22);
+            126, 300, 54, 22);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -6343,7 +6435,8 @@ private:
 
         if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK ||
             id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK ||
-            id == ID_GIF_EXPORT_SHOW_LINES_CHECK)
+            id == ID_GIF_EXPORT_SHOW_LINES_CHECK ||
+            id == ID_GIF_EXPORT_EMBED_PGN_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
@@ -6741,7 +6834,7 @@ private:
         settings.timeoutMs = ReadEngineTimeoutMs();
         settings.threads = ReadEngineThreads();
         FillClockSettings(settings);
-        settings.retryLowerDepth = IsRetryLowerDepthEnabled();
+        settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(primaryEngineCombo_);
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
@@ -6764,7 +6857,7 @@ private:
         settings.timeoutMs = ReadEngineTimeoutMs();
         settings.threads = ReadEngineThreads();
         FillClockSettings(settings);
-        settings.retryLowerDepth = IsRetryLowerDepthEnabled();
+        settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(secondaryEngineCombo_);
         settings.moveDelayMs = ReadMoveDelayMs();
         settings.randomizeLines = IsRandomizeLinesEnabled();
@@ -7457,10 +7550,10 @@ private:
         return buffer;
     }
 
-    bool IsRetryLowerDepthEnabled() const
+    bool DrawsEnabled() const
     {
-        return retryLowerDepthCheck_ &&
-            SendMessageW(retryLowerDepthCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        return drawsCheck_ &&
+            SendMessageW(drawsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     }
 
     void ApplyEngineEloRangesToEdits()
@@ -9352,6 +9445,9 @@ private:
 
                 if (appMode_ == AppMode::NoOperation && boardEditDragging_ && boardEditDragFrom_.valid() && boardEditDragFrom_ == square)
                     renderTarget_->FillRectangle(rect, selectedBrush_.Get());
+
+                if (appMode_ == AppMode::NoOperation && boardEditCopyActive_ && boardEditCopySource_.valid() && boardEditCopySource_ == square)
+                    renderTarget_->FillRectangle(rect, selectedBrush_.Get());
             }
         }
 
@@ -9716,7 +9812,13 @@ private:
         float centerX = 0.0f;
         float centerY = 0.0f;
 
-        if (playableDragging_ && playableDragFrom_.valid())
+        if (boardEditCopyActive_ && boardEditCopyPiece_.type != PieceType::None)
+        {
+            piece = boardEditCopyPiece_;
+            centerX = boardEditCopyX_;
+            centerY = boardEditCopyY_;
+        }
+        else if (playableDragging_ && playableDragFrom_.valid())
         {
             piece = playableDragPiece_;
             centerX = playableDragX_;
@@ -10903,6 +11005,55 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
+    void ClearBoardEditCopyMode(bool redraw = true)
+    {
+        boardEditCopyActive_ = false;
+        boardEditCopySource_ = {};
+        boardEditCopyPiece_ = Piece{};
+        boardEditCopyX_ = 0.0f;
+        boardEditCopyY_ = 0.0f;
+        if (redraw && hwnd_)
+            InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void OnBoardEditDoubleClick(int x, int y)
+    {
+        if (appMode_ != AppMode::NoOperation || IsViewingHistory())
+            return;
+
+        UpdateBoardMetrics();
+        const Square clicked = PointToSquare(static_cast<float>(x), static_cast<float>(y));
+        if (!clicked.valid())
+            return;
+
+        const Piece clickedPiece = board_[clicked.row][clicked.col];
+        if (clickedPiece.type == PieceType::None)
+            return;
+
+        ReleaseCapture();
+        boardEditDragging_ = false;
+        boardEditDragFrom_ = {};
+        boardEditDragPiece_ = Piece{};
+
+        if (boardEditCopyActive_ && clicked == boardEditCopySource_ &&
+            clickedPiece.type == boardEditCopyPiece_.type && clickedPiece.color == boardEditCopyPiece_.color)
+        {
+            ClearBoardEditCopyMode();
+            engineStatusText_ = L"Board-edit copy mode cancelled.";
+            UpdateGameStatus();
+            return;
+        }
+
+        boardEditCopyActive_ = true;
+        boardEditCopySource_ = clicked;
+        boardEditCopyPiece_ = clickedPiece;
+        boardEditCopyX_ = static_cast<float>(x);
+        boardEditCopyY_ = static_cast<float>(y);
+        engineStatusText_ = L"Board-edit copy mode active. Click squares to copy the selected piece; click the highlighted source piece to cancel.";
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     void OnBoardEditLeftDown(int x, int y)
     {
         if (appMode_ != AppMode::NoOperation || IsViewingHistory())
@@ -10910,6 +11061,33 @@ private:
 
         UpdateBoardMetrics();
         Square clicked = PointToSquare(static_cast<float>(x), static_cast<float>(y));
+
+        if (boardEditCopyActive_)
+        {
+            boardEditCopyX_ = static_cast<float>(x);
+            boardEditCopyY_ = static_cast<float>(y);
+
+            if (!clicked.valid())
+                return;
+
+            const Piece clickedPiece = board_[clicked.row][clicked.col];
+            if (clicked == boardEditCopySource_ &&
+                clickedPiece.type == boardEditCopyPiece_.type && clickedPiece.color == boardEditCopyPiece_.color)
+            {
+                ClearBoardEditCopyMode(false);
+                engineStatusText_ = L"Board-edit copy mode cancelled.";
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+
+            const bool wasOccupied = clickedPiece.type != PieceType::None;
+            board_[clicked.row][clicked.col] = boardEditCopyPiece_;
+            PlayMoveSound(wasOccupied);
+            MarkBoardEdited(L"Board edited by piece copy. Copy mode is still active; click the highlighted source piece to cancel.");
+            return;
+        }
+
         if (!clicked.valid() || board_[clicked.row][clicked.col].type == PieceType::None)
         {
             boardEditDragging_ = false;
@@ -10973,6 +11151,7 @@ private:
         if (appMode_ != AppMode::NoOperation || IsViewingHistory())
             return;
 
+        ClearBoardEditCopyMode(false);
         UpdateBoardMetrics();
         Square clicked = PointToSquare(static_cast<float>(x), static_cast<float>(y));
         if (!clicked.valid())
@@ -11085,6 +11264,7 @@ private:
 
     void ResetBoard()
     {
+        ClearBoardEditCopyMode(false);
         for (auto& row : board_)
             for (auto& piece : row)
                 piece = Piece{};
@@ -11127,7 +11307,7 @@ private:
         fullmoveNumber_ = 1;
         ++pgnMoveAnalysisToken_;
         gameOver_ = false;
-        ClearThreefoldRepetitionDraw();
+        ClearOptionalDrawState();
         boardEditedPosition_ = false;
         engineThinking_ = false;
         analysisThinking_ = false;
@@ -11289,7 +11469,7 @@ private:
             RebuildMoveQualityStats();
             UpdateMoveNavButtons();
             StartGameClockIfNeeded();
-            CheckThreefoldRepetitionDrawAfterMove();
+            CheckEnabledDrawRulesAfterMove();
         }
     }
 
@@ -11380,6 +11560,11 @@ private:
             return;
         }
 
+        if (!DrawsEnabled())
+            ClearOptionalDrawState();
+        else if (RepetitionDrawModeApplies() && !drawByRepetition_ && !drawByLoneKnight_)
+            CheckEnabledDrawRulesAfterMove();
+
         if (drawByRepetition_)
         {
             gameOver_ = true;
@@ -11390,6 +11575,13 @@ private:
                 statusText_ += std::to_wstring(repetitionDrawCount_);
                 statusText_ += L" repetitions)";
             }
+            return;
+        }
+
+        if (drawByLoneKnight_)
+        {
+            gameOver_ = true;
+            statusText_ = L"Draw: one side has only a king and knight";
             return;
         }
 
@@ -12171,16 +12363,49 @@ private:
         return CountPositionRepetitions(RepetitionKeyFromFen(BuildFen()));
     }
 
-    void ClearThreefoldRepetitionDraw()
+    void ClearOptionalDrawState()
     {
         drawByRepetition_ = false;
+        drawByLoneKnight_ = false;
         repetitionDrawCount_ = 0;
+    }
+
+    bool SideHasOnlyKingAndSingleKnight(PieceColor color) const
+    {
+        int kingCount = 0;
+        int knightCount = 0;
+        int otherPieceCount = 0;
+
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board_[row][col];
+                if (piece.color != color || piece.type == PieceType::None)
+                    continue;
+
+                if (piece.type == PieceType::King)
+                    ++kingCount;
+                else if (piece.type == PieceType::Knight)
+                    ++knightCount;
+                else
+                    ++otherPieceCount;
+            }
+        }
+
+        return kingCount == 1 && knightCount == 1 && otherPieceCount == 0;
+    }
+
+    bool IsLoneKnightDrawPosition() const
+    {
+        return SideHasOnlyKingAndSingleKnight(PieceColor::White) ||
+            SideHasOnlyKingAndSingleKnight(PieceColor::Black);
     }
 
     void ClearRemoteTerminalStateForNewPosition(const std::string& reason = "")
     {
-        const bool hadTerminalState = gameOver_ || drawByRepetition_ || repetitionDrawCount_ != 0;
-        ClearThreefoldRepetitionDraw();
+        const bool hadTerminalState = gameOver_ || drawByRepetition_ || drawByLoneKnight_ || repetitionDrawCount_ != 0;
+        ClearOptionalDrawState();
         gameOver_ = false;
 
         if (hadTerminalState)
@@ -12196,27 +12421,47 @@ private:
         }
     }
 
-    bool CheckThreefoldRepetitionDrawAfterMove()
+    bool CheckEnabledDrawRulesAfterMove()
     {
-        if (!RepetitionDrawModeApplies())
+        if (!DrawsEnabled() || !RepetitionDrawModeApplies())
+        {
+            ClearOptionalDrawState();
             return false;
+        }
 
         const int count = CurrentPositionRepetitionCount();
-        if (count < 3)
-            return false;
+        if (count >= 3)
+        {
+            drawByRepetition_ = true;
+            drawByLoneKnight_ = false;
+            repetitionDrawCount_ = count;
+            gameOver_ = true;
+            engineThinking_ = false;
+            ++engineSearchToken_;
+            ClearRemoteMoveInFlight();
 
-        drawByRepetition_ = true;
-        repetitionDrawCount_ = count;
-        gameOver_ = true;
-        engineThinking_ = false;
-        ++engineSearchToken_;
-        ClearRemoteMoveInFlight();
+            engineStatusText_ = L"Draw by threefold repetition";
+            engineStatusText_ += L" (position repeated ";
+            engineStatusText_ += std::to_wstring(count);
+            engineStatusText_ += L" times).";
+            return true;
+        }
 
-        engineStatusText_ = L"Draw by threefold repetition";
-        engineStatusText_ += L" (position repeated ";
-        engineStatusText_ += std::to_wstring(count);
-        engineStatusText_ += L" times).";
-        return true;
+        if (IsLoneKnightDrawPosition())
+        {
+            drawByRepetition_ = false;
+            drawByLoneKnight_ = true;
+            repetitionDrawCount_ = 0;
+            gameOver_ = true;
+            engineThinking_ = false;
+            ++engineSearchToken_;
+            ClearRemoteMoveInFlight();
+            engineStatusText_ = L"Draw: one side has only a king and knight.";
+            return true;
+        }
+
+        ClearOptionalDrawState();
+        return false;
     }
 
     static char PieceFenChar(PieceType type)
@@ -19689,6 +19934,7 @@ private:
         boardEditDragPiece_ = Piece{};
         boardEditDragX_ = 0.0f;
         boardEditDragY_ = 0.0f;
+        ClearBoardEditCopyMode(false);
         playableDragging_ = false;
         playableDragMoved_ = false;
         playableDragFrom_ = {};
@@ -20148,7 +20394,7 @@ private:
     {
         if (!gameOver_)
             return "*";
-        if (drawByRepetition_)
+        if (drawByRepetition_ || drawByLoneKnight_)
             return "1/2-1/2";
 
         const bool inCheck = IsKingInCheck(board_, currentTurn_);
@@ -21068,6 +21314,22 @@ private:
         writer->SetMetadataByName(L"/appext/data", &value);
     }
 
+    static void GifSetPgnMetadata(IWICBitmapEncoder* encoder, const std::string& pgn)
+    {
+        if (!encoder || pgn.empty())
+            return;
+
+        ComPtr<IWICMetadataQueryWriter> writer;
+        if (FAILED(encoder->GetMetadataQueryWriter(writer.GetAddressOf())) || !writer)
+            return;
+
+        std::string payload = "DIRECTXCHESS_PGN_V1\n" + pgn;
+        PROPVARIANT value{};
+        value.vt = VT_LPSTR;
+        value.pszVal = const_cast<LPSTR>(payload.c_str());
+        writer->SetMetadataByName(L"/commentext/TextEntry", &value);
+    }
+
     static void GifSetFrameMetadata(IWICBitmapFrameEncode* frame, UINT delayCentiseconds)
     {
         if (!frame)
@@ -21181,6 +21443,8 @@ private:
         if (FAILED(hr))
             return false;
         GifSetLoopMetadata(encoder.Get());
+        if (gifExportEmbedPgn_)
+            GifSetPgnMetadata(encoder.Get(), BuildPgnText());
 
         std::vector<BYTE> pixels;
         for (size_t i = 0; i < frames.size(); ++i)
@@ -21377,6 +21641,1068 @@ private:
         LoadPgnText(pgnText);
     }
 
+    static bool GifReadMetadataUInt(IWICMetadataQueryReader* reader, const wchar_t* query, UINT& value)
+    {
+        if (!reader || !query)
+            return false;
+
+        PROPVARIANT property{};
+        const HRESULT hr = reader->GetMetadataByName(query, &property);
+        if (FAILED(hr))
+            return false;
+
+        bool ok = true;
+        if (property.vt == VT_UI1)
+            value = property.bVal;
+        else if (property.vt == VT_UI2)
+            value = property.uiVal;
+        else if (property.vt == VT_UI4)
+            value = property.ulVal;
+        else
+            ok = false;
+        PropVariantClear(&property);
+        return ok;
+    }
+
+    static bool GifReadDirectXChessPgn(IWICBitmapDecoder* decoder, std::string& pgn)
+    {
+        pgn.clear();
+        if (!decoder)
+            return false;
+
+        ComPtr<IWICMetadataQueryReader> reader;
+        if (FAILED(decoder->GetMetadataQueryReader(reader.GetAddressOf())) || !reader)
+            return false;
+
+        const std::string marker = "DIRECTXCHESS_PGN_V1\n";
+        const wchar_t* directQueries[] = {
+            L"/commentext/TextEntry",
+            L"/[0]commentext/TextEntry",
+            L"/[1]commentext/TextEntry",
+            L"/[2]commentext/TextEntry",
+            L"/[3]commentext/TextEntry"
+        };
+
+        for (const wchar_t* query : directQueries)
+        {
+            PROPVARIANT property{};
+            if (SUCCEEDED(reader->GetMetadataByName(query, &property)))
+            {
+                std::string text;
+                if (property.vt == VT_LPSTR && property.pszVal)
+                    text = property.pszVal;
+                else if (property.vt == VT_LPWSTR && property.pwszVal)
+                    text = WideToUtf8(property.pwszVal);
+                PropVariantClear(&property);
+
+                const size_t markerAt = text.find(marker);
+                if (markerAt != std::string::npos)
+                {
+                    pgn = text.substr(markerAt + marker.size());
+                    return !TrimAscii(pgn).empty();
+                }
+            }
+        }
+        return false;
+    }
+
+    bool DecodeGifFrames(const std::wstring& path, std::vector<GifDecodedFrame>& frames, std::string& embeddedPgn)
+    {
+        frames.clear();
+        embeddedPgn.clear();
+        if (!wicFactory_ || path.empty())
+            return false;
+
+        ComPtr<IWICBitmapDecoder> decoder;
+        HRESULT hr = wicFactory_->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, decoder.GetAddressOf());
+        if (FAILED(hr) || !decoder)
+            return false;
+
+        GifReadDirectXChessPgn(decoder.Get(), embeddedPgn);
+
+        UINT logicalWidth = 0;
+        UINT logicalHeight = 0;
+        ComPtr<IWICMetadataQueryReader> decoderMetadata;
+        if (SUCCEEDED(decoder->GetMetadataQueryReader(decoderMetadata.GetAddressOf())) && decoderMetadata)
+        {
+            GifReadMetadataUInt(decoderMetadata.Get(), L"/logscrdesc/Width", logicalWidth);
+            GifReadMetadataUInt(decoderMetadata.Get(), L"/logscrdesc/Height", logicalHeight);
+        }
+
+        UINT frameCount = 0;
+        if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0)
+            return false;
+
+        std::vector<BYTE> canvas;
+        std::vector<BYTE> restoreCanvas;
+        UINT previousDisposal = 0;
+        RECT previousRect{};
+
+        for (UINT frameIndex = 0; frameIndex < frameCount; ++frameIndex)
+        {
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (FAILED(decoder->GetFrame(frameIndex, frame.GetAddressOf())) || !frame)
+                continue;
+
+            UINT frameWidth = 0;
+            UINT frameHeight = 0;
+            if (FAILED(frame->GetSize(&frameWidth, &frameHeight)) || frameWidth == 0 || frameHeight == 0)
+                continue;
+
+            if (logicalWidth == 0)
+                logicalWidth = frameWidth;
+            if (logicalHeight == 0)
+                logicalHeight = frameHeight;
+            if (logicalWidth == 0 || logicalHeight == 0)
+                continue;
+
+            const size_t canvasBytes = static_cast<size_t>(logicalWidth) * static_cast<size_t>(logicalHeight) * 4u;
+            if (canvas.size() != canvasBytes)
+            {
+                canvas.assign(canvasBytes, 0);
+                restoreCanvas = canvas;
+                previousDisposal = 0;
+                previousRect = RECT{};
+            }
+
+            if (previousDisposal == 2)
+            {
+                const int left = std::max<LONG>(0, previousRect.left);
+                const int top = std::max<LONG>(0, previousRect.top);
+                const int right = std::min<LONG>(static_cast<LONG>(logicalWidth), previousRect.right);
+                const int bottom = std::min<LONG>(static_cast<LONG>(logicalHeight), previousRect.bottom);
+                for (int y = top; y < bottom; ++y)
+                {
+                    BYTE* row = canvas.data() + (static_cast<size_t>(y) * logicalWidth + static_cast<size_t>(left)) * 4u;
+                    memset(row, 0, static_cast<size_t>(std::max(0, right - left)) * 4u);
+                }
+            }
+            else if (previousDisposal == 3 && restoreCanvas.size() == canvas.size())
+            {
+                canvas = restoreCanvas;
+            }
+
+            restoreCanvas = canvas;
+
+            UINT frameLeft = 0;
+            UINT frameTop = 0;
+            UINT metadataWidth = frameWidth;
+            UINT metadataHeight = frameHeight;
+            UINT disposal = 1;
+            ComPtr<IWICMetadataQueryReader> frameMetadata;
+            if (SUCCEEDED(frame->GetMetadataQueryReader(frameMetadata.GetAddressOf())) && frameMetadata)
+            {
+                GifReadMetadataUInt(frameMetadata.Get(), L"/imgdesc/Left", frameLeft);
+                GifReadMetadataUInt(frameMetadata.Get(), L"/imgdesc/Top", frameTop);
+                GifReadMetadataUInt(frameMetadata.Get(), L"/imgdesc/Width", metadataWidth);
+                GifReadMetadataUInt(frameMetadata.Get(), L"/imgdesc/Height", metadataHeight);
+                GifReadMetadataUInt(frameMetadata.Get(), L"/grctlext/Disposal", disposal);
+            }
+
+            ComPtr<IWICFormatConverter> converter;
+            if (FAILED(wicFactory_->CreateFormatConverter(converter.GetAddressOf())) || !converter)
+                continue;
+            hr = converter->Initialize(
+                frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                nullptr, 0.0, WICBitmapPaletteTypeCustom);
+            if (FAILED(hr))
+                continue;
+
+            std::vector<BYTE> framePixels(static_cast<size_t>(frameWidth) * static_cast<size_t>(frameHeight) * 4u);
+            hr = converter->CopyPixels(nullptr, frameWidth * 4, static_cast<UINT>(framePixels.size()), framePixels.data());
+            if (FAILED(hr))
+                continue;
+
+            const UINT drawWidth = std::min(frameWidth, logicalWidth > frameLeft ? logicalWidth - frameLeft : 0u);
+            const UINT drawHeight = std::min(frameHeight, logicalHeight > frameTop ? logicalHeight - frameTop : 0u);
+            for (UINT y = 0; y < drawHeight; ++y)
+            {
+                for (UINT x = 0; x < drawWidth; ++x)
+                {
+                    const BYTE* src = framePixels.data() + (static_cast<size_t>(y) * frameWidth + x) * 4u;
+                    BYTE* dst = canvas.data() + (static_cast<size_t>(frameTop + y) * logicalWidth + frameLeft + x) * 4u;
+                    const UINT alpha = src[3];
+                    if (alpha == 0)
+                        continue;
+                    if (alpha == 255)
+                    {
+                        memcpy(dst, src, 4);
+                        continue;
+                    }
+                    const UINT inverse = 255u - alpha;
+                    dst[0] = static_cast<BYTE>((src[0] * alpha + dst[0] * inverse + 127u) / 255u);
+                    dst[1] = static_cast<BYTE>((src[1] * alpha + dst[1] * inverse + 127u) / 255u);
+                    dst[2] = static_cast<BYTE>((src[2] * alpha + dst[2] * inverse + 127u) / 255u);
+                    dst[3] = 255;
+                }
+            }
+
+            GifDecodedFrame decoded;
+            decoded.width = logicalWidth;
+            decoded.height = logicalHeight;
+            decoded.pixels = canvas;
+            frames.push_back(std::move(decoded));
+
+            previousDisposal = disposal;
+            previousRect.left = static_cast<LONG>(frameLeft);
+            previousRect.top = static_cast<LONG>(frameTop);
+            previousRect.right = static_cast<LONG>(frameLeft + std::min(metadataWidth, drawWidth));
+            previousRect.bottom = static_cast<LONG>(frameTop + std::min(metadataHeight, drawHeight));
+        }
+
+        return !frames.empty();
+    }
+
+    static uint32_t GifPackedRgb(const BYTE* pixel)
+    {
+        return static_cast<uint32_t>(pixel[2]) |
+            (static_cast<uint32_t>(pixel[1]) << 8) |
+            (static_cast<uint32_t>(pixel[0]) << 16);
+    }
+
+    static int GifRgbDistanceSquared(uint32_t a, uint32_t b)
+    {
+        const int ar = static_cast<int>(a & 0xFFu);
+        const int ag = static_cast<int>((a >> 8) & 0xFFu);
+        const int ab = static_cast<int>((a >> 16) & 0xFFu);
+        const int br = static_cast<int>(b & 0xFFu);
+        const int bg = static_cast<int>((b >> 8) & 0xFFu);
+        const int bb = static_cast<int>((b >> 16) & 0xFFu);
+        const int dr = ar - br;
+        const int dg = ag - bg;
+        const int db = ab - bb;
+        return dr * dr + dg * dg + db * db;
+    }
+
+    static uint32_t GifDominantSquareColor(const GifDecodedFrame& frame, int left, int top, int squareSize)
+    {
+        std::unordered_map<uint32_t, int> counts;
+        const int inset = std::max(1, squareSize / 18);
+        const int step = std::max(1, squareSize / 30);
+        for (int y = top + inset; y < top + squareSize - inset; y += step)
+        {
+            for (int x = left + inset; x < left + squareSize - inset; x += step)
+            {
+                if (x < 0 || y < 0 || x >= static_cast<int>(frame.width) || y >= static_cast<int>(frame.height))
+                    continue;
+                const BYTE* pixel = frame.pixels.data() + (static_cast<size_t>(y) * frame.width + static_cast<size_t>(x)) * 4u;
+                if (pixel[3] < 64)
+                    continue;
+                ++counts[GifPackedRgb(pixel)];
+            }
+        }
+
+        uint32_t bestColor = 0;
+        int bestCount = -1;
+        for (const auto& item : counts)
+        {
+            if (item.second > bestCount)
+            {
+                bestCount = item.second;
+                bestColor = item.first;
+            }
+        }
+        return bestColor;
+    }
+
+    static double GifBoardCandidateScore(const GifDecodedFrame& frame, const GifBoardRect& rect)
+    {
+        if (!rect.valid() || rect.left < 0 || rect.top < 0 ||
+            rect.left + rect.squareSize * 8 > static_cast<int>(frame.width) ||
+            rect.top + rect.squareSize * 8 > static_cast<int>(frame.height))
+        {
+            return -1.0e30;
+        }
+
+        std::array<uint32_t, 64> colors{};
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                colors[static_cast<size_t>(row * 8 + col)] = GifDominantSquareColor(
+                    frame, rect.left + col * rect.squareSize, rect.top + row * rect.squareSize, rect.squareSize);
+            }
+        }
+
+        auto averageParity = [&](int parity) -> uint32_t {
+            long long r = 0, g = 0, b = 0, count = 0;
+            for (int row = 0; row < 8; ++row)
+            {
+                for (int col = 0; col < 8; ++col)
+                {
+                    if (((row + col) & 1) != parity)
+                        continue;
+                    const uint32_t color = colors[static_cast<size_t>(row * 8 + col)];
+                    r += color & 0xFFu;
+                    g += (color >> 8) & 0xFFu;
+                    b += (color >> 16) & 0xFFu;
+                    ++count;
+                }
+            }
+            if (count <= 0)
+                return 0;
+            return static_cast<uint32_t>(r / count) |
+                (static_cast<uint32_t>(g / count) << 8) |
+                (static_cast<uint32_t>(b / count) << 16);
+            };
+
+        const uint32_t parity0 = averageParity(0);
+        const uint32_t parity1 = averageParity(1);
+        double within = 0.0;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const uint32_t expected = ((row + col) & 1) == 0 ? parity0 : parity1;
+                within += GifRgbDistanceSquared(colors[static_cast<size_t>(row * 8 + col)], expected);
+            }
+        }
+        within /= 64.0;
+        const double between = static_cast<double>(GifRgbDistanceSquared(parity0, parity1));
+        return between - within * 0.35;
+    }
+
+    static GifBoardRect DetectGifBoardRect(const GifDecodedFrame& frame)
+    {
+        GifBoardRect best{};
+        double bestScore = -1.0e30;
+        auto consider = [&](GifBoardRect candidate) {
+            const double score = GifBoardCandidateScore(frame, candidate);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = candidate;
+            }
+            };
+
+        if (frame.width == frame.height && frame.width >= 160)
+            consider(GifBoardRect{ 0, 0, static_cast<int>(frame.width / 8) });
+
+        const int width = static_cast<int>(frame.width);
+        const int height = static_cast<int>(frame.height);
+        const int margin = 24;
+        const int header = 52;
+        for (int evalReserve : { 0, 56 })
+        {
+            for (int extraFooter = 58; extraFooter <= 160; extraFooter += 18)
+            {
+                const int boardSize = std::min(width - margin * 2 - evalReserve, height - header - extraFooter - margin);
+                const int square = boardSize / 8;
+                if (square < 20)
+                    continue;
+                const int exact = square * 8;
+                const int boardAreaLeft = margin + evalReserve;
+                const int boardAreaWidth = width - margin - boardAreaLeft;
+                const int left = boardAreaLeft + std::max(0, (boardAreaWidth - exact) / 2);
+                consider(GifBoardRect{ left, header, square });
+            }
+        }
+
+        if (bestScore < 800.0)
+            return GifBoardRect{};
+        return best;
+    }
+
+    static bool GifPiecesEqual(const Piece& a, const Piece& b)
+    {
+        return a.type == b.type && a.color == b.color;
+    }
+
+    static Board GifStandardStartBoard()
+    {
+        Board board{};
+        board[0][0] = { PieceType::Rook, PieceColor::Black };
+        board[0][1] = { PieceType::Knight, PieceColor::Black };
+        board[0][2] = { PieceType::Bishop, PieceColor::Black };
+        board[0][3] = { PieceType::Queen, PieceColor::Black };
+        board[0][4] = { PieceType::King, PieceColor::Black };
+        board[0][5] = { PieceType::Bishop, PieceColor::Black };
+        board[0][6] = { PieceType::Knight, PieceColor::Black };
+        board[0][7] = { PieceType::Rook, PieceColor::Black };
+        for (int col = 0; col < 8; ++col)
+            board[1][col] = { PieceType::Pawn, PieceColor::Black };
+
+        board[7][0] = { PieceType::Rook, PieceColor::White };
+        board[7][1] = { PieceType::Knight, PieceColor::White };
+        board[7][2] = { PieceType::Bishop, PieceColor::White };
+        board[7][3] = { PieceType::Queen, PieceColor::White };
+        board[7][4] = { PieceType::King, PieceColor::White };
+        board[7][5] = { PieceType::Bishop, PieceColor::White };
+        board[7][6] = { PieceType::Knight, PieceColor::White };
+        board[7][7] = { PieceType::Rook, PieceColor::White };
+        for (int col = 0; col < 8; ++col)
+            board[6][col] = { PieceType::Pawn, PieceColor::White };
+        return board;
+    }
+
+    static CastlingRights GifInferCastlingRights(const Board& board)
+    {
+        CastlingRights rights{};
+        rights.whiteKingSide =
+            board[7][4].type == PieceType::King && board[7][4].color == PieceColor::White &&
+            board[7][7].type == PieceType::Rook && board[7][7].color == PieceColor::White;
+        rights.whiteQueenSide =
+            board[7][4].type == PieceType::King && board[7][4].color == PieceColor::White &&
+            board[7][0].type == PieceType::Rook && board[7][0].color == PieceColor::White;
+        rights.blackKingSide =
+            board[0][4].type == PieceType::King && board[0][4].color == PieceColor::Black &&
+            board[0][7].type == PieceType::Rook && board[0][7].color == PieceColor::Black;
+        rights.blackQueenSide =
+            board[0][4].type == PieceType::King && board[0][4].color == PieceColor::Black &&
+            board[0][0].type == PieceType::Rook && board[0][0].color == PieceColor::Black;
+        return rights;
+    }
+
+    static COLORREF GifPackedToColorRef(uint32_t packed)
+    {
+        return RGB(
+            static_cast<BYTE>(packed & 0xFFu),
+            static_cast<BYTE>((packed >> 8) & 0xFFu),
+            static_cast<BYTE>((packed >> 16) & 0xFFu));
+    }
+
+    double GifDirectXPieceTemplateError(
+        const GifDecodedFrame& frame,
+        int left,
+        int top,
+        int squareSize,
+        const Piece& candidate,
+        uint32_t background) const
+    {
+        if (squareSize <= 0)
+            return 1.0e30;
+
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = squareSize;
+        bitmapInfo.bmiHeader.biHeight = -squareSize;
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!bitmap || !dc || !bits)
+        {
+            if (dc)
+                DeleteDC(dc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return 1.0e30;
+        }
+
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+        RECT squareRect{ 0, 0, squareSize, squareSize };
+        HBRUSH backgroundBrush = CreateSolidBrush(GifPackedToColorRef(background));
+        FillRect(dc, &squareRect, backgroundBrush);
+        DeleteObject(backgroundBrush);
+
+        if (candidate.type != PieceType::None)
+        {
+            const GifPieceSprite* sprite = GifSpriteForPiece(candidate);
+            if (sprite && sprite->valid())
+                GifDrawPieceSprite(dc, *sprite, squareRect);
+        }
+        GdiFlush();
+
+        const BYTE* generated = static_cast<const BYTE*>(bits);
+        const int inset = std::max(2, squareSize / 24);
+        const int step = squareSize >= 72 ? 2 : 1;
+        long double error = 0.0;
+        long long samples = 0;
+        long long maskMismatch = 0;
+
+        for (int y = inset; y < squareSize - inset; y += step)
+        {
+            for (int x = inset; x < squareSize - inset; x += step)
+            {
+                // Ignore the small coordinate-label corners used by the client exporter.
+                if ((x < squareSize / 4 && y < squareSize / 4) ||
+                    (x > squareSize * 3 / 4 && y > squareSize * 3 / 4))
+                {
+                    continue;
+                }
+
+                const int sourceX = left + x;
+                const int sourceY = top + y;
+                if (sourceX < 0 || sourceY < 0 ||
+                    sourceX >= static_cast<int>(frame.width) || sourceY >= static_cast<int>(frame.height))
+                {
+                    continue;
+                }
+
+                const BYTE* observed = frame.pixels.data() +
+                    (static_cast<size_t>(sourceY) * frame.width + static_cast<size_t>(sourceX)) * 4u;
+                const BYTE* expected = generated +
+                    (static_cast<size_t>(y) * static_cast<size_t>(squareSize) + static_cast<size_t>(x)) * 4u;
+
+                const uint32_t observedColor = GifPackedRgb(observed);
+                const uint32_t expectedColor = GifPackedRgb(expected);
+                const int observedFromBackground = GifRgbDistanceSquared(observedColor, background);
+                const int expectedFromBackground = GifRgbDistanceSquared(expectedColor, background);
+                const bool observedForeground = observedFromBackground > 900;
+                const bool expectedForeground = expectedFromBackground > 900;
+
+                if (!observedForeground && !expectedForeground)
+                    continue;
+
+                error += static_cast<long double>(GifRgbDistanceSquared(observedColor, expectedColor));
+                if (observedForeground != expectedForeground)
+                    ++maskMismatch;
+                ++samples;
+            }
+        }
+
+        SelectObject(dc, oldBitmap);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+
+        if (samples <= 0)
+            return candidate.type == PieceType::None ? 0.0 : 1.0e30;
+        return static_cast<double>(error / static_cast<long double>(samples)) +
+            static_cast<double>(maskMismatch) * 220.0 / static_cast<double>(samples);
+    }
+
+    Piece ClassifyDirectXChessGifPiece(
+        const GifDecodedFrame& frame,
+        int left,
+        int top,
+        int squareSize,
+        bool& confident) const
+    {
+        confident = false;
+        const uint32_t background = GifDominantSquareColor(frame, left, top, squareSize);
+        const Piece empty{};
+        const double emptyError = GifDirectXPieceTemplateError(frame, left, top, squareSize, empty, background);
+
+        const Piece candidates[] = {
+            { PieceType::King, PieceColor::White },
+            { PieceType::Queen, PieceColor::White },
+            { PieceType::Rook, PieceColor::White },
+            { PieceType::Bishop, PieceColor::White },
+            { PieceType::Knight, PieceColor::White },
+            { PieceType::Pawn, PieceColor::White },
+            { PieceType::King, PieceColor::Black },
+            { PieceType::Queen, PieceColor::Black },
+            { PieceType::Rook, PieceColor::Black },
+            { PieceType::Bishop, PieceColor::Black },
+            { PieceType::Knight, PieceColor::Black },
+            { PieceType::Pawn, PieceColor::Black }
+        };
+
+        Piece bestPiece{};
+        double bestError = 1.0e30;
+        double secondError = 1.0e30;
+        for (const Piece& candidate : candidates)
+        {
+            const double error = GifDirectXPieceTemplateError(frame, left, top, squareSize, candidate, background);
+            if (error < bestError)
+            {
+                secondError = bestError;
+                bestError = error;
+                bestPiece = candidate;
+            }
+            else if (error < secondError)
+            {
+                secondError = error;
+            }
+        }
+
+        if (emptyError <= bestError * 0.82)
+        {
+            confident = true;
+            return Piece{};
+        }
+
+        if (bestError < emptyError * 0.78 && bestError < secondError * 0.94)
+        {
+            confident = true;
+            return bestPiece;
+        }
+        return Piece{};
+    }
+
+    static int GifBoardStandardMatchCount(const Board& board)
+    {
+        const Board standard = GifStandardStartBoard();
+        int matches = 0;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                if (GifPiecesEqual(board[row][col], standard[row][col]))
+                    ++matches;
+            }
+        }
+        return matches;
+    }
+
+    static int GifBoardOrientationHeuristic(const Board& board)
+    {
+        int score = 0;
+        int whiteKings = 0;
+        int blackKings = 0;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board[row][col];
+                if (piece.type == PieceType::None)
+                    continue;
+                if (piece.color == PieceColor::White)
+                    score += row * 2 - 7;
+                else if (piece.color == PieceColor::Black)
+                    score += 7 - row * 2;
+                if (piece.type == PieceType::King && piece.color == PieceColor::White)
+                    ++whiteKings;
+                if (piece.type == PieceType::King && piece.color == PieceColor::Black)
+                    ++blackKings;
+            }
+        }
+        if (whiteKings == 1 && blackKings == 1)
+            score += 200;
+        else
+            score -= 500;
+        score += GifBoardStandardMatchCount(board) * 8;
+        return score;
+    }
+
+    bool TryExtractDirectXChessInitialBoard(
+        const GifDecodedFrame& frame,
+        const GifBoardRect& rect,
+        Board& outBoard,
+        bool& whiteAtBottom) const
+    {
+        outBoard = {};
+        whiteAtBottom = true;
+
+        // DirectXChess exports use the fixed header/board composition. Full-board
+        // GIFs such as Chess.com normally begin at (0,0), so leave those to the
+        // generic legal-transition importer below.
+        if (!rect.valid() || rect.top < 44 || rect.top > 60 || frame.width == frame.height)
+            return false;
+
+        Board displayBoard{};
+        int confidentSquares = 0;
+        int recognizedPieces = 0;
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                bool confident = false;
+                Piece piece = ClassifyDirectXChessGifPiece(
+                    frame,
+                    rect.left + displayCol * rect.squareSize,
+                    rect.top + displayRow * rect.squareSize,
+                    rect.squareSize,
+                    confident);
+                displayBoard[displayRow][displayCol] = piece;
+                if (confident)
+                    ++confidentSquares;
+                if (piece.type != PieceType::None)
+                    ++recognizedPieces;
+            }
+        }
+
+        if (confidentSquares < 54 || recognizedPieces < 2 || recognizedPieces > 32)
+            return false;
+
+        Board whiteBottomBoard{};
+        Board blackBottomBoard{};
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                whiteBottomBoard[displayRow][displayCol] = displayBoard[displayRow][displayCol];
+                blackBottomBoard[7 - displayRow][7 - displayCol] = displayBoard[displayRow][displayCol];
+            }
+        }
+
+        const int whiteBottomScore = GifBoardOrientationHeuristic(whiteBottomBoard);
+        const int blackBottomScore = GifBoardOrientationHeuristic(blackBottomBoard);
+        whiteAtBottom = whiteBottomScore >= blackBottomScore;
+        outBoard = whiteAtBottom ? whiteBottomBoard : blackBottomBoard;
+        return std::max(whiteBottomScore, blackBottomScore) > 0;
+    }
+
+    static PieceColor ClassifyGifSquare(const GifDecodedFrame& frame, int left, int top, int squareSize)
+    {
+        if (squareSize <= 0)
+            return PieceColor::None;
+
+        const uint32_t background = GifDominantSquareColor(frame, left, top, squareSize);
+        const int inset = std::max(1, squareSize / 30);
+        long long foreground = 0;
+        long long brightForeground = 0;
+        long long foregroundLuma = 0;
+        long long sampled = 0;
+
+        for (int y = top + inset; y < top + squareSize - inset; ++y)
+        {
+            for (int x = left + inset; x < left + squareSize - inset; ++x)
+            {
+                if (x < 0 || y < 0 || x >= static_cast<int>(frame.width) || y >= static_cast<int>(frame.height))
+                    continue;
+                const BYTE* pixel = frame.pixels.data() + (static_cast<size_t>(y) * frame.width + static_cast<size_t>(x)) * 4u;
+                if (pixel[3] < 64)
+                    continue;
+                ++sampled;
+                const uint32_t color = GifPackedRgb(pixel);
+                if (GifRgbDistanceSquared(color, background) <= 625)
+                    continue;
+
+                ++foreground;
+                const int luma = (static_cast<int>(pixel[0]) + static_cast<int>(pixel[1]) + static_cast<int>(pixel[2])) / 3;
+                foregroundLuma += luma;
+                if (luma > 215)
+                    ++brightForeground;
+            }
+        }
+
+        if (sampled <= 0 || static_cast<double>(foreground) / static_cast<double>(sampled) < 0.045)
+            return PieceColor::None;
+
+        const double brightRatio = static_cast<double>(brightForeground) / static_cast<double>(sampled);
+        const double averageForegroundLuma = foreground > 0 ? static_cast<double>(foregroundLuma) / static_cast<double>(foreground) : 0.0;
+        return (brightRatio > 0.035 || averageForegroundLuma > 125.0) ? PieceColor::White : PieceColor::Black;
+    }
+
+    static GifObservedBoard ExtractGifObservedBoard(const GifDecodedFrame& frame, const GifBoardRect& rect, bool whiteAtBottom)
+    {
+        GifObservedBoard observed{};
+        for (auto& row : observed)
+            row.fill(PieceColor::None);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const PieceColor color = ClassifyGifSquare(
+                    frame,
+                    rect.left + displayCol * rect.squareSize,
+                    rect.top + displayRow * rect.squareSize,
+                    rect.squareSize);
+                const int boardRow = whiteAtBottom ? displayRow : 7 - displayRow;
+                const int boardCol = whiteAtBottom ? displayCol : 7 - displayCol;
+                observed[boardRow][boardCol] = color;
+            }
+        }
+        return observed;
+    }
+
+    static bool GifObservedBoardsEqual(const GifObservedBoard& a, const GifObservedBoard& b)
+    {
+        return a == b;
+    }
+
+    static int GifObservationMismatch(const Board& board, const GifObservedBoard& observed)
+    {
+        int mismatch = 0;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board[row][col];
+                const PieceColor expected = piece.type == PieceType::None ? PieceColor::None : piece.color;
+                if (expected != observed[row][col])
+                    ++mismatch;
+            }
+        }
+        return mismatch;
+    }
+
+    std::vector<Move> AllLegalMovesForCurrentGifPosition() const
+    {
+        std::vector<Move> moves;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board_[row][col];
+                if (piece.type != PieceType::None && piece.color == currentTurn_)
+                {
+                    const std::vector<Move> fromMoves = GenerateLegalMovesFrom(Square{ row, col });
+                    moves.insert(moves.end(), fromMoves.begin(), fromMoves.end());
+                }
+            }
+        }
+        return moves;
+    }
+
+    int BestGifTransitionMismatch(const GifObservedBoard& observed, Move* bestMove) const
+    {
+        int bestMismatch = GifObservationMismatch(board_, observed);
+        if (bestMove)
+            *bestMove = Move{};
+
+        const std::vector<Move> legalMoves = AllLegalMovesForCurrentGifPosition();
+        for (const Move& move : legalMoves)
+        {
+            Board candidate = board_;
+            ApplyMoveToBoard(candidate, move);
+            const int mismatch = GifObservationMismatch(candidate, observed);
+            const bool preferPromotionQueen = mismatch == bestMismatch &&
+                bestMove && move.promotion == PieceType::Queen && bestMove->promotion != PieceType::Queen;
+            if (mismatch < bestMismatch || preferPromotionQueen)
+            {
+                bestMismatch = mismatch;
+                if (bestMove)
+                    *bestMove = move;
+            }
+        }
+        return bestMismatch;
+    }
+
+    bool LoadGifVisualFrames(const std::vector<GifDecodedFrame>& frames, int& loadedPly, std::wstring& errorText, bool& usedLegacyDirectXChess)
+    {
+        loadedPly = 0;
+        errorText.clear();
+        usedLegacyDirectXChess = false;
+        if (frames.empty())
+        {
+            errorText = L"GIF contains no decodable frames";
+            return false;
+        }
+
+        const GifBoardRect boardRect = DetectGifBoardRect(frames.front());
+        if (!boardRect.valid())
+        {
+            errorText = L"Could not locate an 8x8 chessboard in the GIF";
+            return false;
+        }
+
+        const Board savedBoard = board_;
+        const Board savedInitialBoard = initialBoard_;
+        const Board savedViewedBoard = viewedBoard_;
+        const int savedViewedPly = viewedPly_;
+        const PieceColor savedTurn = currentTurn_;
+        const CastlingRights savedCastling = castlingRights_;
+        const Square savedEnPassant = enPassantTarget_;
+        const int savedHalfmove = halfmoveClock_;
+        const int savedFullmove = fullmoveNumber_;
+        const bool savedGameOver = gameOver_;
+        const bool savedDrawByRepetition = drawByRepetition_;
+        const bool savedDrawByLoneKnight = drawByLoneKnight_;
+        const int savedRepetitionDrawCount = repetitionDrawCount_;
+        const bool savedBoardEdited = boardEditedPosition_;
+        const std::vector<MoveRecord> savedHistory = history_;
+        const std::wstring savedLastMoveQuality = lastMoveQualityText_;
+        const Square savedLastMoveBadgeSquare = lastMoveBadgeSquare_;
+        const MoveQualityKind savedLastMoveKind = lastMoveQualityKind_;
+        const bool savedLastMoveTop = lastMoveWasEngineTopChoice_;
+
+        auto restoreSavedState = [&]() {
+            board_ = savedBoard;
+            initialBoard_ = savedInitialBoard;
+            viewedBoard_ = savedViewedBoard;
+            viewedPly_ = savedViewedPly;
+            currentTurn_ = savedTurn;
+            castlingRights_ = savedCastling;
+            enPassantTarget_ = savedEnPassant;
+            halfmoveClock_ = savedHalfmove;
+            fullmoveNumber_ = savedFullmove;
+            gameOver_ = savedGameOver;
+            drawByRepetition_ = savedDrawByRepetition;
+            drawByLoneKnight_ = savedDrawByLoneKnight;
+            repetitionDrawCount_ = savedRepetitionDrawCount;
+            boardEditedPosition_ = savedBoardEdited;
+            history_ = savedHistory;
+            lastMoveQualityText_ = savedLastMoveQuality;
+            lastMoveBadgeSquare_ = savedLastMoveBadgeSquare;
+            lastMoveQualityKind_ = savedLastMoveKind;
+            lastMoveWasEngineTopChoice_ = savedLastMoveTop;
+            UpdateMoveNavButtons();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            };
+
+        Board legacyInitialBoard{};
+        bool whiteAtBottom = true;
+        usedLegacyDirectXChess = TryExtractDirectXChessInitialBoard(
+            frames.front(), boardRect, legacyInitialBoard, whiteAtBottom);
+
+        ResetBoard();
+
+        if (usedLegacyDirectXChess)
+        {
+            board_ = legacyInitialBoard;
+            initialBoard_ = legacyInitialBoard;
+            viewedBoard_ = legacyInitialBoard;
+            viewedPly_ = -1;
+            castlingRights_ = GifInferCastlingRights(legacyInitialBoard);
+            enPassantTarget_ = {};
+            halfmoveClock_ = 0;
+            fullmoveNumber_ = 1;
+            history_.clear();
+            ClearOptionalDrawState();
+            gameOver_ = false;
+
+            // The image itself does not encode side-to-move. Try both sides against
+            // the first completed transition and keep the side producing the best
+            // legal board match. White remains the fallback for a one-frame GIF.
+            int bestWhiteMismatch = 65;
+            int bestBlackMismatch = 65;
+            const Board inferenceBoard = board_;
+            const CastlingRights inferenceCastling = castlingRights_;
+            const size_t probeCount = std::min<size_t>(frames.size(), 16);
+            for (size_t probe = 1; probe < probeCount; ++probe)
+            {
+                const GifObservedBoard observed = ExtractGifObservedBoard(frames[probe], boardRect, whiteAtBottom);
+                if (GifObservationMismatch(inferenceBoard, observed) == 0)
+                    continue;
+
+                board_ = inferenceBoard;
+                castlingRights_ = inferenceCastling;
+                currentTurn_ = PieceColor::White;
+                bestWhiteMismatch = std::min(bestWhiteMismatch, BestGifTransitionMismatch(observed, nullptr));
+                board_ = inferenceBoard;
+                castlingRights_ = inferenceCastling;
+                currentTurn_ = PieceColor::Black;
+                bestBlackMismatch = std::min(bestBlackMismatch, BestGifTransitionMismatch(observed, nullptr));
+                if ((bestWhiteMismatch == 0 && bestBlackMismatch > 0) ||
+                    (bestBlackMismatch == 0 && bestWhiteMismatch > 0))
+                {
+                    break;
+                }
+            }
+            board_ = inferenceBoard;
+            castlingRights_ = inferenceCastling;
+            currentTurn_ = bestBlackMismatch < bestWhiteMismatch ? PieceColor::Black : PieceColor::White;
+            initialBoard_ = board_;
+            viewedBoard_ = board_;
+        }
+        else
+        {
+            const GifObservedBoard firstWhiteBottom = ExtractGifObservedBoard(frames.front(), boardRect, true);
+            const GifObservedBoard firstBlackBottom = ExtractGifObservedBoard(frames.front(), boardRect, false);
+            const int whiteBottomMismatch = BestGifTransitionMismatch(firstWhiteBottom, nullptr);
+            const int blackBottomMismatch = BestGifTransitionMismatch(firstBlackBottom, nullptr);
+            whiteAtBottom = whiteBottomMismatch <= blackBottomMismatch;
+        }
+
+        bool sawRecognizedBoard = false;
+        bool haveLastObservation = false;
+        GifObservedBoard lastObservation{};
+
+        for (const GifDecodedFrame& frame : frames)
+        {
+            if (frame.width != frames.front().width || frame.height != frames.front().height)
+                continue;
+
+            const GifObservedBoard observed = ExtractGifObservedBoard(frame, boardRect, whiteAtBottom);
+            if (haveLastObservation && GifObservedBoardsEqual(observed, lastObservation))
+                continue;
+            lastObservation = observed;
+            haveLastObservation = true;
+
+            const int currentMismatch = GifObservationMismatch(board_, observed);
+            if (currentMismatch == 0)
+            {
+                sawRecognizedBoard = true;
+                continue;
+            }
+
+            Move transition;
+            const int bestMismatch = BestGifTransitionMismatch(observed, &transition);
+            if (bestMismatch == 0 && transition.from.valid() && transition.to.valid())
+            {
+                MakeMove(transition);
+                ++loadedPly;
+                sawRecognizedBoard = true;
+            }
+            // Frames during Chess.com piece animation generally do not correspond
+            // to a legal completed position. Ignore them until a stable frame does.
+        }
+
+        if (!sawRecognizedBoard)
+        {
+            restoreSavedState();
+            errorText = L"No legal chess positions could be reconstructed from the GIF";
+            return false;
+        }
+
+        boardEditedPosition_ = false;
+        viewedPly_ = -1;
+        viewedBoard_ = board_;
+        ClearSelection();
+        ClearLiveMoveBadge();
+        UpdateMoveNavButtons();
+        UpdateGameStatus();
+        RebuildMoveQualityStats();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+
+        if (WantsMoveReviewAnalysis())
+        {
+            ++positionAnalysisToken_;
+            AnalyzeAllUnanalyzedMoves();
+        }
+        else
+        {
+            StartPositionAnalysis(BuildFen());
+        }
+        MaybeStartEngineMove();
+        return true;
+    }
+
+    void LoadGifFromFileDialog()
+    {
+        wchar_t path[MAX_PATH]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"GIF files (*.gif)\0*.gif\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        ofn.lpstrDefExt = L"gif";
+
+        if (!GetOpenFileNameW(&ofn))
+            return;
+
+        std::vector<GifDecodedFrame> frames;
+        std::string embeddedPgn;
+        HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        const bool decoded = DecodeGifFrames(path, frames, embeddedPgn);
+        SetCursor(previousCursor);
+
+        if (!decoded)
+        {
+            engineStatusText_ = L"Could not decode GIF";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        if (!TrimAscii(embeddedPgn).empty())
+        {
+            LoadPgnText(embeddedPgn);
+            engineStatusText_ = L"Loaded GIF using embedded DirectXChess PGN: " + std::to_wstring(history_.size()) + L" ply";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        int loadedPly = 0;
+        std::wstring errorText;
+        bool usedLegacyDirectXChess = false;
+        previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        const bool loaded = LoadGifVisualFrames(frames, loadedPly, errorText, usedLegacyDirectXChess);
+        SetCursor(previousCursor);
+
+        if (loaded)
+        {
+            engineStatusText_ = usedLegacyDirectXChess
+                ? L"Loaded legacy DirectXChess GIF visually: " + std::to_wstring(loadedPly) + L" ply"
+                : L"Loaded GIF visually: " + std::to_wstring(loadedPly) + L" ply";
+        }
+        else
+            engineStatusText_ = L"GIF import failed: " + errorText;
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     void LoadPgnFromFileDialog()
     {
         wchar_t path[MAX_PATH]{};
@@ -21513,6 +22839,7 @@ private:
         const int savedFullmove = fullmoveNumber_;
         const bool savedGameOver = gameOver_;
         const bool savedDrawByRepetition = drawByRepetition_;
+        const bool savedDrawByLoneKnight = drawByLoneKnight_;
         const int savedRepetitionDrawCount = repetitionDrawCount_;
         const bool savedBoardEdited = boardEditedPosition_;
         const std::vector<MoveRecord> savedHistory = history_;
@@ -21533,6 +22860,7 @@ private:
             fullmoveNumber_ = savedFullmove;
             gameOver_ = savedGameOver;
             drawByRepetition_ = savedDrawByRepetition;
+            drawByLoneKnight_ = savedDrawByLoneKnight;
             repetitionDrawCount_ = savedRepetitionDrawCount;
             boardEditedPosition_ = savedBoardEdited;
             history_ = savedHistory;
@@ -22594,6 +23922,7 @@ private:
     HWND playWhiteRadio_ = nullptr;
     HWND playBlackRadio_ = nullptr;
     HWND loadPgnButton_ = nullptr;
+    HWND loadGifButton_ = nullptr;
     HWND pastePgnButton_ = nullptr;
     HWND copyPgnButton_ = nullptr;
     HWND savePgnButton_ = nullptr;
@@ -22626,6 +23955,7 @@ private:
     HWND gifExportUseAssetPiecesCheck_ = nullptr;
     HWND gifExportEvaluatePositionCheck_ = nullptr;
     HWND gifExportShowLinesCheck_ = nullptr;
+    HWND gifExportEmbedPgnCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
@@ -22636,6 +23966,7 @@ private:
     bool gifExportUseAssetPieces_ = true;
     bool gifExportEvaluatePosition_ = false;
     bool gifExportShowLines_ = false;
+    bool gifExportEmbedPgn_ = true;
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
@@ -22689,7 +24020,7 @@ private:
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionLabels_{};
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionEdits_{};
     std::array<HFONT, kCustomOptionLabelFontCount> customOptionLabelFonts_{};
-    HWND retryLowerDepthCheck_ = nullptr;
+    HWND drawsCheck_ = nullptr;
     HWND cancelAnalysisButton_ = nullptr;
     HWND cancelPlayEngineButton_ = nullptr;
     HWND firstMoveButton_ = nullptr;
@@ -22820,12 +24151,17 @@ private:
     Square boardEditDragFrom_{};
     bool boardEditDragging_ = false;
     Piece boardEditDragPiece_{};
+    bool boardEditCopyActive_ = false;
+    Square boardEditCopySource_{};
+    Piece boardEditCopyPiece_{};
     bool pendingPremoveActive_ = false;
     bool pendingPremoveAwaitingConfirmation_ = false;
     Move pendingPremoveMove_{};
     PieceColor pendingPremoveColor_ = PieceColor::None;
     float boardEditDragX_ = 0.0f;
     float boardEditDragY_ = 0.0f;
+    float boardEditCopyX_ = 0.0f;
+    float boardEditCopyY_ = 0.0f;
     bool playableDragging_ = false;
     bool playableDragMoved_ = false;
     bool playableDragStartedWaitingForTurn_ = false;
@@ -22950,6 +24286,7 @@ private:
     int whiteClockMs_ = 0;
     int blackClockMs_ = 0;
     bool drawByRepetition_ = false;
+    bool drawByLoneKnight_ = false;
     int repetitionDrawCount_ = 0;
     bool analysisEngineRestartPending_ = false;
     bool analysisRestartPending_ = false;
