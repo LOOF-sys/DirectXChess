@@ -2955,7 +2955,7 @@ private:
                     else
                     {
                         CheckEnabledDrawRulesAfterMove();
-                        engineStatusText_ = L"Optional draws enabled: threefold repetition and lone-knight draw.";
+                        engineStatusText_ = L"Optional draws enabled: threefold repetition.";
                     }
                     ScheduleMaybeStartEngineMove();
                     UpdateGameStatus();
@@ -11582,7 +11582,7 @@ private:
 
         if (!DrawsEnabled())
             ClearOptionalDrawState();
-        else if (RepetitionDrawModeApplies() && !drawByRepetition_ && !drawByLoneKnight_)
+        else if (RepetitionDrawModeApplies() && !drawByRepetition_)
             CheckEnabledDrawRulesAfterMove();
 
         if (drawByRepetition_)
@@ -11595,13 +11595,6 @@ private:
                 statusText_ += std::to_wstring(repetitionDrawCount_);
                 statusText_ += L" repetitions)";
             }
-            return;
-        }
-
-        if (drawByLoneKnight_)
-        {
-            gameOver_ = true;
-            statusText_ = L"Draw: one side has only a king and knight";
             return;
         }
 
@@ -12386,45 +12379,12 @@ private:
     void ClearOptionalDrawState()
     {
         drawByRepetition_ = false;
-        drawByLoneKnight_ = false;
         repetitionDrawCount_ = 0;
-    }
-
-    bool SideHasOnlyKingAndSingleKnight(PieceColor color) const
-    {
-        int kingCount = 0;
-        int knightCount = 0;
-        int otherPieceCount = 0;
-
-        for (int row = 0; row < 8; ++row)
-        {
-            for (int col = 0; col < 8; ++col)
-            {
-                const Piece& piece = board_[row][col];
-                if (piece.color != color || piece.type == PieceType::None)
-                    continue;
-
-                if (piece.type == PieceType::King)
-                    ++kingCount;
-                else if (piece.type == PieceType::Knight)
-                    ++knightCount;
-                else
-                    ++otherPieceCount;
-            }
-        }
-
-        return kingCount == 1 && knightCount == 1 && otherPieceCount == 0;
-    }
-
-    bool IsLoneKnightDrawPosition() const
-    {
-        return SideHasOnlyKingAndSingleKnight(PieceColor::White) ||
-            SideHasOnlyKingAndSingleKnight(PieceColor::Black);
     }
 
     void ClearRemoteTerminalStateForNewPosition(const std::string& reason = "")
     {
-        const bool hadTerminalState = gameOver_ || drawByRepetition_ || drawByLoneKnight_ || repetitionDrawCount_ != 0;
+        const bool hadTerminalState = gameOver_ || drawByRepetition_ || repetitionDrawCount_ != 0;
         ClearOptionalDrawState();
         gameOver_ = false;
 
@@ -12453,7 +12413,6 @@ private:
         if (count >= 3)
         {
             drawByRepetition_ = true;
-            drawByLoneKnight_ = false;
             repetitionDrawCount_ = count;
             gameOver_ = true;
             engineThinking_ = false;
@@ -12464,19 +12423,6 @@ private:
             engineStatusText_ += L" (position repeated ";
             engineStatusText_ += std::to_wstring(count);
             engineStatusText_ += L" times).";
-            return true;
-        }
-
-        if (IsLoneKnightDrawPosition())
-        {
-            drawByRepetition_ = false;
-            drawByLoneKnight_ = true;
-            repetitionDrawCount_ = 0;
-            gameOver_ = true;
-            engineThinking_ = false;
-            ++engineSearchToken_;
-            ClearRemoteMoveInFlight();
-            engineStatusText_ = L"Draw: one side has only a king and knight.";
             return true;
         }
 
@@ -20426,7 +20372,7 @@ private:
     {
         if (!gameOver_)
             return "*";
-        if (drawByRepetition_ || drawByLoneKnight_)
+        if (drawByRepetition_)
             return "1/2-1/2";
 
         const bool inCheck = IsKingInCheck(board_, currentTurn_);
@@ -22629,7 +22575,6 @@ private:
         const int savedFullmove = fullmoveNumber_;
         const bool savedGameOver = gameOver_;
         const bool savedDrawByRepetition = drawByRepetition_;
-        const bool savedDrawByLoneKnight = drawByLoneKnight_;
         const int savedRepetitionDrawCount = repetitionDrawCount_;
         const bool savedBoardEdited = boardEditedPosition_;
         const std::vector<MoveRecord> savedHistory = history_;
@@ -22650,7 +22595,6 @@ private:
             fullmoveNumber_ = savedFullmove;
             gameOver_ = savedGameOver;
             drawByRepetition_ = savedDrawByRepetition;
-            drawByLoneKnight_ = savedDrawByLoneKnight;
             repetitionDrawCount_ = savedRepetitionDrawCount;
             boardEditedPosition_ = savedBoardEdited;
             history_ = savedHistory;
@@ -22984,7 +22928,6 @@ private:
         const int savedFullmove = fullmoveNumber_;
         const bool savedGameOver = gameOver_;
         const bool savedDrawByRepetition = drawByRepetition_;
-        const bool savedDrawByLoneKnight = drawByLoneKnight_;
         const int savedRepetitionDrawCount = repetitionDrawCount_;
         const bool savedBoardEdited = boardEditedPosition_;
         const std::vector<MoveRecord> savedHistory = history_;
@@ -23005,7 +22948,6 @@ private:
             fullmoveNumber_ = savedFullmove;
             gameOver_ = savedGameOver;
             drawByRepetition_ = savedDrawByRepetition;
-            drawByLoneKnight_ = savedDrawByLoneKnight;
             repetitionDrawCount_ = savedRepetitionDrawCount;
             boardEditedPosition_ = savedBoardEdited;
             history_ = savedHistory;
@@ -24433,7 +24375,6 @@ private:
     int whiteClockMs_ = 0;
     int blackClockMs_ = 0;
     bool drawByRepetition_ = false;
-    bool drawByLoneKnight_ = false;
     int repetitionDrawCount_ = 0;
     bool analysisEngineRestartPending_ = false;
     bool analysisRestartPending_ = false;
