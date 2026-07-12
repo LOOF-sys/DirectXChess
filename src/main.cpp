@@ -37,6 +37,7 @@
 #include <memory>
 #include <iterator>
 #include <ctime>
+#include <utility>
 #undef small
 
 #pragma comment(lib, "d2d1.lib")
@@ -47,6 +48,7 @@
 #pragma comment(lib, "dsound.lib")
 #pragma comment(lib, "dxguid.lib")
 #pragma comment(lib, "Ws2_32.lib")
+#pragma comment(lib, "Msimg32.lib")
 
 using Microsoft::WRL::ComPtr;
 
@@ -124,6 +126,7 @@ static constexpr int ID_RANDOMIZE_LINES_CHECK = 1056;
 static constexpr int ID_PRIMARY_CUSTOM_SCROLL = 1057;
 static constexpr int ID_SECONDARY_CUSTOM_SCROLL = 1058;
 static constexpr int ID_MOVE_DELAY_EDIT = 1059;
+static constexpr int ID_EXPORT_GIF_BUTTON = 1060;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
@@ -135,6 +138,9 @@ static constexpr int ID_HUMAN_TIME_MULTIPLIER_MAX_EDIT_BASE = 1310;
 static constexpr int ID_HUMAN_TIME_THRESHOLD_EDIT_BASE = 1320;
 static constexpr int ID_HUMAN_TIME_SKIP_CHECK_BASE = 1340;
 static constexpr int ID_INSTANT_REPLY_CONDITION_CHECK_BASE = 1360;
+static constexpr int kGifExportSettingEditCount = 5;
+static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
+static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -155,6 +161,7 @@ static constexpr int ID_EDIT_BLACK_ROOK = 1213;
 static constexpr int ID_EDIT_BLACK_BISHOP = 1214;
 static constexpr int ID_EDIT_BLACK_KNIGHT = 1215;
 static constexpr int ID_EDIT_BLACK_PAWN = 1216;
+static constexpr int ID_EDIT_CLEAR_BOARD = 1217;
 
 class DebugLogBuffer
 {
@@ -525,6 +532,18 @@ struct EngineSettings
     std::string eloOptionName = "UCI_Elo";
     int humanElo = 2400;
     int humanDepthOffset = 0;
+};
+
+struct GifPieceSprite
+{
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<BYTE> pixels;
+
+    bool valid() const
+    {
+        return width > 0 && height > 0 && pixels.size() >= static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    }
 };
 
 struct CustomUciOption
@@ -2427,11 +2446,30 @@ public:
 private:
     using Board = std::array<std::array<Piece, 8>, 8>;
 
+    struct GifExportFrame
+    {
+        Board board{};
+        Square from{};
+        Square to{};
+        PieceColor turn = PieceColor::White;
+        std::wstring caption;
+    };
+
     enum class OptionsPopupKind
     {
         None,
         HumanTime,
-        InstantReply
+        InstantReply,
+        GifExport
+    };
+
+    enum GifExportSettingEditIndex
+    {
+        kGifSettingWidth = 0,
+        kGifSettingHeight,
+        kGifSettingMoveDelayMs,
+        kGifSettingStartDelayMs,
+        kGifSettingFinalDelayMs
     };
 
     enum HumanTimeSkipCheckIndex
@@ -2660,6 +2698,11 @@ private:
             if (source == instantReplyCheck_)
             {
                 ShowInstantReplyOptionsPopup(screenPoint);
+                return 0;
+            }
+            if (source == exportGifButton_)
+            {
+                ShowGifExportOptionsPopup(screenPoint);
                 return 0;
             }
             break;
@@ -2935,6 +2978,11 @@ private:
                 SavePgnToFileDialog();
                 return 0;
             }
+            if (id == ID_EXPORT_GIF_BUTTON)
+            {
+                ExportGifToFileDialog();
+                return 0;
+            }
             if (id == ID_FIRST_MOVE_BUTTON)
             {
                 JumpMoveHistoryToStart();
@@ -3160,6 +3208,78 @@ private:
         return renderTarget_->CreateBitmapFromWicBitmap(converter.Get(), nullptr, outBitmap.GetAddressOf());
     }
 
+    bool LoadGifPieceSpriteFromFile(const std::wstring& path, GifPieceSprite& outSprite)
+    {
+        outSprite = {};
+        if (!wicFactory_ || path.empty())
+            return false;
+        if (!FileExists(path))
+            return false;
+
+        ComPtr<IWICBitmapDecoder> decoder;
+        HRESULT hr = wicFactory_->CreateDecoderFromFilename(
+            path.c_str(),
+            nullptr,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+            decoder.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+
+        ComPtr<IWICBitmapFrameDecode> frame;
+        hr = decoder->GetFrame(0, frame.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+
+        UINT width = 0;
+        UINT height = 0;
+        hr = frame->GetSize(&width, &height);
+        if (FAILED(hr) || width == 0 || height == 0)
+            return false;
+
+        ComPtr<IWICFormatConverter> converter;
+        hr = wicFactory_->CreateFormatConverter(converter.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+
+        hr = converter->Initialize(
+            frame.Get(),
+            GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            nullptr,
+            0.0,
+            WICBitmapPaletteTypeMedianCut);
+        if (FAILED(hr))
+            return false;
+
+        outSprite.width = width;
+        outSprite.height = height;
+        outSprite.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+        hr = converter->CopyPixels(nullptr, width * 4, static_cast<UINT>(outSprite.pixels.size()), outSprite.pixels.data());
+        if (FAILED(hr))
+        {
+            outSprite = {};
+            return false;
+        }
+        return true;
+    }
+
+    void LoadGifPieceSprites()
+    {
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_king.png"), whiteKingGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_queen.png"), whiteQueenGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_rook.png"), whiteRookGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_bishop.png"), whiteBishopGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_knight.png"), whiteKnightGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\white_pawn.png"), whitePawnGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_king.png"), blackKingGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_queen.png"), blackQueenGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_rook.png"), blackRookGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_bishop.png"), blackBishopGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_knight.png"), blackKnightGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_pawn.png"), blackPawnGifSprite_);
+    }
+
     void LoadAssetBitmaps()
     {
         LoadBitmapFromFile(AssetPath(L"icons\\opening.png"), qualityIconBook_);
@@ -3185,6 +3305,12 @@ private:
         LoadBitmapFromFile(AssetPath(L"pieces\\black_bishop.png"), blackBishopIcon_);
         LoadBitmapFromFile(AssetPath(L"pieces\\black_knight.png"), blackKnightIcon_);
         LoadBitmapFromFile(AssetPath(L"pieces\\black_pawn.png"), blackPawnIcon_);
+
+        // ID2D1Bitmap is tied to the window render target and cannot be read back
+        // directly by the WIC/GDI GIF renderer. Load a CPU pixel copy from the
+        // exact same assets/pieces PNG files used by the board so exported GIFs
+        // use the identical piece set instead of falling back to Unicode glyphs.
+        LoadGifPieceSprites();
     }
 
     ID2D1Bitmap* QualityIconForMoveQuality(MoveQualityKind kind, bool engineTopMove) const
@@ -3474,6 +3600,7 @@ private:
         pastePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Paste PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_PASTE_PGN_BUTTON), instance_, nullptr);
         copyPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Copy PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_COPY_PGN_BUTTON), instance_, nullptr);
         savePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Save PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_PGN_BUTTON), instance_, nullptr);
+        exportGifButton_ = CreateWindowExW(0, L"BUTTON", L"Export GIF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_GIF_BUTTON), instance_, nullptr);
         // Legacy fixed extra move-delay controls are kept hidden for settings compatibility.
         // Human Time tuning now lives under the HT right-click dropdown.
         moveDelayLabel_ = CreateWindowExW(0, L"STATIC", L"Delay:", WS_CHILD, 0, 0, 44, 24, hwnd_, nullptr, instance_, nullptr);
@@ -3649,6 +3776,8 @@ private:
         x += 96;
         SetWindowPos(savePgnButton_, nullptr, x, row6, 82, 24, SWP_NOZORDER);
         x += 90;
+        SetWindowPos(exportGifButton_, nullptr, x, row6, 88, 24, SWP_NOZORDER);
+        x += 96;
         if (moveDelayLabel_)
             ShowWindow(moveDelayLabel_, SW_HIDE);
         if (moveDelayEdit_)
@@ -5735,15 +5864,39 @@ private:
         return child;
     }
 
+    void CommitGifExportPopupState(bool updateStatus)
+    {
+        if (gifExportSettingEdits_[kGifSettingWidth])
+            gifExportWidth_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingWidth], gifExportWidth_, 160, 2048);
+        if (gifExportSettingEdits_[kGifSettingHeight])
+            gifExportHeight_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingHeight], gifExportHeight_, 180, 2048);
+        if (gifExportSettingEdits_[kGifSettingMoveDelayMs])
+            gifExportMoveDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingMoveDelayMs], gifExportMoveDelayMs_, 10, 60000);
+        if (gifExportSettingEdits_[kGifSettingStartDelayMs])
+            gifExportStartDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingStartDelayMs], gifExportStartDelayMs_, 10, 60000);
+        if (gifExportSettingEdits_[kGifSettingFinalDelayMs])
+            gifExportFinalDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingFinalDelayMs], gifExportFinalDelayMs_, 10, 60000);
+        if (gifExportUseAssetPiecesCheck_)
+            gifExportUseAssetPieces_ = SendMessageW(gifExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+        if (updateStatus)
+        {
+            engineStatusText_ = L"GIF export settings updated.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
     void CloseOptionsPopup()
     {
         if (optionsPopup_ && IsWindow(optionsPopup_))
         {
             // Commit any text still sitting in the popup edit boxes before the
-            // click-away auto-close destroys those HWNDs.  Without this, values
-            // typed into the HT max boxes could be lost if the popup closed
-            // before a later application-close save happened.
-            SaveHumanTimeInstantSettingsFile();
+            // click-away auto-close destroys those HWNDs.
+            if (optionsPopupKind_ == OptionsPopupKind::GifExport)
+                CommitGifExportPopupState(false);
+            else
+                SaveHumanTimeInstantSettingsFile();
 
             HWND popup = optionsPopup_;
             optionsPopup_ = nullptr;
@@ -5765,6 +5918,8 @@ private:
         humanTimeThresholdEdits_.fill(nullptr);
         humanTimeSkipChecksControls_.fill(nullptr);
         instantReplyConditionChecks_.fill(nullptr);
+        gifExportSettingEdits_.fill(nullptr);
+        gifExportUseAssetPiecesCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -5910,6 +6065,76 @@ private:
             SetFocus(instantReplyConditionChecks_[0]);
     }
 
+    void ShowGifExportOptionsPopup(POINT screenPoint)
+    {
+        CloseOptionsPopup();
+        EnsureOptionsPopupClass();
+
+        const int popupW = 286;
+        const int popupH = 218;
+        screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
+        optionsPopupKind_ = OptionsPopupKind::GifExport;
+        optionsPopup_ = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            L"DirectXChessOptionsPopupClass",
+            L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            screenPoint.x,
+            screenPoint.y,
+            popupW,
+            popupH,
+            hwnd_,
+            nullptr,
+            instance_,
+            this);
+        if (!optionsPopup_)
+            return;
+
+        CreatePopupLabel(L"GIF export settings", 10, 8, 180, 18);
+        CreatePopupLabel(L"Lower width/height = smaller GIF", 12, 28, 220, 18);
+
+        CreatePopupLabel(L"Width", 12, 54, 90, 20);
+        gifExportSettingEdits_[kGifSettingWidth] = CreatePopupEdit(
+            std::to_wstring(gifExportWidth_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingWidth,
+            116, 52, 64, 22);
+
+        CreatePopupLabel(L"Height", 12, 80, 90, 20);
+        gifExportSettingEdits_[kGifSettingHeight] = CreatePopupEdit(
+            std::to_wstring(gifExportHeight_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingHeight,
+            116, 78, 64, 22);
+
+        CreatePopupLabel(L"Move delay ms", 12, 106, 100, 20);
+        gifExportSettingEdits_[kGifSettingMoveDelayMs] = CreatePopupEdit(
+            std::to_wstring(gifExportMoveDelayMs_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingMoveDelayMs,
+            116, 104, 64, 22);
+
+        CreatePopupLabel(L"Start pause ms", 12, 132, 100, 20);
+        gifExportSettingEdits_[kGifSettingStartDelayMs] = CreatePopupEdit(
+            std::to_wstring(gifExportStartDelayMs_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingStartDelayMs,
+            116, 130, 64, 22);
+
+        CreatePopupLabel(L"Final pause ms", 12, 158, 100, 20);
+        gifExportSettingEdits_[kGifSettingFinalDelayMs] = CreatePopupEdit(
+            std::to_wstring(gifExportFinalDelayMs_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingFinalDelayMs,
+            116, 156, 64, 22);
+
+        gifExportUseAssetPiecesCheck_ = CreatePopupCheck(
+            L"Use assets/pieces icons",
+            ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK,
+            gifExportUseAssetPieces_,
+            12, 184, 220, 18);
+
+        ShowWindow(optionsPopup_, SW_SHOWNORMAL);
+        SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
+        if (gifExportSettingEdits_[0])
+            SetFocus(gifExportSettingEdits_[0]);
+    }
+
     bool HandleOptionsPopupCommand(int id, int code)
     {
         if (id >= ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE && id < ID_HUMAN_TIME_MULTIPLIER_EDIT_BASE + kHumanTimeBucketMultiplierCount)
@@ -6017,6 +6242,20 @@ private:
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
+            return true;
+        }
+
+        if (id >= ID_GIF_EXPORT_SETTING_EDIT_BASE && id < ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifExportSettingEditCount)
+        {
+            if (code == EN_CHANGE || code == EN_KILLFOCUS)
+                CommitGifExportPopupState(true);
+            return true;
+        }
+
+        if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK)
+        {
+            if (code == BN_CLICKED)
+                CommitGifExportPopupState(true);
             return true;
         }
 
@@ -10663,6 +10902,7 @@ private:
         }
 
         AppendMenuW(root, MF_STRING, ID_EDIT_EMPTY, L"Delete / empty square");
+        AppendMenuW(root, MF_STRING, ID_EDIT_CLEAR_BOARD, L"Clear board");
         AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
 
         AppendMenuW(whiteMenu, MF_STRING, ID_EDIT_WHITE_KING, L"King");
@@ -10689,6 +10929,23 @@ private:
 
         if (command == 0)
             return;
+
+        if (command == ID_EDIT_CLEAR_BOARD)
+        {
+            bool hadAnyPiece = false;
+            for (auto& row : board_)
+            {
+                for (Piece& piece : row)
+                {
+                    if (piece.type != PieceType::None)
+                        hadAnyPiece = true;
+                    piece = Piece{};
+                }
+            }
+            PlayMoveSound(hadAnyPiece);
+            MarkBoardEdited(L"Board cleared. Add pieces with right-click before playing/exporting custom PGN.");
+            return;
+        }
 
         const bool squareHadPiece = board_[clicked.row][clicked.col].type != PieceType::None;
         if (command == ID_EDIT_EMPTY)
@@ -19476,6 +19733,285 @@ private:
         return DynamicPgnPlayerName(side);
     }
 
+    static std::string PgnEscapeTagValue(const std::string& value)
+    {
+        std::string out;
+        out.reserve(value.size());
+        for (char ch : value)
+        {
+            if (ch == '\\' || ch == '"')
+                out.push_back('\\');
+            out.push_back(ch);
+        }
+        return out;
+    }
+
+    static bool PgnTagNameEquals(const std::string& a, const std::string& b)
+    {
+        return _stricmp(a.c_str(), b.c_str()) == 0;
+    }
+
+    static std::string PgnTagValue(const std::string& pgn, const std::string& tagName)
+    {
+        size_t pos = 0;
+        while ((pos = pgn.find('[', pos)) != std::string::npos)
+        {
+            ++pos;
+            while (pos < pgn.size() && std::isspace(static_cast<unsigned char>(pgn[pos])))
+                ++pos;
+
+            size_t nameStart = pos;
+            while (pos < pgn.size() && !std::isspace(static_cast<unsigned char>(pgn[pos])) && pgn[pos] != ']' && pgn[pos] != '"')
+                ++pos;
+            const std::string name = pgn.substr(nameStart, pos - nameStart);
+            while (pos < pgn.size() && std::isspace(static_cast<unsigned char>(pgn[pos])))
+                ++pos;
+            if (pos >= pgn.size() || pgn[pos] != '"')
+                continue;
+            ++pos;
+
+            std::string value;
+            bool escaped = false;
+            for (; pos < pgn.size(); ++pos)
+            {
+                const char ch = pgn[pos];
+                if (escaped)
+                {
+                    value.push_back(ch);
+                    escaped = false;
+                    continue;
+                }
+                if (ch == '\\')
+                {
+                    escaped = true;
+                    continue;
+                }
+                if (ch == '"')
+                    break;
+                value.push_back(ch);
+            }
+
+            if (PgnTagNameEquals(name, tagName))
+                return value;
+        }
+        return {};
+    }
+
+    static std::string BuildFenFromBoardFields(const Board& board, const std::string& side, const std::string& castling, const std::string& ep, int halfmove, int fullmove)
+    {
+        std::ostringstream fen;
+        for (int row = 0; row < 8; ++row)
+        {
+            int empty = 0;
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board[row][col];
+                if (piece.type == PieceType::None)
+                {
+                    ++empty;
+                    continue;
+                }
+
+                if (empty > 0)
+                {
+                    fen << empty;
+                    empty = 0;
+                }
+
+                char ch = PieceFenChar(piece.type);
+                if (piece.color == PieceColor::White)
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                fen << ch;
+            }
+            if (empty > 0)
+                fen << empty;
+            if (row != 7)
+                fen << '/';
+        }
+
+        const std::string safeSide = (!side.empty() && side[0] == 'b') ? "b" : "w";
+        const std::string safeCastling = castling.empty() ? "-" : castling;
+        const std::string safeEp = ep.empty() ? "-" : ep;
+        fen << ' ' << safeSide << ' ' << safeCastling << ' ' << safeEp << ' ';
+        fen << std::max(0, halfmove) << ' ' << std::max(1, fullmove);
+        return fen.str();
+    }
+
+    static bool IsNormalPgnStartFen(const std::string& fen)
+    {
+        std::istringstream stream(fen);
+        std::string placement;
+        std::string side;
+        std::string castling;
+        std::string ep;
+        int halfmove = 0;
+        int fullmove = 1;
+        if (!(stream >> placement >> side >> castling >> ep >> halfmove >> fullmove))
+            return true;
+
+        return placement == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR" &&
+            side == "w" &&
+            castling == "KQkq" &&
+            ep == "-";
+    }
+
+    std::string PgnStartingFen() const
+    {
+        if (!history_.empty() && !history_.front().beforeFen.empty())
+            return history_.front().beforeFen;
+        return BuildFen();
+    }
+
+    static std::string BuildCompressedCustomStartFromFen(const std::string& fen)
+    {
+        std::istringstream stream(fen);
+        std::string placement;
+        std::string side;
+        std::string castling;
+        std::string ep;
+        int halfmove = 0;
+        int fullmove = 1;
+        if (!(stream >> placement >> side >> castling >> ep >> halfmove >> fullmove))
+            return {};
+
+        Board board{};
+        PieceColor unusedTurn = PieceColor::White;
+        Square unusedEp{};
+        if (!ChesskitParseFenBoard(fen, board, unusedTurn, unusedEp))
+            return {};
+
+        std::ostringstream custom;
+        bool first = true;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board[row][col];
+                if (piece.type == PieceType::None)
+                    continue;
+
+                if (!first)
+                    custom << ',';
+                first = false;
+
+                char ch = PieceFenChar(piece.type);
+                if (piece.color == PieceColor::White)
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                custom << ch << '@' << SquareToUci(Square{ row, col });
+            }
+        }
+
+        custom << ";turn=" << ((!side.empty() && side[0] == 'b') ? "b" : "w");
+        custom << ";castle=" << (castling.empty() ? "-" : castling);
+        custom << ";ep=" << (ep.empty() ? "-" : ep);
+        custom << ";hm=" << std::max(0, halfmove);
+        custom << ";fm=" << std::max(1, fullmove);
+        return custom.str();
+    }
+
+    static bool ParseCompressedCustomStartToFen(const std::string& custom, std::string& outFen)
+    {
+        outFen.clear();
+        if (TrimAscii(custom).empty())
+            return false;
+
+        Board board{};
+        std::string side = "w";
+        std::string castling = "-";
+        std::string ep = "-";
+        int halfmove = 0;
+        int fullmove = 1;
+
+        std::vector<std::string> sections;
+        std::string section;
+        std::istringstream customStream(custom);
+        while (std::getline(customStream, section, ';'))
+            sections.push_back(TrimAscii(section));
+        if (sections.empty())
+            return false;
+
+        std::istringstream pieces(sections[0]);
+        std::string token;
+        while (std::getline(pieces, token, ','))
+        {
+            token = TrimAscii(token);
+            if (token.empty())
+                continue;
+
+            char pieceChar = 0;
+            std::string squareText;
+            const size_t at = token.find('@');
+            if (at != std::string::npos)
+            {
+                if (at != 1 || token.size() < at + 3)
+                    return false;
+                pieceChar = token[0];
+                squareText = token.substr(at + 1, 2);
+            }
+            else if (token.size() >= 3)
+            {
+                // Also accept the compact a2P/a7p style if old hand-written PGNs use it.
+                squareText = token.substr(0, 2);
+                pieceChar = token[2];
+            }
+            else
+            {
+                return false;
+            }
+
+            const PieceType type = PieceTypeFromFenChar(pieceChar);
+            const Square sq = UciToSquare(squareText, 0);
+            if (type == PieceType::None || !sq.valid())
+                return false;
+
+            board[sq.row][sq.col] = Piece{ type, std::isupper(static_cast<unsigned char>(pieceChar)) ? PieceColor::White : PieceColor::Black };
+        }
+
+        for (size_t i = 1; i < sections.size(); ++i)
+        {
+            const std::string& item = sections[i];
+            const size_t equals = item.find('=');
+            if (equals == std::string::npos)
+                continue;
+            const std::string key = TrimAscii(item.substr(0, equals));
+            const std::string value = TrimAscii(item.substr(equals + 1));
+            if (_stricmp(key.c_str(), "turn") == 0)
+                side = (!value.empty() && value[0] == 'b') ? "b" : "w";
+            else if (_stricmp(key.c_str(), "castle") == 0)
+                castling = value.empty() ? "-" : value;
+            else if (_stricmp(key.c_str(), "ep") == 0)
+                ep = value.empty() ? "-" : value;
+            else if (_stricmp(key.c_str(), "hm") == 0)
+                halfmove = std::max(0, atoi(value.c_str()));
+            else if (_stricmp(key.c_str(), "fm") == 0)
+                fullmove = std::max(1, atoi(value.c_str()));
+        }
+
+        outFen = BuildFenFromBoardFields(board, side, castling, ep, halfmove, fullmove);
+        return true;
+    }
+
+    std::string PgnCustomStartFen(const std::string& pgn) const
+    {
+        const std::string setup = PgnTagValue(pgn, "SetUp");
+        const std::string fen = PgnTagValue(pgn, "FEN");
+        if (!fen.empty() && (setup.empty() || setup == "1"))
+        {
+            Board parsed{};
+            PieceColor turn = PieceColor::White;
+            Square ep{};
+            if (ChesskitParseFenBoard(fen, parsed, turn, ep))
+                return fen;
+        }
+
+        std::string customFen;
+        const std::string custom = PgnTagValue(pgn, "Custom");
+        if (!custom.empty() && ParseCompressedCustomStartToFen(custom, customFen))
+            return customFen;
+
+        return {};
+    }
+
     std::string BuildPgnText() const
     {
         std::ostringstream pgn;
@@ -19493,7 +20029,19 @@ private:
         pgn << "[Round \"-\"]\n";
         pgn << "[White \"" << PgnHeaderName(PieceColor::White) << "\"]\n";
         pgn << "[Black \"" << PgnHeaderName(PieceColor::Black) << "\"]\n";
-        pgn << "[Result \"" << result << "\"]\n\n";
+        pgn << "[Result \"" << result << "\"]\n";
+
+        const std::string startFen = PgnStartingFen();
+        if (!IsNormalPgnStartFen(startFen))
+        {
+            pgn << "[SetUp \"1\"]\n";
+            pgn << "[FEN \"" << PgnEscapeTagValue(startFen) << "\"]\n";
+            const std::string custom = BuildCompressedCustomStartFromFen(startFen);
+            if (!custom.empty())
+                pgn << "[Custom \"" << PgnEscapeTagValue(custom) << "\"]\n";
+        }
+
+        pgn << "\n";
 
         for (size_t i = 0; i < history_.size(); ++i)
         {
@@ -19578,6 +20126,596 @@ private:
             fclose(file);
             engineStatusText_ = L"PGN saved";
         }
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    static int GifStartingFullmoveNumber(const std::string& fen)
+    {
+        std::istringstream stream(fen);
+        std::string placement;
+        std::string side;
+        std::string castling;
+        std::string ep;
+        int halfmove = 0;
+        int fullmove = 1;
+        if (stream >> placement >> side >> castling >> ep >> halfmove >> fullmove)
+            return std::max(1, fullmove);
+        return 1;
+    }
+
+    std::vector<GifExportFrame> BuildGifExportFrames() const
+    {
+        std::vector<GifExportFrame> frames;
+        const std::string startFen = PgnStartingFen();
+
+        Board initialBoard{};
+        PieceColor initialTurn = PieceColor::White;
+        Square initialEp{};
+        if (!ChesskitParseFenBoard(startFen, initialBoard, initialTurn, initialEp))
+        {
+            initialBoard = board_;
+            initialTurn = currentTurn_;
+        }
+
+        GifExportFrame initial;
+        initial.board = initialBoard;
+        initial.turn = initialTurn;
+        initial.caption = IsNormalPgnStartFen(startFen) ? L"Start position" : L"[Custom] start position";
+        frames.push_back(initial);
+
+        int fullmove = GifStartingFullmoveNumber(startFen);
+        for (const MoveRecord& record : history_)
+        {
+            GifExportFrame frame;
+            frame.board = record.boardAfter;
+            frame.from = record.from;
+            frame.to = record.to;
+            frame.turn = record.turnAfter;
+
+            std::wstring prefix;
+            if (record.mover == PieceColor::White)
+                prefix = std::to_wstring(fullmove) + L". ";
+            else
+                prefix = std::to_wstring(fullmove) + L"... ";
+
+            frame.caption = prefix + Utf8ToWide(record.san);
+            frames.push_back(std::move(frame));
+
+            if (record.mover == PieceColor::Black)
+                ++fullmove;
+        }
+
+        return frames;
+    }
+
+    static void GifFillRect(HDC dc, int left, int top, int right, int bottom, COLORREF color)
+    {
+        RECT rect{ left, top, right, bottom };
+        HBRUSH brush = CreateSolidBrush(color);
+        if (brush)
+        {
+            FillRect(dc, &rect, brush);
+            DeleteObject(brush);
+        }
+    }
+
+    static void GifDrawCenteredText(HDC dc, const std::wstring& text, const RECT& rect, HFONT font, COLORREF color, UINT format)
+    {
+        if (text.empty() || !font)
+            return;
+
+        HGDIOBJ previousFont = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        RECT drawRect = rect;
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &drawRect, format | DT_NOPREFIX);
+        SelectObject(dc, previousFont);
+    }
+
+    const GifPieceSprite* GifSpriteForPiece(const Piece& piece) const
+    {
+        if (piece.color == PieceColor::White)
+        {
+            switch (piece.type)
+            {
+            case PieceType::King: return &whiteKingGifSprite_;
+            case PieceType::Queen: return &whiteQueenGifSprite_;
+            case PieceType::Rook: return &whiteRookGifSprite_;
+            case PieceType::Bishop: return &whiteBishopGifSprite_;
+            case PieceType::Knight: return &whiteKnightGifSprite_;
+            case PieceType::Pawn: return &whitePawnGifSprite_;
+            default: return nullptr;
+            }
+        }
+        if (piece.color == PieceColor::Black)
+        {
+            switch (piece.type)
+            {
+            case PieceType::King: return &blackKingGifSprite_;
+            case PieceType::Queen: return &blackQueenGifSprite_;
+            case PieceType::Rook: return &blackRookGifSprite_;
+            case PieceType::Bishop: return &blackBishopGifSprite_;
+            case PieceType::Knight: return &blackKnightGifSprite_;
+            case PieceType::Pawn: return &blackPawnGifSprite_;
+            default: return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    void GifDrawPieceSprite(HDC dc, const GifPieceSprite& sprite, const RECT& squareRect) const
+    {
+        if (!dc || !sprite.valid())
+            return;
+
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(sprite.width);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(sprite.height);
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        void* bitmapBits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &bitmapInfo, DIB_RGB_COLORS, &bitmapBits, nullptr, 0);
+        HDC memDc = CreateCompatibleDC(dc);
+        if (!bitmap || !memDc || !bitmapBits)
+        {
+            if (memDc)
+                DeleteDC(memDc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return;
+        }
+
+        memcpy(bitmapBits, sprite.pixels.data(), sprite.pixels.size());
+        HGDIOBJ previousBitmap = SelectObject(memDc, bitmap);
+
+        const int squareW = squareRect.right - squareRect.left;
+        const int squareH = squareRect.bottom - squareRect.top;
+        const int drawW = std::max(1, squareW - std::max(2, squareW / 10));
+        const int drawH = std::max(1, squareH - std::max(2, squareH / 10));
+        const int drawLeft = squareRect.left + (squareW - drawW) / 2;
+        const int drawTop = squareRect.top + (squareH - drawH) / 2;
+
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        AlphaBlend(dc, drawLeft, drawTop, drawW, drawH, memDc, 0, 0,
+            static_cast<int>(sprite.width), static_cast<int>(sprite.height), blend);
+
+        SelectObject(memDc, previousBitmap);
+        DeleteDC(memDc);
+        DeleteObject(bitmap);
+    }
+
+    void GifDrawPiece(HDC dc, const Piece& piece, const RECT& squareRect, HFONT pieceFont) const
+    {
+        if (gifExportUseAssetPieces_)
+        {
+            const GifPieceSprite* sprite = GifSpriteForPiece(piece);
+            if (sprite && sprite->valid())
+            {
+                GifDrawPieceSprite(dc, *sprite, squareRect);
+                return;
+            }
+        }
+
+        const wchar_t* glyph = PieceGlyph(piece);
+        if (!glyph || !pieceFont)
+            return;
+
+        const COLORREF fill = piece.color == PieceColor::White ? RGB(248, 248, 248) : RGB(28, 28, 28);
+        const COLORREF outline = piece.color == PieceColor::White ? RGB(30, 30, 30) : RGB(235, 235, 235);
+        const int offsets[][2] = {
+            { -1, -1 }, { 0, -1 }, { 1, -1 },
+            { -1,  0 },            { 1,  0 },
+            { -1,  1 }, { 0,  1 }, { 1,  1 }
+        };
+
+        for (const auto& offset : offsets)
+        {
+            RECT shifted = squareRect;
+            OffsetRect(&shifted, offset[0], offset[1]);
+            GifDrawCenteredText(dc, glyph, shifted, pieceFont, outline, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        GifDrawCenteredText(dc, glyph, squareRect, pieceFont, fill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    bool RenderGifFramePixels(
+        const GifExportFrame& frame,
+        int frameIndex,
+        int frameCount,
+        UINT width,
+        UINT height,
+        std::vector<BYTE>& pixels) const
+    {
+        pixels.clear();
+        if (width < 64 || height < 64)
+            return false;
+
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height);
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        void* bitmapBits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bitmapBits, nullptr, 0);
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!bitmap || !dc || !bitmapBits)
+        {
+            if (dc)
+                DeleteDC(dc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return false;
+        }
+
+        HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetStretchBltMode(dc, HALFTONE);
+
+        const int margin = 24;
+        const int headerHeight = 52;
+        const int footerHeight = 58;
+        const int boardSize = std::min<int>(
+            static_cast<int>(width) - margin * 2,
+            static_cast<int>(height) - headerHeight - footerHeight - margin);
+        const int squareSize = std::max(1, boardSize / 8);
+        const int exactBoardSize = squareSize * 8;
+        const int boardLeft = (static_cast<int>(width) - exactBoardSize) / 2;
+        const int boardTop = headerHeight;
+
+        GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(30, 30, 30));
+
+        HFONT headerFont = CreateFontW(-25, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT footerFont = CreateFontW(-23, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.80), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+
+        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        RECT headerRect{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
+        GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, headerRect, headerFont, RGB(245, 245, 245),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        Square checkedKing{};
+        if (IsKingInCheck(frame.board, frame.turn))
+            checkedKing = FindKing(frame.board, frame.turn);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Square square{ boardRow, boardCol };
+                const bool light = ((boardRow + boardCol) % 2) == 0;
+
+                COLORREF squareColor = light ? RGB(238, 238, 210) : RGB(118, 150, 86);
+                if ((frame.from.valid() && square == frame.from) || (frame.to.valid() && square == frame.to))
+                    squareColor = light ? RGB(246, 246, 105) : RGB(186, 202, 68);
+                if (checkedKing.valid() && square == checkedKing)
+                    squareColor = RGB(225, 78, 69);
+
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
+
+                const Piece& piece = frame.board[boardRow][boardCol];
+                if (piece.type != PieceType::None)
+                    GifDrawPiece(dc, piece, squareRect, pieceFont);
+
+                if (displayRow == 7)
+                {
+                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
+                    RECT coordRect{ left + squareSize - 18, top + squareSize - 18, left + squareSize - 2, top + squareSize - 1 };
+                    GifDrawCenteredText(dc, fileText, coordRect, smallFont,
+                        light ? RGB(118, 150, 86) : RGB(238, 238, 210), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+
+                if (displayCol == 0)
+                {
+                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
+                    RECT coordRect{ left + 2, top + 1, left + 18, top + 19 };
+                    GifDrawCenteredText(dc, rankText, coordRect, smallFont,
+                        light ? RGB(118, 150, 86) : RGB(238, 238, 210), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+        }
+
+        RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + exactBoardSize + 1, boardTop + exactBoardSize + 1 };
+        FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+        std::wstring footer = frame.caption;
+        if (frameIndex + 1 == frameCount)
+        {
+            const std::wstring result = Utf8ToWide(CurrentPgnResult());
+            if (!result.empty() && result != L"*")
+                footer += L"   Result: " + result;
+        }
+        RECT footerRect{ margin, boardTop + exactBoardSize + 8, static_cast<int>(width) - 100, static_cast<int>(height) - 4 };
+        GifDrawCenteredText(dc, footer, footerRect, footerFont, RGB(245, 245, 245),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT counterRect{ static_cast<int>(width) - 96, boardTop + exactBoardSize + 8,
+            static_cast<int>(width) - margin, static_cast<int>(height) - 4 };
+        GifDrawCenteredText(dc, std::to_wstring(frameIndex + 1) + L"/" + std::to_wstring(frameCount), counterRect,
+            smallFont, RGB(185, 185, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        GdiFlush();
+        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        pixels.resize(byteCount);
+        memcpy(pixels.data(), bitmapBits, byteCount);
+        for (size_t i = 3; i < pixels.size(); i += 4)
+            pixels[i] = 255;
+
+        if (pieceFont)
+            DeleteObject(pieceFont);
+        if (smallFont)
+            DeleteObject(smallFont);
+        if (footerFont)
+            DeleteObject(footerFont);
+        if (headerFont)
+            DeleteObject(headerFont);
+        SelectObject(dc, previousBitmap);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+        return true;
+    }
+
+    static void GifSetLoopMetadata(IWICBitmapEncoder* encoder)
+    {
+        if (!encoder)
+            return;
+
+        ComPtr<IWICMetadataQueryWriter> writer;
+        if (FAILED(encoder->GetMetadataQueryWriter(writer.GetAddressOf())) || !writer)
+            return;
+
+        BYTE application[] = { 'N', 'E', 'T', 'S', 'C', 'A', 'P', 'E', '2', '.', '0' };
+        PROPVARIANT value{};
+        value.vt = VT_VECTOR | VT_UI1;
+        value.caub.cElems = static_cast<ULONG>(sizeof(application));
+        value.caub.pElems = application;
+        writer->SetMetadataByName(L"/appext/application", &value);
+
+        BYTE loopData[] = { 3, 1, 0, 0 };
+        value = PROPVARIANT{};
+        value.vt = VT_VECTOR | VT_UI1;
+        value.caub.cElems = static_cast<ULONG>(sizeof(loopData));
+        value.caub.pElems = loopData;
+        writer->SetMetadataByName(L"/appext/data", &value);
+    }
+
+    static void GifSetFrameMetadata(IWICBitmapFrameEncode* frame, UINT delayCentiseconds)
+    {
+        if (!frame)
+            return;
+
+        ComPtr<IWICMetadataQueryWriter> writer;
+        if (FAILED(frame->GetMetadataQueryWriter(writer.GetAddressOf())) || !writer)
+            return;
+
+        PROPVARIANT value{};
+        value.vt = VT_UI2;
+        value.uiVal = static_cast<USHORT>(std::min<UINT>(delayCentiseconds, 65535));
+        writer->SetMetadataByName(L"/grctlext/Delay", &value);
+
+        value = PROPVARIANT{};
+        value.vt = VT_UI1;
+        value.bVal = 1;
+        writer->SetMetadataByName(L"/grctlext/Disposal", &value);
+    }
+
+    bool WriteAnimatedGif(const std::wstring& path, const std::vector<GifExportFrame>& frames)
+    {
+        if (!wicFactory_ || path.empty() || frames.empty())
+            return false;
+
+        const UINT kGifWidth = static_cast<UINT>(std::max(160, gifExportWidth_));
+        const UINT kGifHeight = static_cast<UINT>(std::max(180, gifExportHeight_));
+
+        auto createBitmapFromPixels = [&](const std::vector<BYTE>& pixels, ComPtr<IWICBitmap>& bitmap) -> HRESULT {
+            bitmap.Reset();
+            return wicFactory_->CreateBitmapFromMemory(
+                kGifWidth,
+                kGifHeight,
+                GUID_WICPixelFormat32bppBGRA,
+                kGifWidth * 4,
+                static_cast<UINT>(pixels.size()),
+                const_cast<BYTE*>(pixels.data()),
+                bitmap.GetAddressOf());
+            };
+
+        // Use one global palette for the complete animation.  Discord and some
+        // other GIF transcoders can produce severe color corruption when every
+        // frame carries a different local palette.  The palette reference frame
+        // includes every piece icon plus the normal move/check highlight colors.
+        GifExportFrame paletteReference = frames.front();
+        paletteReference.board = {};
+        paletteReference.from = Square{ 6, 0 };
+        paletteReference.to = Square{ 5, 0 };
+        paletteReference.turn = PieceColor::White;
+        paletteReference.caption = L"GIF palette reference";
+
+        paletteReference.board[7][4] = Piece{ PieceType::King, PieceColor::White };
+        paletteReference.board[7][0] = Piece{ PieceType::Queen, PieceColor::White };
+        paletteReference.board[7][1] = Piece{ PieceType::Rook, PieceColor::White };
+        paletteReference.board[7][2] = Piece{ PieceType::Bishop, PieceColor::White };
+        paletteReference.board[7][3] = Piece{ PieceType::Knight, PieceColor::White };
+        paletteReference.board[6][0] = Piece{ PieceType::Pawn, PieceColor::White };
+
+        paletteReference.board[0][0] = Piece{ PieceType::King, PieceColor::Black };
+        paletteReference.board[0][1] = Piece{ PieceType::Queen, PieceColor::Black };
+        paletteReference.board[0][4] = Piece{ PieceType::Rook, PieceColor::Black };
+        paletteReference.board[0][2] = Piece{ PieceType::Bishop, PieceColor::Black };
+        paletteReference.board[0][3] = Piece{ PieceType::Knight, PieceColor::Black };
+        paletteReference.board[1][7] = Piece{ PieceType::Pawn, PieceColor::Black };
+
+        std::vector<BYTE> palettePixels;
+        if (!RenderGifFramePixels(paletteReference, 0, 1, kGifWidth, kGifHeight, palettePixels))
+            return false;
+
+        ComPtr<IWICBitmap> paletteBitmap;
+        HRESULT hr = createBitmapFromPixels(palettePixels, paletteBitmap);
+        if (FAILED(hr))
+            return false;
+
+        ComPtr<IWICPalette> globalPalette;
+        hr = wicFactory_->CreatePalette(globalPalette.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+        hr = globalPalette->InitializeFromBitmap(paletteBitmap.Get(), 256, FALSE);
+        if (FAILED(hr))
+            return false;
+
+        ComPtr<IWICStream> stream;
+        hr = wicFactory_->CreateStream(stream.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+        hr = stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE);
+        if (FAILED(hr))
+            return false;
+
+        ComPtr<IWICBitmapEncoder> encoder;
+        hr = wicFactory_->CreateEncoder(GUID_ContainerFormatGif, nullptr, encoder.GetAddressOf());
+        if (FAILED(hr))
+            return false;
+        hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+        if (FAILED(hr))
+            return false;
+
+        hr = encoder->SetPalette(globalPalette.Get());
+        if (FAILED(hr))
+            return false;
+        GifSetLoopMetadata(encoder.Get());
+
+        std::vector<BYTE> pixels;
+        for (size_t i = 0; i < frames.size(); ++i)
+        {
+            if (!RenderGifFramePixels(frames[i], static_cast<int>(i), static_cast<int>(frames.size()),
+                kGifWidth, kGifHeight, pixels))
+            {
+                return false;
+            }
+
+            ComPtr<IWICBitmap> sourceBitmap;
+            hr = createBitmapFromPixels(pixels, sourceBitmap);
+            if (FAILED(hr))
+                return false;
+
+            ComPtr<IWICFormatConverter> converter;
+            hr = wicFactory_->CreateFormatConverter(converter.GetAddressOf());
+            if (FAILED(hr))
+                return false;
+
+            // Reuse the global palette for every frame.  No frame-local palette
+            // is written, which keeps color indexes stable during Discord's GIF
+            // optimization/transcoding.  Dithering is disabled to avoid colored
+            // error-diffusion speckles around transparent antialiased pieces.
+            hr = converter->Initialize(
+                sourceBitmap.Get(),
+                GUID_WICPixelFormat8bppIndexed,
+                WICBitmapDitherTypeNone,
+                globalPalette.Get(),
+                0.0,
+                WICBitmapPaletteTypeCustom);
+            if (FAILED(hr))
+                return false;
+
+            ComPtr<IWICBitmapFrameEncode> gifFrame;
+            ComPtr<IPropertyBag2> frameProperties;
+            hr = encoder->CreateNewFrame(gifFrame.GetAddressOf(), frameProperties.GetAddressOf());
+            if (FAILED(hr))
+                return false;
+            hr = gifFrame->Initialize(frameProperties.Get());
+            if (FAILED(hr))
+                return false;
+            hr = gifFrame->SetSize(kGifWidth, kGifHeight);
+            if (FAILED(hr))
+                return false;
+            hr = gifFrame->SetResolution(96.0, 96.0);
+            if (FAILED(hr))
+                return false;
+
+            WICPixelFormatGUID format = GUID_WICPixelFormat8bppIndexed;
+            hr = gifFrame->SetPixelFormat(&format);
+            if (FAILED(hr) || !IsEqualGUID(format, GUID_WICPixelFormat8bppIndexed))
+                return false;
+
+            UINT delay = static_cast<UINT>(std::max(1, (gifExportMoveDelayMs_ + 5) / 10));
+            if (i == 0)
+                delay = static_cast<UINT>(std::max(1, (gifExportStartDelayMs_ + 5) / 10));
+            if (i + 1 == frames.size())
+                delay = static_cast<UINT>(std::max(1,
+                    ((frames.size() == 1
+                        ? std::max(gifExportStartDelayMs_, gifExportFinalDelayMs_)
+                        : gifExportFinalDelayMs_) + 5) / 10));
+
+            // Write metadata before pixel data so every decoder sees the frame's
+            // timing and disposal information as part of the frame descriptor.
+            GifSetFrameMetadata(gifFrame.Get(), delay);
+            hr = gifFrame->WriteSource(converter.Get(), nullptr);
+            if (FAILED(hr))
+                return false;
+            hr = gifFrame->Commit();
+            if (FAILED(hr))
+                return false;
+        }
+
+        return SUCCEEDED(encoder->Commit());
+    }
+
+    void ExportGifToFileDialog()
+    {
+        if (optionsPopupKind_ == OptionsPopupKind::GifExport)
+            CommitGifExportPopupState(false);
+        wchar_t path[MAX_PATH] = L"game.gif";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"Animated GIF files (*.gif)\0*.gif\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        ofn.lpstrDefExt = L"gif";
+
+        if (!GetSaveFileNameW(&ofn))
+            return;
+
+        const std::vector<GifExportFrame> frames = BuildGifExportFrames();
+        if (frames.empty())
+        {
+            engineStatusText_ = L"No board positions are available to export";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        EnableWindow(exportGifButton_, FALSE);
+        HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        const bool ok = WriteAnimatedGif(path, frames);
+        SetCursor(previousCursor);
+        EnableWindow(exportGifButton_, TRUE);
+
+        if (ok)
+            engineStatusText_ = L"GIF exported: " + std::to_wstring(frames.size()) + L" frames @ " + std::to_wstring(gifExportWidth_) + L"x" + std::to_wstring(gifExportHeight_);
+        else
+            engineStatusText_ = L"Could not export GIF";
+
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -19850,7 +20988,21 @@ private:
     void LoadPgnText(const std::string& pgn)
     {
         const std::vector<std::string> tokens = TokenizePgnMoves(pgn);
-        ResetBoard();
+        const std::string customStartFen = PgnCustomStartFen(pgn);
+        const bool hasCustomStart = !customStartFen.empty() && !IsNormalPgnStartFen(customStartFen);
+
+        if (!customStartFen.empty())
+        {
+            if (!SetCurrentBoardFromFen(customStartFen, true))
+            {
+                engineStatusText_ = L"PGN custom start/FEN was invalid; loading from normal start instead.";
+                ResetBoard();
+            }
+        }
+        else
+        {
+            ResetBoard();
+        }
 
         int loaded = 0;
         for (const std::string& token : tokens)
@@ -19860,6 +21012,8 @@ private:
             {
                 std::wstring bad = Utf8ToWide(token);
                 engineStatusText_ = L"PGN load stopped at move token: " + bad;
+                if (hasCustomStart)
+                    engineStatusText_ += L" from [Custom] start";
                 break;
             }
             MakeMove(move);
@@ -19868,7 +21022,7 @@ private:
 
         if (loaded == static_cast<int>(tokens.size()))
         {
-            engineStatusText_ = L"Loaded PGN: ";
+            engineStatusText_ = hasCustomStart ? L"Loaded PGN [Custom]: " : L"Loaded PGN: ";
             engineStatusText_ += std::to_wstring(loaded);
             engineStatusText_ += L" ply";
         }
@@ -20836,6 +21990,7 @@ private:
     HWND pastePgnButton_ = nullptr;
     HWND copyPgnButton_ = nullptr;
     HWND savePgnButton_ = nullptr;
+    HWND exportGifButton_ = nullptr;
     HWND moveDelayLabel_ = nullptr;
     HWND moveDelayEdit_ = nullptr;
     HWND swapEngineSidesButton_ = nullptr;
@@ -20860,6 +22015,14 @@ private:
     std::array<HWND, kHumanTimeThresholdEditCount> humanTimeThresholdEdits_{};
     std::array<HWND, kHumanTimeSkipCheckCount> humanTimeSkipChecksControls_{};
     std::array<HWND, kInstantReplyConditionCount> instantReplyConditionChecks_{};
+    std::array<HWND, kGifExportSettingEditCount> gifExportSettingEdits_{};
+    HWND gifExportUseAssetPiecesCheck_ = nullptr;
+    int gifExportWidth_ = 640;
+    int gifExportHeight_ = 720;
+    int gifExportMoveDelayMs_ = 650;
+    int gifExportStartDelayMs_ = 1000;
+    int gifExportFinalDelayMs_ = 1800;
+    bool gifExportUseAssetPieces_ = true;
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
@@ -20975,6 +22138,19 @@ private:
     ComPtr<ID2D1Bitmap> blackBishopIcon_;
     ComPtr<ID2D1Bitmap> blackKnightIcon_;
     ComPtr<ID2D1Bitmap> blackPawnIcon_;
+
+    GifPieceSprite whiteKingGifSprite_;
+    GifPieceSprite whiteQueenGifSprite_;
+    GifPieceSprite whiteRookGifSprite_;
+    GifPieceSprite whiteBishopGifSprite_;
+    GifPieceSprite whiteKnightGifSprite_;
+    GifPieceSprite whitePawnGifSprite_;
+    GifPieceSprite blackKingGifSprite_;
+    GifPieceSprite blackQueenGifSprite_;
+    GifPieceSprite blackRookGifSprite_;
+    GifPieceSprite blackBishopGifSprite_;
+    GifPieceSprite blackKnightGifSprite_;
+    GifPieceSprite blackPawnGifSprite_;
 
     int whiteQualityCounts_[kMoveQualityCount]{};
     int blackQualityCounts_[kMoveQualityCount]{};
