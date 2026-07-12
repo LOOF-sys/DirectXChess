@@ -146,6 +146,7 @@ static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
 static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
 static constexpr int ID_GIF_EXPORT_SHOW_LINES_CHECK = 1392;
 static constexpr int ID_GIF_EXPORT_EMBED_PGN_CHECK = 1393;
+static constexpr int ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK = 1394;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -2498,6 +2499,15 @@ private:
         MoveQualityKind qualityKind = MoveQualityKind::None;
         bool engineTopMove = false;
         bool hasQualityMarker = false;
+        bool hasAccuracyLoss = false;
+        int accuracyLossCp = 0;
+        bool hasAccuracySummary = false;
+        int whiteAccuracyMoveCount = 0;
+        int blackAccuracyMoveCount = 0;
+        double whiteAccuracyPercent = 0.0;
+        double blackAccuracyPercent = 0.0;
+        int whiteEstimatedElo = 0;
+        int blackEstimatedElo = 0;
         std::vector<std::wstring> topLineTexts;
         std::wstring brilliantWhyText;
     };
@@ -6026,6 +6036,8 @@ private:
             gifExportShowLines_ = SendMessageW(gifExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportEmbedPgnCheck_)
             gifExportEmbedPgn_ = SendMessageW(gifExportEmbedPgnCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportShowEloAccuracyCheck_)
+            gifExportShowEloAccuracy_ = SendMessageW(gifExportShowEloAccuracyCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -6071,6 +6083,7 @@ private:
         gifExportEvaluatePositionCheck_ = nullptr;
         gifExportShowLinesCheck_ = nullptr;
         gifExportEmbedPgnCheck_ = nullptr;
+        gifExportShowEloAccuracyCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6222,7 +6235,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 338;
+        const int popupH = 364;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6298,17 +6311,23 @@ private:
             gifExportEmbedPgn_,
             12, 250, 220, 18);
 
-        CreatePopupLabel(L"Brilliant pause x", 12, 276, 108, 20);
+        gifExportShowEloAccuracyCheck_ = CreatePopupCheck(
+            L"Show Elo / accuracy",
+            ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK,
+            gifExportShowEloAccuracy_,
+            12, 272, 220, 18);
+
+        CreatePopupLabel(L"Brilliant pause x", 12, 298, 108, 20);
         gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBrilliantPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBrilliantPauseMultiplier,
-            126, 274, 54, 22);
+            126, 296, 54, 22);
 
-        CreatePopupLabel(L"Blunder pause x", 12, 302, 108, 20);
+        CreatePopupLabel(L"Blunder pause x", 12, 324, 108, 20);
         gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBlunderPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBlunderPauseMultiplier,
-            126, 300, 54, 22);
+            126, 322, 54, 22);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -6436,7 +6455,8 @@ private:
         if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK ||
             id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK ||
             id == ID_GIF_EXPORT_SHOW_LINES_CHECK ||
-            id == ID_GIF_EXPORT_EMBED_PGN_CHECK)
+            id == ID_GIF_EXPORT_EMBED_PGN_CHECK ||
+            id == ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
@@ -16817,8 +16837,10 @@ private:
                     record.qualityKind = storedKind;
                     record.engineTopMove = storedTopMove;
                     record.hasQualityMarker = storedKindIsReal;
-                    record.hasAccuracyLoss = reply->ok && storedKind != MoveQualityKind::AnalysisUnavailable;
-                    record.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook ? 0 : std::max(0, reply->qualityLossCp);
+                    record.hasAccuracyLoss = reply->ok && storedKindIsReal;
+                    record.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
+                        ? 0
+                        : AccuracySummaryLossCp(reply->qualityLossCp);
                     record.qualityText = storedQualityText;
                     record.brilliantWhyText = storedKind == MoveQualityKind::Brilliant ? reply->brilliantWhyText : L"";
                     if (reply->moveTo.valid())
@@ -19049,6 +19071,16 @@ private:
         return appMode_ == AppMode::AnalyzePosition && !history_.empty() && WantsMoveReviewAnalysis();
     }
 
+    static int AccuracySummaryLossCp(int lossCp)
+    {
+        // Mate scores are represented near +/-100000 cp for ordering and move
+        // classification. Feeding that artificial scale into average centipawn
+        // loss makes a single mate transition collapse the Elo estimate to 400.
+        // Keep the original score for classification, but cap only the summary
+        // metric to a severe-yet-finite blunder value.
+        return ClampInt(lossCp, 0, 600);
+    }
+
     static double MoveAccuracyFromLossCp(int lossCp)
     {
         if (lossCp <= 0)
@@ -19123,7 +19155,7 @@ private:
             if (!record.hasAccuracyLoss)
                 continue;
 
-            const int loss = std::max(0, record.accuracyLossCp);
+            const int loss = AccuracySummaryLossCp(record.accuracyLossCp);
             const double moveAccuracy = MoveAccuracyFromLossCp(loss);
 
             if (record.mover == PieceColor::White)
@@ -20529,6 +20561,8 @@ private:
             frame.qualityKind = record.qualityKind;
             frame.engineTopMove = record.engineTopMove;
             frame.hasQualityMarker = record.hasQualityMarker;
+            frame.hasAccuracyLoss = record.hasAccuracyLoss;
+            frame.accuracyLossCp = AccuracySummaryLossCp(record.accuracyLossCp);
             frame.topLineTexts = record.topLineTexts;
             frame.brilliantWhyText = record.brilliantWhyText;
 
@@ -20687,6 +20721,10 @@ private:
                     frame.qualityKind = storedKind;
                     frame.engineTopMove = storedTopMove;
                     frame.hasQualityMarker = realKind;
+                    frame.hasAccuracyLoss = realKind;
+                    frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
+                        ? 0
+                        : AccuracySummaryLossCp(quality.lossCp);
                     anyFilled = anyFilled || realKind;
                 }
                 else if (before.ok && !before.engineError && !before.timedOut && !before.abandoned)
@@ -20703,6 +20741,10 @@ private:
                     frame.qualityKind = storedKind;
                     frame.engineTopMove = storedTopMove;
                     frame.hasQualityMarker = realKind;
+                    frame.hasAccuracyLoss = realKind;
+                    frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
+                        ? 0
+                        : AccuracySummaryLossCp(quality.lossCp);
                     anyFilled = anyFilled || realKind;
                 }
             }
@@ -20712,6 +20754,76 @@ private:
 
         tempEngine.Stop();
         return true;
+    }
+
+    void PopulateGifFrameAccuracySummaries(std::vector<GifExportFrame>& frames) const
+    {
+        double whiteAccuracySum = 0.0;
+        double blackAccuracySum = 0.0;
+        long long whiteLossSum = 0;
+        long long blackLossSum = 0;
+        int whiteCount = 0;
+        int blackCount = 0;
+
+        for (GifExportFrame& frame : frames)
+        {
+            if (frame.historyIndex >= 0 && frame.hasAccuracyLoss)
+            {
+                const int loss = AccuracySummaryLossCp(frame.accuracyLossCp);
+                const double moveAccuracy = MoveAccuracyFromLossCp(loss);
+                if (frame.mover == PieceColor::White)
+                {
+                    whiteAccuracySum += moveAccuracy;
+                    whiteLossSum += loss;
+                    ++whiteCount;
+                }
+                else if (frame.mover == PieceColor::Black)
+                {
+                    blackAccuracySum += moveAccuracy;
+                    blackLossSum += loss;
+                    ++blackCount;
+                }
+            }
+
+            frame.whiteAccuracyMoveCount = whiteCount;
+            frame.blackAccuracyMoveCount = blackCount;
+            frame.hasAccuracySummary = whiteCount > 0 || blackCount > 0;
+            frame.whiteAccuracyPercent = whiteCount > 0
+                ? whiteAccuracySum / static_cast<double>(whiteCount)
+                : 0.0;
+            frame.blackAccuracyPercent = blackCount > 0
+                ? blackAccuracySum / static_cast<double>(blackCount)
+                : 0.0;
+
+            const double whiteAverageLoss = whiteCount > 0
+                ? static_cast<double>(whiteLossSum) / static_cast<double>(whiteCount)
+                : 0.0;
+            const double blackAverageLoss = blackCount > 0
+                ? static_cast<double>(blackLossSum) / static_cast<double>(blackCount)
+                : 0.0;
+            frame.whiteEstimatedElo = EstimateEloFromAverageLoss(whiteAverageLoss, whiteCount);
+            frame.blackEstimatedElo = EstimateEloFromAverageLoss(blackAverageLoss, blackCount);
+        }
+    }
+
+    static std::wstring GifAccuracyPlayerText(
+        const std::wstring& name,
+        int moveCount,
+        double accuracy,
+        int estimatedElo)
+    {
+        std::wostringstream out;
+        out << name << L": ";
+        if (moveCount <= 0)
+        {
+            out << L"--";
+        }
+        else
+        {
+            out << std::fixed << std::setprecision(1) << accuracy
+                << L"%  Elo~" << estimatedElo;
+        }
+        return out.str();
     }
 
     static void GifFillRect(HDC dc, int left, int top, int right, int bottom, COLORREF color)
@@ -21119,7 +21231,7 @@ private:
         SetStretchBltMode(dc, HALFTONE);
 
         const int margin = 24;
-        const int headerHeight = 52;
+        const int headerHeight = gifExportShowEloAccuracy_ ? 62 : 52;
         const int lineCount = gifExportShowLines_ ? std::min(3, static_cast<int>(frame.topLineTexts.size())) : 0;
         const bool showBrilliantWhy = gifExportShowLines_ && frame.qualityKind == MoveQualityKind::Brilliant && !frame.brilliantWhyText.empty();
         const int extraLinesHeight = gifExportShowLines_ ? (lineCount * 18 + (showBrilliantWhy ? 24 : 0) + ((lineCount > 0 && showBrilliantWhy) ? 4 : 0)) : 0;
@@ -21144,6 +21256,8 @@ private:
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT accuracyFont = CreateFontW(-10, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         HFONT linesFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_MODERN, L"Consolas");
         HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.80), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
@@ -21152,9 +21266,29 @@ private:
 
         const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
         const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
-        RECT headerRect{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
+        RECT headerRect = gifExportShowEloAccuracy_
+            ? RECT{ margin, 3, static_cast<int>(width) - margin, 32 }
+        : RECT{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
         GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, headerRect, headerFont, RGB(245, 245, 245),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (gifExportShowEloAccuracy_)
+        {
+            const std::wstring whiteStats = GifAccuracyPlayerText(
+                whiteName,
+                frame.whiteAccuracyMoveCount,
+                frame.whiteAccuracyPercent,
+                frame.whiteEstimatedElo);
+            const std::wstring blackStats = GifAccuracyPlayerText(
+                blackName,
+                frame.blackAccuracyMoveCount,
+                frame.blackAccuracyPercent,
+                frame.blackEstimatedElo);
+            RECT accuracyRect{ margin, 31, static_cast<int>(width) - margin, headerHeight - 2 };
+            GifDrawCenteredText(dc, whiteStats + L"     " + blackStats, accuracyRect,
+                accuracyFont, RGB(245, 245, 245),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
 
         if (gifExportEvaluatePosition_)
             GifDrawEvalBar(dc, frame, evalBarRect);
@@ -21278,6 +21412,8 @@ private:
             DeleteObject(pieceFont);
         if (linesFont)
             DeleteObject(linesFont);
+        if (accuracyFont)
+            DeleteObject(accuracyFont);
         if (smallFont)
             DeleteObject(smallFont);
         if (footerFont)
@@ -21389,6 +21525,13 @@ private:
         paletteReference.qualityKind = MoveQualityKind::Brilliant;
         paletteReference.engineTopMove = false;
         paletteReference.hasQualityMarker = true;
+        paletteReference.hasAccuracySummary = true;
+        paletteReference.whiteAccuracyMoveCount = 12;
+        paletteReference.blackAccuracyMoveCount = 12;
+        paletteReference.whiteAccuracyPercent = 96.4;
+        paletteReference.blackAccuracyPercent = 91.7;
+        paletteReference.whiteEstimatedElo = 1850;
+        paletteReference.blackEstimatedElo = 1575;
         paletteReference.topLineTexts = { L"1) +1.35  b1c3 e7e5 g1f3", L"2) +0.82  d2d4 d7d5 c1f4", L"3) +0.41  g2g3 d7d5 f1g2" };
         paletteReference.brilliantWhyText = L"line b1c3 e7e5 g1f3 wins a queen";
 
@@ -21572,6 +21715,8 @@ private:
         bool analysisOk = true;
         if (gifExportEvaluatePosition_)
             analysisOk = EnsureGifFrameEvaluationData(frames);
+        if (gifExportShowEloAccuracy_)
+            PopulateGifFrameAccuracySummaries(frames);
         const bool ok = WriteAnimatedGif(path, frames);
         SetCursor(previousCursor);
         EnableWindow(exportGifButton_, TRUE);
@@ -23956,6 +24101,7 @@ private:
     HWND gifExportEvaluatePositionCheck_ = nullptr;
     HWND gifExportShowLinesCheck_ = nullptr;
     HWND gifExportEmbedPgnCheck_ = nullptr;
+    HWND gifExportShowEloAccuracyCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
@@ -23967,6 +24113,7 @@ private:
     bool gifExportEvaluatePosition_ = false;
     bool gifExportShowLines_ = false;
     bool gifExportEmbedPgn_ = true;
+    bool gifExportShowEloAccuracy_ = false;
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
