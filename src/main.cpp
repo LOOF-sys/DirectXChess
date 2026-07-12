@@ -141,6 +141,7 @@ static constexpr int ID_INSTANT_REPLY_CONDITION_CHECK_BASE = 1360;
 static constexpr int kGifExportSettingEditCount = 5;
 static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
 static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
+static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -2452,7 +2453,26 @@ private:
         Square from{};
         Square to{};
         PieceColor turn = PieceColor::White;
+        std::string fen;
+        int historyIndex = -1;
+        PieceColor mover = PieceColor::None;
+        std::string playedUci;
+        std::string beforeFen;
+        std::string fenTwoMovesAgo;
+        std::string previousUci;
         std::wstring caption;
+        bool hasEval = false;
+        int evalWhiteCp = 0;
+        bool evalHasMate = false;
+        int evalWhiteMate = 0;
+        int evalDepth = 0;
+        std::wstring evalText;
+        bool hasSuggestedArrow = false;
+        Square suggestedArrowFrom{};
+        Square suggestedArrowTo{};
+        MoveQualityKind qualityKind = MoveQualityKind::None;
+        bool engineTopMove = false;
+        bool hasQualityMarker = false;
     };
 
     enum class OptionsPopupKind
@@ -3280,6 +3300,20 @@ private:
         LoadGifPieceSpriteFromFile(AssetPath(L"pieces\\black_pawn.png"), blackPawnGifSprite_);
     }
 
+    void LoadGifQualitySprites()
+    {
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\opening.png"), qualityBookGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\splendid.png"), qualityBrilliantGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\best.png"), qualityBestGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\excellent.png"), qualityExcellentGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\perfect.png"), qualityGreatGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\okay.png"), qualityGoodGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\inaccuracy.png"), qualityInaccuracyGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\mistake.png"), qualityMistakeGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\blunder.png"), qualityBlunderGifSprite_);
+        LoadGifPieceSpriteFromFile(AssetPath(L"icons\\forced.png"), qualityUnavailableGifSprite_);
+    }
+
     void LoadAssetBitmaps()
     {
         LoadBitmapFromFile(AssetPath(L"icons\\opening.png"), qualityIconBook_);
@@ -3311,6 +3345,7 @@ private:
         // exact same assets/pieces PNG files used by the board so exported GIFs
         // use the identical piece set instead of falling back to Unicode glyphs.
         LoadGifPieceSprites();
+        LoadGifQualitySprites();
     }
 
     ID2D1Bitmap* QualityIconForMoveQuality(MoveQualityKind kind, bool engineTopMove) const
@@ -5878,6 +5913,8 @@ private:
             gifExportFinalDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingFinalDelayMs], gifExportFinalDelayMs_, 10, 60000);
         if (gifExportUseAssetPiecesCheck_)
             gifExportUseAssetPieces_ = SendMessageW(gifExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportEvaluatePositionCheck_)
+            gifExportEvaluatePosition_ = SendMessageW(gifExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -5920,6 +5957,7 @@ private:
         instantReplyConditionChecks_.fill(nullptr);
         gifExportSettingEdits_.fill(nullptr);
         gifExportUseAssetPiecesCheck_ = nullptr;
+        gifExportEvaluatePositionCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6071,7 +6109,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 218;
+        const int popupH = 242;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6128,6 +6166,12 @@ private:
             ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK,
             gifExportUseAssetPieces_,
             12, 184, 220, 18);
+
+        gifExportEvaluatePositionCheck_ = CreatePopupCheck(
+            L"Evaluate position",
+            ID_GIF_EXPORT_EVALUATE_POSITION_CHECK,
+            gifExportEvaluatePosition_,
+            12, 206, 220, 18);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -6252,7 +6296,7 @@ private:
             return true;
         }
 
-        if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK)
+        if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK || id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
@@ -20144,7 +20188,7 @@ private:
         return 1;
     }
 
-    std::vector<GifExportFrame> BuildGifExportFrames() const
+    std::vector<GifExportFrame> BuildGifExportFrames()
     {
         std::vector<GifExportFrame> frames;
         const std::string startFen = PgnStartingFen();
@@ -20161,6 +20205,7 @@ private:
         GifExportFrame initial;
         initial.board = initialBoard;
         initial.turn = initialTurn;
+        initial.fen = startFen;
         initial.caption = IsNormalPgnStartFen(startFen) ? L"Start position" : L"[Custom] start position";
         frames.push_back(initial);
 
@@ -20172,6 +20217,25 @@ private:
             frame.from = record.from;
             frame.to = record.to;
             frame.turn = record.turnAfter;
+            frame.fen = record.afterFen;
+            frame.historyIndex = static_cast<int>(&record - history_.data());
+            frame.mover = record.mover;
+            frame.playedUci = record.uci;
+            frame.beforeFen = record.beforeFen;
+            frame.fenTwoMovesAgo = frame.historyIndex > 1 ? history_[static_cast<size_t>(frame.historyIndex - 2)].afterFen : std::string{};
+            frame.previousUci = frame.historyIndex > 0 ? history_[static_cast<size_t>(frame.historyIndex - 1)].uci : std::string{};
+            frame.hasEval = record.hasEval;
+            frame.evalWhiteCp = record.evalWhiteCp;
+            frame.evalHasMate = record.evalHasMate;
+            frame.evalWhiteMate = record.evalWhiteMate;
+            frame.evalDepth = record.evalDepth;
+            frame.evalText = record.evalText;
+            frame.hasSuggestedArrow = record.hasSuggestedArrow;
+            frame.suggestedArrowFrom = record.suggestedArrowFrom;
+            frame.suggestedArrowTo = record.suggestedArrowTo;
+            frame.qualityKind = record.qualityKind;
+            frame.engineTopMove = record.engineTopMove;
+            frame.hasQualityMarker = record.hasQualityMarker;
 
             std::wstring prefix;
             if (record.mover == PieceColor::White)
@@ -20187,6 +20251,172 @@ private:
         }
 
         return frames;
+    }
+
+    EngineSettings GifExportAnalysisSettings()
+    {
+        EngineSettings settings = ReadAnalysisEngineSettings();
+        settings.maximumStrength = true;
+        settings.retryLowerDepth = false;
+        settings.clockEnabled = false;
+        settings.humanMove = false;
+        settings.humanTime = false;
+        settings.instantReply = false;
+        settings.moveDelayMs = 0;
+        return settings;
+    }
+
+    bool PopulateGifFrameFromAnalysisResult(GifExportFrame& frame, const StockfishAnalysisResult& result) const
+    {
+        if (!result.ok)
+            return false;
+
+        frame.hasEval = true;
+        frame.evalWhiteCp = result.whiteScoreCp;
+        frame.evalHasMate = result.hasMate;
+        frame.evalWhiteMate = result.whiteMate;
+        frame.evalDepth = result.reachedDepth > 0 ? result.reachedDepth : result.requestedDepth;
+        frame.evalText = FormatEvalText(result);
+
+        frame.hasSuggestedArrow = false;
+        if (!result.bestMove.empty() && result.bestMove != "(none)")
+        {
+            Square from = UciToSquare(result.bestMove, 0);
+            Square to = UciToSquare(result.bestMove, 2);
+            if (from.valid() && to.valid())
+            {
+                frame.hasSuggestedArrow = true;
+                frame.suggestedArrowFrom = from;
+                frame.suggestedArrowTo = to;
+            }
+        }
+        else if (!result.lines.empty() && !result.lines[0].pv.empty())
+        {
+            const std::string topMove = FirstMoveFromPv(result.lines[0].pv);
+            Square from = UciToSquare(topMove, 0);
+            Square to = UciToSquare(topMove, 2);
+            if (from.valid() && to.valid())
+            {
+                frame.hasSuggestedArrow = true;
+                frame.suggestedArrowFrom = from;
+                frame.suggestedArrowTo = to;
+            }
+        }
+        return true;
+    }
+
+    bool EnsureGifFrameEvaluationData(std::vector<GifExportFrame>& frames)
+    {
+        if (!gifExportEvaluatePosition_ || frames.empty())
+            return true;
+
+        bool needsAnyAnalysis = false;
+        for (const GifExportFrame& frame : frames)
+        {
+            if ((!frame.hasEval || !frame.hasQualityMarker) && !frame.fen.empty())
+            {
+                needsAnyAnalysis = true;
+                break;
+            }
+        }
+        if (!needsAnyAnalysis)
+            return true;
+
+        const std::wstring enginePath = SelectedAnalysisEnginePath();
+        if (enginePath.empty())
+            return false;
+
+        const int slot = UseSecondaryForAnalysisSelection() ? 2 : 1;
+        const auto extraOptions = UciConfigOptionsForSlot(slot);
+        const EngineSettings settings = GifExportAnalysisSettings();
+        const bool fixedDepth = IsFixedDepthAnalysisEnabled();
+        const int moveMultiPv = AnalysisLineCount();
+
+        StockfishEngine tempEngine;
+        if (!tempEngine.Start(enginePath))
+            return false;
+        tempEngine.ClearStopSearchRequest();
+        if (!extraOptions.empty())
+            tempEngine.ApplyUciOptions(extraOptions);
+
+        std::unordered_map<std::string, StockfishAnalysisResult> cache1;
+        auto analyzeCached = [&](const std::string& fen, int multiPv) -> const StockfishAnalysisResult& {
+            const std::string key = fen + "\nmpv=" + std::to_string(multiPv);
+            auto it = cache1.find(key);
+            if (it == cache1.end())
+            {
+                StockfishAnalysisResult analyzed = tempEngine.AnalyzePosition(fen, settings, multiPv, 0);
+                it = cache1.emplace(key, std::move(analyzed)).first;
+            }
+            return it->second;
+            };
+
+        for (GifExportFrame& frame : frames)
+        {
+            if (frame.fen.empty())
+                continue;
+
+            bool anyFilled = false;
+            if (!frame.hasEval)
+            {
+                const StockfishAnalysisResult& analyzed = analyzeCached(frame.fen, 1);
+                anyFilled = PopulateGifFrameFromAnalysisResult(frame, analyzed) || anyFilled;
+            }
+
+            const bool canInventQuality = frame.historyIndex >= 0 && !frame.beforeFen.empty() && !frame.playedUci.empty() && frame.mover != PieceColor::None;
+            if (!frame.hasQualityMarker && canInventQuality)
+            {
+                const StockfishAnalysisResult& before = analyzeCached(frame.beforeFen, std::max(1, moveMultiPv));
+                const StockfishAnalysisResult& after = analyzeCached(frame.fen, 1);
+                const bool afterUsableForQuality = after.ok && !after.engineError && !after.timedOut && !after.abandoned;
+
+                if ((before.ok && !before.engineError && !before.timedOut && !before.abandoned) && afterUsableForQuality)
+                {
+                    MoveQualityResult quality = EvaluateMoveQuality(before, after, frame.mover, frame.playedUci, frame.beforeFen, frame.fenTwoMovesAgo, frame.previousUci);
+                    std::wstring captureTrapNote;
+                    std::wstring brilliantWhyText;
+                    if (IsPotentialBrilliantCandidateFromBoardOnly(frame.beforeFen, frame.fen, frame.playedUci, frame.mover))
+                    {
+                        TryClassifyHangingAllCaptureTrapBrilliant(&tempEngine, before, after, frame.beforeFen, frame.fen, frame.mover, frame.playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
+                    }
+
+                    MoveQualityKind storedKind = quality.kind;
+                    bool storedTopMove = quality.engineTopMove;
+                    if (IsMoveByBookIndex(frame.historyIndex))
+                    {
+                        storedKind = MoveQualityKind::ByTheBook;
+                        storedTopMove = false;
+                    }
+
+                    const bool realKind = storedKind != MoveQualityKind::None && storedKind != MoveQualityKind::AnalysisUnavailable;
+                    frame.qualityKind = storedKind;
+                    frame.engineTopMove = storedTopMove;
+                    frame.hasQualityMarker = realKind;
+                    anyFilled = anyFilled || realKind;
+                }
+                else if (before.ok && !before.engineError && !before.timedOut && !before.abandoned)
+                {
+                    MoveQualityResult quality = EvaluateMoveQualityFromSinglePositionAnalysis(before, frame.mover, frame.playedUci, frame.beforeFen, frame.fenTwoMovesAgo, frame.previousUci);
+                    MoveQualityKind storedKind = quality.kind;
+                    bool storedTopMove = quality.engineTopMove;
+                    if (IsMoveByBookIndex(frame.historyIndex))
+                    {
+                        storedKind = MoveQualityKind::ByTheBook;
+                        storedTopMove = false;
+                    }
+                    const bool realKind = storedKind != MoveQualityKind::None && storedKind != MoveQualityKind::AnalysisUnavailable;
+                    frame.qualityKind = storedKind;
+                    frame.engineTopMove = storedTopMove;
+                    frame.hasQualityMarker = realKind;
+                    anyFilled = anyFilled || realKind;
+                }
+            }
+
+            (void)anyFilled;
+        }
+
+        tempEngine.Stop();
+        return true;
     }
 
     static void GifFillRect(HDC dc, int left, int top, int right, int bottom, COLORREF color)
@@ -20244,7 +20474,36 @@ private:
         return nullptr;
     }
 
-    void GifDrawPieceSprite(HDC dc, const GifPieceSprite& sprite, const RECT& squareRect) const
+    const GifPieceSprite* GifQualitySpriteForMoveQuality(MoveQualityKind kind, bool engineTopMove) const
+    {
+        if (engineTopMove && kind == MoveQualityKind::Best)
+            return &qualityBestGifSprite_;
+        switch (kind)
+        {
+        case MoveQualityKind::ByTheBook: return &qualityBookGifSprite_;
+        case MoveQualityKind::Brilliant: return &qualityBrilliantGifSprite_;
+        case MoveQualityKind::Best: return &qualityBestGifSprite_;
+        case MoveQualityKind::Excellent: return &qualityExcellentGifSprite_;
+        case MoveQualityKind::Great: return &qualityGreatGifSprite_;
+        case MoveQualityKind::Good: return &qualityGoodGifSprite_;
+        case MoveQualityKind::Inaccuracy: return &qualityInaccuracyGifSprite_;
+        case MoveQualityKind::Mistake: return &qualityMistakeGifSprite_;
+        case MoveQualityKind::Blunder: return &qualityBlunderGifSprite_;
+        case MoveQualityKind::AnalysisUnavailable: return &qualityUnavailableGifSprite_;
+        default: return nullptr;
+        }
+    }
+
+    static COLORREF GifColorRefFromBadgeColor(MoveQualityKind kind, bool engineTopMove)
+    {
+        const D2D1_COLOR_F c = BadgeColorForMoveQuality(kind, engineTopMove);
+        const BYTE r = static_cast<BYTE>(std::max(0.0f, std::min(1.0f, c.r)) * 255.0f + 0.5f);
+        const BYTE g = static_cast<BYTE>(std::max(0.0f, std::min(1.0f, c.g)) * 255.0f + 0.5f);
+        const BYTE b = static_cast<BYTE>(std::max(0.0f, std::min(1.0f, c.b)) * 255.0f + 0.5f);
+        return RGB(r, g, b);
+    }
+
+    void GifDrawSpriteRect(HDC dc, const GifPieceSprite& sprite, const RECT& targetRect, int insetPx) const
     {
         if (!dc || !sprite.valid())
             return;
@@ -20272,23 +20531,27 @@ private:
         memcpy(bitmapBits, sprite.pixels.data(), sprite.pixels.size());
         HGDIOBJ previousBitmap = SelectObject(memDc, bitmap);
 
-        const int squareW = squareRect.right - squareRect.left;
-        const int squareH = squareRect.bottom - squareRect.top;
-        const int drawW = std::max(1, squareW - std::max(2, squareW / 10));
-        const int drawH = std::max(1, squareH - std::max(2, squareH / 10));
-        const int drawLeft = squareRect.left + (squareW - drawW) / 2;
-        const int drawTop = squareRect.top + (squareH - drawH) / 2;
+        RECT drawRect = targetRect;
+        InflateRect(&drawRect, -insetPx, -insetPx);
+        const int drawW = std::max(1, static_cast<int>(drawRect.right - drawRect.left));
+        const int drawH = std::max(1, static_cast<int>(drawRect.bottom - drawRect.top));
 
         BLENDFUNCTION blend{};
         blend.BlendOp = AC_SRC_OVER;
         blend.SourceConstantAlpha = 255;
         blend.AlphaFormat = AC_SRC_ALPHA;
-        AlphaBlend(dc, drawLeft, drawTop, drawW, drawH, memDc, 0, 0,
+        AlphaBlend(dc, drawRect.left, drawRect.top, drawW, drawH, memDc, 0, 0,
             static_cast<int>(sprite.width), static_cast<int>(sprite.height), blend);
 
         SelectObject(memDc, previousBitmap);
         DeleteDC(memDc);
         DeleteObject(bitmap);
+    }
+
+    void GifDrawPieceSprite(HDC dc, const GifPieceSprite& sprite, const RECT& squareRect) const
+    {
+        const int squareW = squareRect.right - squareRect.left;
+        GifDrawSpriteRect(dc, sprite, squareRect, std::max(2, squareW / 10));
     }
 
     void GifDrawPiece(HDC dc, const Piece& piece, const RECT& squareRect, HFONT pieceFont) const
@@ -20323,6 +20586,156 @@ private:
         }
 
         GifDrawCenteredText(dc, glyph, squareRect, pieceFont, fill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    void GifDrawEvalBar(HDC dc, const GifExportFrame& frame, const RECT& barRect) const
+    {
+        GifFillRect(dc, barRect.left, barRect.top, barRect.right, barRect.bottom, RGB(25, 25, 25));
+
+        float whiteFraction = 0.5f;
+        if (frame.hasEval)
+        {
+            const int cp = frame.evalHasMate ? (frame.evalWhiteMate >= 0 ? 6000 : -6000) : ClampInt(frame.evalWhiteCp, -3000, 3000);
+            whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
+            whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
+        }
+
+        const int barHeight = std::max(1, static_cast<int>(barRect.bottom - barRect.top));
+        const int whiteHeight = static_cast<int>(barHeight * whiteFraction + 0.5f);
+        GifFillRect(dc, barRect.left, barRect.bottom - whiteHeight, barRect.right, barRect.bottom, RGB(240, 240, 240));
+        FrameRect(dc, const_cast<RECT*>(&barRect), static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+        HFONT smallFont = CreateFontW(-12, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT evalFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+
+        RECT topRect{ barRect.left - 10, barRect.top - 20, barRect.right + 10, barRect.top - 2 };
+        RECT bottomRect{ barRect.left - 10, barRect.bottom + 2, barRect.right + 10, barRect.bottom + 20 };
+        GifDrawCenteredText(dc, L"B", topRect, smallFont, RGB(245, 245, 245), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        GifDrawCenteredText(dc, L"W", bottomRect, smallFont, RGB(245, 245, 245), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        if (frame.hasEval)
+        {
+            std::wstring evalText = frame.evalText;
+            if (evalText.empty())
+            {
+                if (frame.evalHasMate)
+                    evalText = L"M" + std::to_wstring(std::abs(frame.evalWhiteMate));
+                else
+                {
+                    std::wostringstream oss;
+                    oss.setf(std::ios::fixed);
+                    oss << std::setprecision(2) << (static_cast<double>(frame.evalWhiteCp) / 100.0);
+                    evalText = oss.str();
+                }
+            }
+            if (frame.evalDepth > 0 && evalText.find(L" d") == std::wstring::npos)
+                evalText += L" d" + std::to_wstring(frame.evalDepth);
+
+            RECT labelRect{ barRect.left - 34, barRect.top + (barHeight / 2) - 16, barRect.right + 34, barRect.top + (barHeight / 2) + 16 };
+            HBRUSH back = CreateSolidBrush(RGB(10, 10, 10));
+            FillRect(dc, &labelRect, back);
+            DeleteObject(back);
+            FrameRect(dc, &labelRect, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+            GifDrawCenteredText(dc, evalText, labelRect, evalFont, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        if (evalFont) DeleteObject(evalFont);
+        if (smallFont) DeleteObject(smallFont);
+    }
+
+    void GifDrawArrow(HDC dc, Square fromSquare, Square toSquare, int boardLeft, int boardTop, int squareSize) const
+    {
+        if (!fromSquare.valid() || !toSquare.valid() || squareSize <= 0)
+            return;
+
+        auto displayRowCol = [&](Square sq, int& displayRow, int& displayCol) {
+            displayRow = playerColor_ == PieceColor::Black ? 7 - sq.row : sq.row;
+            displayCol = playerColor_ == PieceColor::Black ? 7 - sq.col : sq.col;
+            };
+
+        int fr = 0, fc = 0, tr = 0, tc = 0;
+        displayRowCol(fromSquare, fr, fc);
+        displayRowCol(toSquare, tr, tc);
+
+        const float fromX = boardLeft + fc * squareSize + squareSize * 0.5f;
+        const float fromY = boardTop + fr * squareSize + squareSize * 0.5f;
+        const float toX = boardLeft + tc * squareSize + squareSize * 0.5f;
+        const float toY = boardTop + tr * squareSize + squareSize * 0.5f;
+        const float dx = toX - fromX;
+        const float dy = toY - fromY;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len < 1.0f)
+            return;
+
+        const float ux = dx / len;
+        const float uy = dy / len;
+        const float shrink = squareSize * 0.12f;
+        const float startX = fromX + ux * shrink;
+        const float startY = fromY + uy * shrink;
+        const float tipX = toX - ux * shrink;
+        const float tipY = toY - uy * shrink;
+        const float head = std::max(17.0f, squareSize * 0.24f);
+        const float wing = std::max(10.0f, squareSize * 0.13f);
+        const float px = -uy;
+        const float py = ux;
+        const float shaftEndX = tipX - ux * head * 0.72f;
+        const float shaftEndY = tipY - uy * head * 0.72f;
+
+        HPEN pen = CreatePen(PS_SOLID, std::max(4, squareSize / 12), RGB(255, 179, 0));
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        MoveToEx(dc, static_cast<int>(startX), static_cast<int>(startY), nullptr);
+        LineTo(dc, static_cast<int>(shaftEndX), static_cast<int>(shaftEndY));
+
+        POINT pts[3] = {
+            { static_cast<LONG>(tipX), static_cast<LONG>(tipY) },
+            { static_cast<LONG>(tipX - ux * head + px * wing), static_cast<LONG>(tipY - uy * head + py * wing) },
+            { static_cast<LONG>(tipX - ux * head - px * wing), static_cast<LONG>(tipY - uy * head - py * wing) }
+        };
+        HBRUSH brush = CreateSolidBrush(RGB(255, 179, 0));
+        HGDIOBJ oldBrush = SelectObject(dc, brush);
+        Polygon(dc, pts, 3);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+
+    void GifDrawMoveQualityBadge(HDC dc, const GifExportFrame& frame, int boardLeft, int boardTop, int squareSize) const
+    {
+        if (!frame.hasQualityMarker || !frame.to.valid())
+            return;
+
+        int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
+        int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
+        RECT squareRect{ boardLeft + displayCol * squareSize, boardTop + displayRow * squareSize,
+            boardLeft + (displayCol + 1) * squareSize, boardTop + (displayRow + 1) * squareSize };
+        const int size = std::max(18, static_cast<int>(squareSize * 0.32f));
+        const int margin = std::max(4, static_cast<int>(squareSize * 0.05f));
+        RECT iconRect{ squareRect.right - margin - size, squareRect.top + margin, squareRect.right - margin, squareRect.top + margin + size };
+
+        const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(frame.qualityKind, frame.engineTopMove);
+        if (sprite && sprite->valid())
+        {
+            GifDrawSpriteRect(dc, *sprite, iconRect, 0);
+            return;
+        }
+
+        HBRUSH bubble = CreateSolidBrush(GifColorRefFromBadgeColor(frame.qualityKind, frame.engineTopMove));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(15, 15, 15));
+        HGDIOBJ oldBrush = SelectObject(dc, bubble);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        Ellipse(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(bubble);
+        DeleteObject(pen);
+
+        HFONT font = CreateFontW(-std::max(9, static_cast<int>(size * 0.42f)), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        GifDrawCenteredText(dc, MarkerTextForMoveQuality(frame.qualityKind, frame.engineTopMove), iconRect, font, RGB(255, 255, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (font) DeleteObject(font);
     }
 
     bool RenderGifFramePixels(
@@ -20364,13 +20777,17 @@ private:
         const int margin = 24;
         const int headerHeight = 52;
         const int footerHeight = 58;
+        const int evalReserve = gifExportEvaluatePosition_ ? 56 : 0;
         const int boardSize = std::min<int>(
-            static_cast<int>(width) - margin * 2,
+            static_cast<int>(width) - margin * 2 - evalReserve,
             static_cast<int>(height) - headerHeight - footerHeight - margin);
         const int squareSize = std::max(1, boardSize / 8);
         const int exactBoardSize = squareSize * 8;
-        const int boardLeft = (static_cast<int>(width) - exactBoardSize) / 2;
+        const int boardAreaLeft = margin + evalReserve;
+        const int boardAreaWidth = static_cast<int>(width) - margin - boardAreaLeft;
+        const int boardLeft = boardAreaLeft + std::max(0, (boardAreaWidth - exactBoardSize) / 2);
         const int boardTop = headerHeight;
+        RECT evalBarRect{ boardLeft - 34, boardTop + 8, boardLeft - 18, boardTop + exactBoardSize - 8 };
 
         GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(30, 30, 30));
 
@@ -20389,6 +20806,9 @@ private:
         RECT headerRect{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
         GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, headerRect, headerFont, RGB(245, 245, 245),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (gifExportEvaluatePosition_)
+            GifDrawEvalBar(dc, frame, evalBarRect);
 
         Square checkedKing{};
         if (IsKingInCheck(frame.board, frame.turn))
@@ -20414,10 +20834,6 @@ private:
                 const RECT squareRect{ left, top, left + squareSize, top + squareSize };
                 GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
 
-                const Piece& piece = frame.board[boardRow][boardCol];
-                if (piece.type != PieceType::None)
-                    GifDrawPiece(dc, piece, squareRect, pieceFont);
-
                 if (displayRow == 7)
                 {
                     const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
@@ -20435,6 +20851,28 @@ private:
                 }
             }
         }
+
+        if (gifExportEvaluatePosition_ && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
+            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo, boardLeft, boardTop, squareSize);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Piece& piece = frame.board[boardRow][boardCol];
+                if (piece.type == PieceType::None)
+                    continue;
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                GifDrawPiece(dc, piece, squareRect, pieceFont);
+            }
+        }
+
+        if (gifExportEvaluatePosition_ && frame.hasQualityMarker)
+            GifDrawMoveQualityBadge(dc, frame, boardLeft, boardTop, squareSize);
 
         RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + exactBoardSize + 1, boardTop + exactBoardSize + 1 };
         FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -20550,6 +20988,15 @@ private:
         paletteReference.to = Square{ 5, 0 };
         paletteReference.turn = PieceColor::White;
         paletteReference.caption = L"GIF palette reference";
+        paletteReference.hasEval = true;
+        paletteReference.evalWhiteCp = 135;
+        paletteReference.evalText = L"+1.35";
+        paletteReference.hasSuggestedArrow = true;
+        paletteReference.suggestedArrowFrom = Square{ 7, 1 };
+        paletteReference.suggestedArrowTo = Square{ 5, 2 };
+        paletteReference.qualityKind = MoveQualityKind::Brilliant;
+        paletteReference.engineTopMove = false;
+        paletteReference.hasQualityMarker = true;
 
         paletteReference.board[7][4] = Piece{ PieceType::King, PieceColor::White };
         paletteReference.board[7][0] = Piece{ PieceType::Queen, PieceColor::White };
@@ -20696,7 +21143,7 @@ private:
         if (!GetSaveFileNameW(&ofn))
             return;
 
-        const std::vector<GifExportFrame> frames = BuildGifExportFrames();
+        std::vector<GifExportFrame> frames = BuildGifExportFrames();
         if (frames.empty())
         {
             engineStatusText_ = L"No board positions are available to export";
@@ -20707,14 +21154,23 @@ private:
 
         EnableWindow(exportGifButton_, FALSE);
         HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+        bool analysisOk = true;
+        if (gifExportEvaluatePosition_)
+            analysisOk = EnsureGifFrameEvaluationData(frames);
         const bool ok = WriteAnimatedGif(path, frames);
         SetCursor(previousCursor);
         EnableWindow(exportGifButton_, TRUE);
 
         if (ok)
+        {
             engineStatusText_ = L"GIF exported: " + std::to_wstring(frames.size()) + L" frames @ " + std::to_wstring(gifExportWidth_) + L"x" + std::to_wstring(gifExportHeight_);
+            if (gifExportEvaluatePosition_ && !analysisOk)
+                engineStatusText_ += L" (eval fallback unavailable for some positions)";
+        }
         else
+        {
             engineStatusText_ = L"Could not export GIF";
+        }
 
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -22017,12 +22473,14 @@ private:
     std::array<HWND, kInstantReplyConditionCount> instantReplyConditionChecks_{};
     std::array<HWND, kGifExportSettingEditCount> gifExportSettingEdits_{};
     HWND gifExportUseAssetPiecesCheck_ = nullptr;
+    HWND gifExportEvaluatePositionCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
     int gifExportStartDelayMs_ = 1000;
     int gifExportFinalDelayMs_ = 1800;
     bool gifExportUseAssetPieces_ = true;
+    bool gifExportEvaluatePosition_ = false;
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
@@ -22151,6 +22609,17 @@ private:
     GifPieceSprite blackBishopGifSprite_;
     GifPieceSprite blackKnightGifSprite_;
     GifPieceSprite blackPawnGifSprite_;
+
+    GifPieceSprite qualityBookGifSprite_;
+    GifPieceSprite qualityBrilliantGifSprite_;
+    GifPieceSprite qualityBestGifSprite_;
+    GifPieceSprite qualityExcellentGifSprite_;
+    GifPieceSprite qualityGreatGifSprite_;
+    GifPieceSprite qualityGoodGifSprite_;
+    GifPieceSprite qualityInaccuracyGifSprite_;
+    GifPieceSprite qualityMistakeGifSprite_;
+    GifPieceSprite qualityBlunderGifSprite_;
+    GifPieceSprite qualityUnavailableGifSprite_;
 
     int whiteQualityCounts_[kMoveQualityCount]{};
     int blackQualityCounts_[kMoveQualityCount]{};
