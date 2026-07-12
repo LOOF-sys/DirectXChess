@@ -138,7 +138,7 @@ static constexpr int ID_HUMAN_TIME_MULTIPLIER_MAX_EDIT_BASE = 1310;
 static constexpr int ID_HUMAN_TIME_THRESHOLD_EDIT_BASE = 1320;
 static constexpr int ID_HUMAN_TIME_SKIP_CHECK_BASE = 1340;
 static constexpr int ID_INSTANT_REPLY_CONDITION_CHECK_BASE = 1360;
-static constexpr int kGifExportSettingEditCount = 5;
+static constexpr int kGifExportSettingEditCount = 7;
 static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
 static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
 static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
@@ -2492,7 +2492,9 @@ private:
         kGifSettingHeight,
         kGifSettingMoveDelayMs,
         kGifSettingStartDelayMs,
-        kGifSettingFinalDelayMs
+        kGifSettingFinalDelayMs,
+        kGifSettingBrilliantPauseMultiplier,
+        kGifSettingBlunderPauseMultiplier
     };
 
     enum HumanTimeSkipCheckIndex
@@ -5346,6 +5348,21 @@ private:
         return value;
     }
 
+    static std::wstring FormatPopupDouble(double value)
+    {
+        std::wostringstream out;
+        out.setf(std::ios::fixed);
+        out << std::setprecision(2) << value;
+        std::wstring text = out.str();
+        while (!text.empty() && text.back() == L'0')
+            text.pop_back();
+        if (!text.empty() && text.back() == L'.')
+            text.pop_back();
+        if (text.empty())
+            text = L"0";
+        return text;
+    }
+
     bool TryReadDoubleEditNoWrite(HWND edit, double& value, double minValue, double maxValue) const
     {
         if (!edit)
@@ -5914,6 +5931,10 @@ private:
             gifExportStartDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingStartDelayMs], gifExportStartDelayMs_, 10, 60000);
         if (gifExportSettingEdits_[kGifSettingFinalDelayMs])
             gifExportFinalDelayMs_ = ReadIntEditNoWrite(gifExportSettingEdits_[kGifSettingFinalDelayMs], gifExportFinalDelayMs_, 10, 60000);
+        if (gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier])
+            gifExportBrilliantPauseMultiplier_ = ReadDoubleEditNoWrite(gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier], gifExportBrilliantPauseMultiplier_, 0.0, 10.0);
+        if (gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier])
+            gifExportBlunderPauseMultiplier_ = ReadDoubleEditNoWrite(gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier], gifExportBlunderPauseMultiplier_, 0.0, 10.0);
         if (gifExportUseAssetPiecesCheck_)
             gifExportUseAssetPieces_ = SendMessageW(gifExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportEvaluatePositionCheck_)
@@ -6115,7 +6136,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 264;
+        const int popupH = 314;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6184,6 +6205,18 @@ private:
             ID_GIF_EXPORT_SHOW_LINES_CHECK,
             gifExportShowLines_,
             12, 228, 240, 18);
+
+        CreatePopupLabel(L"Brilliant pause x", 12, 252, 108, 20);
+        gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier] = CreatePopupEdit(
+            FormatPopupDouble(gifExportBrilliantPauseMultiplier_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBrilliantPauseMultiplier,
+            126, 250, 54, 22);
+
+        CreatePopupLabel(L"Blunder pause x", 12, 278, 108, 20);
+        gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier] = CreatePopupEdit(
+            FormatPopupDouble(gifExportBlunderPauseMultiplier_),
+            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBlunderPauseMultiplier,
+            126, 276, 54, 22);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -21204,14 +21237,22 @@ private:
 
             UINT delay = static_cast<UINT>(std::max(1, (gifExportMoveDelayMs_ + 5) / 10));
 
-            // Give important turning-point frames more time on screen. The
-            // starting and final-frame pauses remain controlled by their own
-            // dedicated popup settings below.
-            if (i > 0 && i + 1 < frames.size() &&
-                (frames[i].qualityKind == MoveQualityKind::Brilliant ||
-                    frames[i].qualityKind == MoveQualityKind::Blunder))
+            // Give selected move qualities extra time on screen. The starting
+            // and final-frame pauses remain controlled by their own dedicated
+            // popup settings below.
+            if (i > 0 && i + 1 < frames.size())
             {
-                delay = std::min<UINT>(65535u, delay * 2u);
+                double pauseMultiplier = 1.0;
+                if (frames[i].qualityKind == MoveQualityKind::Brilliant)
+                    pauseMultiplier = gifExportBrilliantPauseMultiplier_;
+                else if (frames[i].qualityKind == MoveQualityKind::Blunder)
+                    pauseMultiplier = gifExportBlunderPauseMultiplier_;
+
+                if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0 && std::abs(pauseMultiplier - 1.0) > 0.0001)
+                {
+                    const UINT scaled = static_cast<UINT>(std::llround(static_cast<double>(delay) * pauseMultiplier));
+                    delay = std::min<UINT>(65535u, std::max<UINT>(1u, scaled));
+                }
             }
 
             if (i == 0)
@@ -22590,6 +22631,8 @@ private:
     int gifExportMoveDelayMs_ = 650;
     int gifExportStartDelayMs_ = 1000;
     int gifExportFinalDelayMs_ = 1800;
+    double gifExportBrilliantPauseMultiplier_ = 2.0;
+    double gifExportBlunderPauseMultiplier_ = 1.0;
     bool gifExportUseAssetPieces_ = true;
     bool gifExportEvaluatePosition_ = false;
     bool gifExportShowLines_ = false;
