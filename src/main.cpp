@@ -142,6 +142,7 @@ static constexpr int kGifExportSettingEditCount = 5;
 static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
 static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
 static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
+static constexpr int ID_GIF_EXPORT_SHOW_LINES_CHECK = 1392;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 4;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -2473,6 +2474,8 @@ private:
         MoveQualityKind qualityKind = MoveQualityKind::None;
         bool engineTopMove = false;
         bool hasQualityMarker = false;
+        std::vector<std::wstring> topLineTexts;
+        std::wstring brilliantWhyText;
     };
 
     enum class OptionsPopupKind
@@ -5915,6 +5918,8 @@ private:
             gifExportUseAssetPieces_ = SendMessageW(gifExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportEvaluatePositionCheck_)
             gifExportEvaluatePosition_ = SendMessageW(gifExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportShowLinesCheck_)
+            gifExportShowLines_ = SendMessageW(gifExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -5958,6 +5963,7 @@ private:
         gifExportSettingEdits_.fill(nullptr);
         gifExportUseAssetPiecesCheck_ = nullptr;
         gifExportEvaluatePositionCheck_ = nullptr;
+        gifExportShowLinesCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6109,7 +6115,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 242;
+        const int popupH = 264;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6172,6 +6178,12 @@ private:
             ID_GIF_EXPORT_EVALUATE_POSITION_CHECK,
             gifExportEvaluatePosition_,
             12, 206, 220, 18);
+
+        gifExportShowLinesCheck_ = CreatePopupCheck(
+            L"Show saved lines / brilliant why",
+            ID_GIF_EXPORT_SHOW_LINES_CHECK,
+            gifExportShowLines_,
+            12, 228, 240, 18);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -6296,7 +6308,9 @@ private:
             return true;
         }
 
-        if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK || id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK)
+        if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK ||
+            id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK ||
+            id == ID_GIF_EXPORT_SHOW_LINES_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
@@ -20236,6 +20250,8 @@ private:
             frame.qualityKind = record.qualityKind;
             frame.engineTopMove = record.engineTopMove;
             frame.hasQualityMarker = record.hasQualityMarker;
+            frame.topLineTexts = record.topLineTexts;
+            frame.brilliantWhyText = record.brilliantWhyText;
 
             std::wstring prefix;
             if (record.mover == PieceColor::White)
@@ -20738,6 +20754,55 @@ private:
         if (font) DeleteObject(font);
     }
 
+    void GifDrawStoredLineText(HDC dc, const std::wstring& text, const RECT& rect, HFONT font) const
+    {
+        if (!dc || !font || text.empty())
+            return;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(245, 245, 245));
+        HFONT previousFont = static_cast<HFONT>(SelectObject(dc, font));
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), const_cast<RECT*>(&rect),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, previousFont);
+    }
+
+    void GifDrawBrilliantWhyBox(HDC dc, const GifExportFrame& frame, const RECT& rect, HFONT font) const
+    {
+        if (!dc || !font)
+            return;
+
+        std::wstring why = StripLeadingSeparatorForUi(frame.brilliantWhyText);
+        if (why.empty())
+            return;
+        std::wstring text = L"Why? " + why;
+
+        HBRUSH fill = CreateSolidBrush(RGB(255, 255, 255));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(40, 40, 40));
+        HGDIOBJ oldBrush = SelectObject(dc, fill);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 10, 10);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(fill);
+        DeleteObject(pen);
+
+        const int boxH = rect.bottom - rect.top;
+        const int iconSize = std::max(11, boxH - 8);
+        const int iconLeft = rect.left + 6;
+        const int iconTop = rect.top + (boxH - iconSize) / 2;
+        RECT iconRect{ iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize };
+        if (qualityBrilliantGifSprite_.valid())
+            GifDrawSpriteRect(dc, qualityBrilliantGifSprite_, iconRect, 0);
+
+        RECT textRect{ rect.left + 6 + iconSize + 6, rect.top + 1, rect.right - 6, rect.bottom - 1 };
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(18, 18, 18));
+        HFONT previousFont = static_cast<HFONT>(SelectObject(dc, font));
+        DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, previousFont);
+    }
+
     bool RenderGifFramePixels(
         const GifExportFrame& frame,
         int frameIndex,
@@ -20776,7 +20841,10 @@ private:
 
         const int margin = 24;
         const int headerHeight = 52;
-        const int footerHeight = 58;
+        const int lineCount = gifExportShowLines_ ? std::min(3, static_cast<int>(frame.topLineTexts.size())) : 0;
+        const bool showBrilliantWhy = gifExportShowLines_ && frame.qualityKind == MoveQualityKind::Brilliant && !frame.brilliantWhyText.empty();
+        const int extraLinesHeight = gifExportShowLines_ ? (lineCount * 18 + (showBrilliantWhy ? 24 : 0) + ((lineCount > 0 && showBrilliantWhy) ? 4 : 0)) : 0;
+        const int footerHeight = 58 + extraLinesHeight;
         const int evalReserve = gifExportEvaluatePosition_ ? 56 : 0;
         const int boardSize = std::min<int>(
             static_cast<int>(width) - margin * 2 - evalReserve,
@@ -20797,6 +20865,8 @@ private:
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         HFONT smallFont = CreateFontW(-14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT linesFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_MODERN, L"Consolas");
         HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.80), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
@@ -20877,6 +20947,31 @@ private:
         RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + exactBoardSize + 1, boardTop + exactBoardSize + 1 };
         FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 
+        int footerCursorY = boardTop + exactBoardSize + 8;
+        if (gifExportShowLines_)
+        {
+            const int linesLeft = boardLeft;
+            const int linesRight = boardLeft + exactBoardSize;
+            if (showBrilliantWhy)
+            {
+                RECT whyRect{ linesLeft, footerCursorY, linesRight, footerCursorY + 20 };
+                GifDrawBrilliantWhyBox(dc, frame, whyRect, linesFont);
+                footerCursorY += 24;
+            }
+
+            for (int i = 0; i < lineCount; ++i)
+            {
+                std::wstring line = frame.topLineTexts[static_cast<size_t>(i)];
+                if (line.size() > 180)
+                    line = line.substr(0, 177) + L"...";
+                RECT lineRect{ linesLeft, footerCursorY, linesRight, footerCursorY + 16 };
+                GifDrawStoredLineText(dc, line, lineRect, linesFont);
+                footerCursorY += 18;
+            }
+            if (lineCount > 0 || showBrilliantWhy)
+                footerCursorY += 4;
+        }
+
         std::wstring footer = frame.caption;
         if (frameIndex + 1 == frameCount)
         {
@@ -20884,11 +20979,11 @@ private:
             if (!result.empty() && result != L"*")
                 footer += L"   Result: " + result;
         }
-        RECT footerRect{ margin, boardTop + exactBoardSize + 8, static_cast<int>(width) - 100, static_cast<int>(height) - 4 };
+        RECT footerRect{ margin, footerCursorY, static_cast<int>(width) - 100, static_cast<int>(height) - 4 };
         GifDrawCenteredText(dc, footer, footerRect, footerFont, RGB(245, 245, 245),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        RECT counterRect{ static_cast<int>(width) - 96, boardTop + exactBoardSize + 8,
+        RECT counterRect{ static_cast<int>(width) - 96, footerCursorY,
             static_cast<int>(width) - margin, static_cast<int>(height) - 4 };
         GifDrawCenteredText(dc, std::to_wstring(frameIndex + 1) + L"/" + std::to_wstring(frameCount), counterRect,
             smallFont, RGB(185, 185, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
@@ -20902,6 +20997,8 @@ private:
 
         if (pieceFont)
             DeleteObject(pieceFont);
+        if (linesFont)
+            DeleteObject(linesFont);
         if (smallFont)
             DeleteObject(smallFont);
         if (footerFont)
@@ -20997,6 +21094,8 @@ private:
         paletteReference.qualityKind = MoveQualityKind::Brilliant;
         paletteReference.engineTopMove = false;
         paletteReference.hasQualityMarker = true;
+        paletteReference.topLineTexts = { L"1) +1.35  b1c3 e7e5 g1f3", L"2) +0.82  d2d4 d7d5 c1f4", L"3) +0.41  g2g3 d7d5 f1g2" };
+        paletteReference.brilliantWhyText = L"line b1c3 e7e5 g1f3 wins a queen";
 
         paletteReference.board[7][4] = Piece{ PieceType::King, PieceColor::White };
         paletteReference.board[7][0] = Piece{ PieceType::Queen, PieceColor::White };
@@ -21104,6 +21203,17 @@ private:
                 return false;
 
             UINT delay = static_cast<UINT>(std::max(1, (gifExportMoveDelayMs_ + 5) / 10));
+
+            // Give important turning-point frames more time on screen. The
+            // starting and final-frame pauses remain controlled by their own
+            // dedicated popup settings below.
+            if (i > 0 && i + 1 < frames.size() &&
+                (frames[i].qualityKind == MoveQualityKind::Brilliant ||
+                    frames[i].qualityKind == MoveQualityKind::Blunder))
+            {
+                delay = std::min<UINT>(65535u, delay * 2u);
+            }
+
             if (i == 0)
                 delay = static_cast<UINT>(std::max(1, (gifExportStartDelayMs_ + 5) / 10));
             if (i + 1 == frames.size())
@@ -22474,6 +22584,7 @@ private:
     std::array<HWND, kGifExportSettingEditCount> gifExportSettingEdits_{};
     HWND gifExportUseAssetPiecesCheck_ = nullptr;
     HWND gifExportEvaluatePositionCheck_ = nullptr;
+    HWND gifExportShowLinesCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
@@ -22481,6 +22592,7 @@ private:
     int gifExportFinalDelayMs_ = 1800;
     bool gifExportUseAssetPieces_ = true;
     bool gifExportEvaluatePosition_ = false;
+    bool gifExportShowLines_ = false;
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
