@@ -9,6 +9,12 @@
 #include <mmsystem.h>
 #include <dsound.h>
 #include <wrl/client.h>
+#include <uxtheme.h>
+#include <dwmapi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mferror.h>
 
 #include <algorithm>
 #include <array>
@@ -50,10 +56,30 @@
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Msimg32.lib")
 #pragma comment(lib, "Ole32.lib")
+#pragma comment(lib, "Uxtheme.lib")
+#pragma comment(lib, "Dwmapi.lib")
+#pragma comment(lib, "mfplat.lib")
+#pragma comment(lib, "mfreadwrite.lib")
+#pragma comment(lib, "mfuuid.lib")
+#pragma comment(lib, "Evr.lib")
+
+// v81 update, deliberately based on the distortion-free v73 dashboard/UI source:
+// - preserves the v73 Win32/Direct2D card layout, board placement, eval bar, console,
+//   black workspace, and full invalidation/repaint behavior during live resizing
+// - retains depth-pass progress, engine/depth metadata, clocks, results, accuracy,
+//   material rails, optional AAC audio, and opt-in 9:16 YouTube Shorts output
+// - makes Brilliant best-line simulations conditional: gray-board playback is skipped
+//   when the real game already follows a verified continuation through its payoff
+// - extends Brilliant simulations through checkmate, the resolved material conversion,
+//   or four top-engine continuation plies for a positional-only advantage
+// - gives GIF/MP4 simulation frames a prominent "Best line simulation" banner and
+//   renders the Brilliant icon + GUI-style "Why? reason | line" explanation card
+// - normalizes UCI mate-zero results so the winning side remains correct in the
+//   live eval bar, dashboard graph, GIFs, MP4s, and move-quality calculations
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "HumanBotStartupReadyBeforeName_v70_20260706";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v81_BestLine_MateZeroFix_20260718";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -129,6 +155,7 @@ static constexpr int ID_SECONDARY_CUSTOM_SCROLL = 1058;
 static constexpr int ID_MOVE_DELAY_EDIT = 1059;
 static constexpr int ID_EXPORT_GIF_BUTTON = 1060;
 static constexpr int ID_LOAD_GIF_BUTTON = 1061;
+static constexpr int ID_EXPORT_MP4_BUTTON = 1062;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
@@ -147,8 +174,25 @@ static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
 static constexpr int ID_GIF_EXPORT_SHOW_LINES_CHECK = 1392;
 static constexpr int ID_GIF_EXPORT_EMBED_PGN_CHECK = 1393;
 static constexpr int ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK = 1394;
+static constexpr int ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK = 1395;
+
+static constexpr int kMp4ExportSettingEditCount = 13;
+static constexpr int ID_MP4_EXPORT_SETTING_EDIT_BASE = 1420;
+static constexpr int ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK = 1440;
+static constexpr int ID_MP4_EXPORT_EVALUATE_POSITION_CHECK = 1441;
+static constexpr int ID_MP4_EXPORT_SHOW_LINES_CHECK = 1442;
+static constexpr int ID_MP4_EXPORT_EMBED_PGN_CHECK = 1443;
+static constexpr int ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK = 1444;
+static constexpr int ID_MP4_EXPORT_SHOW_EVAL_BAR_CHECK = 1445;
+static constexpr int ID_MP4_EXPORT_SHOW_EVAL_GRAPH_CHECK = 1446;
+static constexpr int ID_MP4_EXPORT_SHOW_MOVE_LIST_CHECK = 1447;
+static constexpr int ID_MP4_EXPORT_SHOW_QUALITY_SUMMARY_CHECK = 1448;
+static constexpr int ID_MP4_EXPORT_SHOW_ARROWS_CHECK = 1449;
+static constexpr int ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK = 1450;
+static constexpr int ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK = 1451;
+static constexpr int ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK = 1452;
 static constexpr int kMaxCustomOptionInputs = 12;
-static constexpr int kVisibleCustomOptionRows = 4;
+static constexpr int kVisibleCustomOptionRows = 3;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
 static constexpr int kCustomOptionLabelFontMaxPx = 12;
 static constexpr int kCustomOptionLabelFontCount = kCustomOptionLabelFontMaxPx - kCustomOptionLabelFontMinPx + 1;
@@ -219,6 +263,47 @@ static int ClampInt(int value, int low, int high)
     return std::max(low, std::min(high, value));
 }
 
+// UCI represents an already checkmated position as "score mate 0". Zero has
+// no sign, so testing whiteMate >= 0 incorrectly treats every mate-zero result
+// as a White win. Keep the exact M0 distance in whiteMate, carry the winner in
+// whiteScoreCp, and route every display/comparison through these helpers.
+static int EvaluationSign(int value)
+{
+    return value > 0 ? 1 : (value < 0 ? -1 : 0);
+}
+
+static int WhiteMateOutcomeSign(bool hasMate, int whiteMate, int whiteScoreCp)
+{
+    if (!hasMate)
+        return EvaluationSign(whiteScoreCp);
+    if (whiteMate > 0)
+        return 1;
+    if (whiteMate < 0)
+        return -1;
+    return EvaluationSign(whiteScoreCp);
+}
+
+static int MateScoreCpForDisplay(bool hasMate, int whiteMate, int whiteScoreCp, int magnitude)
+{
+    if (!hasMate)
+        return whiteScoreCp;
+    return WhiteMateOutcomeSign(true, whiteMate, whiteScoreCp) * std::abs(magnitude);
+}
+
+static std::wstring FormatMateEvaluationText(int whiteMate, int whiteScoreCp)
+{
+    const int winnerSign = WhiteMateOutcomeSign(true, whiteMate, whiteScoreCp);
+    std::wstring out;
+    if (winnerSign > 0)
+        out = L"W M";
+    else if (winnerSign < 0)
+        out = L"B M";
+    else
+        out = L"M";
+    out += std::to_wstring(std::abs(whiteMate));
+    return out;
+}
+
 static std::string WideToUtf8(const std::wstring& value)
 {
     if (value.empty())
@@ -261,7 +346,7 @@ static std::string TrimAscii(const std::string& text)
 
 static std::string ReadUtf8TextFile(const std::wstring& path)
 {
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(path.c_str(), std::ios::binary);
     if (!file)
         return {};
 
@@ -272,7 +357,7 @@ static std::string ReadUtf8TextFile(const std::wstring& path)
 
 static bool WriteUtf8TextFile(const std::wstring& path, const std::string& text)
 {
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    std::ofstream file(path.c_str(), std::ios::binary | std::ios::trunc);
     if (!file)
         return false;
 
@@ -360,7 +445,7 @@ public:
         if (!device)
             return false;
 
-        std::ifstream file(path, std::ios::binary);
+        std::ifstream file(path.c_str(), std::ios::binary);
         if (!file)
             return false;
 
@@ -1185,7 +1270,7 @@ struct StockfishAnalysisResult
     {
         if (!hasMate)
             return whiteScoreCp;
-        const int sign = whiteMate >= 0 ? 1 : -1;
+        const int sign = WhiteMateOutcomeSign(true, whiteMate, whiteScoreCp);
         const int distance = std::min(80, std::abs(whiteMate));
         return sign * (100000 - distance * 1000);
     }
@@ -1759,7 +1844,14 @@ private:
                     {
                         hasMate = true;
                         whiteMate = scoreValue * sign;
-                        const int mateSign = whiteMate >= 0 ? 1 : -1;
+
+                        // Stockfish emits mate 0 when the side to move is already
+                        // checkmated. Because signed zero cannot identify the
+                        // winner, derive it from the FEN side to move: White to
+                        // move at mate 0 means Black won, and vice versa.
+                        const int mateSign = scoreValue == 0
+                            ? (whiteToMove ? -1 : 1)
+                            : EvaluationSign(whiteMate);
                         const int distance = std::min(80, std::abs(whiteMate));
                         whiteScoreCp = mateSign * (100000 - distance * 1000);
                     }
@@ -2145,6 +2237,13 @@ struct AnalysisReply
     bool pgnFirstPass = false;
     int pgnFirstPassDone = 0;
     int pgnFirstPassTotal = 0;
+    int pgnDepthPassDepth = 0;
+    int pgnDepthPassTarget = 0;
+    int pgnDepthPassDone = 0;
+    int pgnDepthPassTotal = 0;
+    std::wstring analysisEngineName;
+    double accuracyWinPercentageLoss = 0.0;
+    double moveAccuracyPercent = 0.0;
     std::vector<std::wstring> lineTexts;
     std::vector<std::string> linePvs;
     bool variationAnalysis = false;
@@ -2192,6 +2291,13 @@ struct MoveRecord
     bool hasQualityMarker = false;
     bool hasAccuracyLoss = false;
     int accuracyLossCp = 0;
+    bool hasAccuracyWinPercentage = false;
+    double accuracyWinPercentageLoss = 0.0;
+    double moveAccuracyPercent = 0.0;
+    std::wstring analysisEngineName;
+    bool hasClockSnapshot = false;
+    int whiteClockAfterMs = 0;
+    int blackClockAfterMs = 0;
     int nextAnalysisDepth = 0;
     int analysisTargetDepth = 0;
     bool analysisDepthComplete = false;
@@ -2238,6 +2344,12 @@ struct QualityNavHit
     D2D1_RECT_F rect{};
     MoveQualityKind kind = MoveQualityKind::None;
     int direction = 0;
+};
+
+struct MoveListHit
+{
+    D2D1_RECT_F rect{};
+    int ply = 0; // 0=start position, 1..history size=position after that ply
 };
 
 struct RemoteHttpRequest
@@ -2287,6 +2399,14 @@ public:
         CloseOptionsPopup();
         BeginApplicationShutdown(false);
         DestroyCustomOptionLabelFonts();
+        if (uiFont_)
+            DeleteObject(uiFont_);
+        if (uiSmallFont_)
+            DeleteObject(uiSmallFont_);
+        if (controlBackgroundBrush_)
+            DeleteObject(controlBackgroundBrush_);
+        if (windowBackgroundBrush_)
+            DeleteObject(windowBackgroundBrush_);
     }
 
     void ForceTerminateEverythingNow()
@@ -2384,8 +2504,104 @@ public:
         ExitProcess(0);
     }
 
+    static void EnablePerMonitorDpiAwareness()
+    {
+        // Resolve the Windows 10 API dynamically so the same source still builds
+        // with older SDKs.  -4 is DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        using SetProcessDpiAwarenessContextFn = BOOL(WINAPI*)(HANDLE);
+        auto setContext = user32
+            ? reinterpret_cast<SetProcessDpiAwarenessContextFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"))
+            : nullptr;
+        if (setContext && setContext(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4))))
+            return;
+        SetProcessDPIAware();
+    }
+
+
+    void EnableImmersiveDarkTitleBar()
+    {
+        if (!hwnd_)
+            return;
+        BOOL enabled = TRUE;
+        // 20 is DWMWA_USE_IMMERSIVE_DARK_MODE on current Windows builds; 19 is
+        // the older preview value.  Trying both is harmless on unsupported OSes.
+        if (FAILED(DwmSetWindowAttribute(hwnd_, 20, &enabled, sizeof(enabled))))
+            DwmSetWindowAttribute(hwnd_, 19, &enabled, sizeof(enabled));
+        SetWindowTheme(hwnd_, L"DarkMode_Explorer", nullptr);
+    }
+
+    void EnsureUiVisualResources()
+    {
+        // The renderer and Win32 child controls share physical-pixel coordinates.
+        // Fixed pixel font heights keep their baselines aligned with the custom
+        // Direct2D dashboard at every monitor scale while the process remains
+        // per-monitor DPI aware (and therefore sharp rather than bitmap-scaled).
+        const int normalPx = -15;
+        const int smallPx = -13;
+        if (uiFont_)
+            DeleteObject(uiFont_);
+        if (uiSmallFont_)
+            DeleteObject(uiSmallFont_);
+        uiFont_ = CreateFontW(normalPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        uiSmallFont_ = CreateFontW(smallPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        if (!controlBackgroundBrush_)
+            controlBackgroundBrush_ = CreateSolidBrush(RGB(34, 38, 42));
+        if (!windowBackgroundBrush_)
+            windowBackgroundBrush_ = CreateSolidBrush(RGB(30, 30, 30));
+    }
+
+    static BOOL CALLBACK ApplyUiFontEnumProc(HWND child, LPARAM fontValue)
+    {
+        HFONT font = reinterpret_cast<HFONT>(fontValue);
+        if (child && font)
+            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        if (child)
+            SetWindowTheme(child, L"DarkMode_Explorer", nullptr);
+        return TRUE;
+    }
+
+    void ApplyModernStyleToChildren()
+    {
+        EnsureUiVisualResources();
+        if (hwnd_ && uiFont_)
+            EnumChildWindows(hwnd_, ApplyUiFontEnumProc, reinterpret_cast<LPARAM>(uiFont_));
+        if (exportHintLabel_ && uiSmallFont_)
+            SendMessageW(exportHintLabel_, WM_SETFONT, reinterpret_cast<WPARAM>(uiSmallFont_), TRUE);
+    }
+
+    int MeasureControlCaptionWidth(HWND control, int minimumWidth, int horizontalPadding = 28) const
+    {
+        if (!control)
+            return minimumWidth;
+
+        wchar_t text[256]{};
+        GetWindowTextW(control, text, static_cast<int>(_countof(text)));
+        if (text[0] == L'\0')
+            return minimumWidth;
+
+        HDC dc = GetDC(control);
+        if (!dc)
+            return minimumWidth;
+
+        HFONT font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+        HGDIOBJ oldFont = font ? SelectObject(dc, font) : nullptr;
+        SIZE measured{};
+        const BOOL ok = GetTextExtentPoint32W(dc, text, static_cast<int>(wcslen(text)), &measured);
+        if (oldFont)
+            SelectObject(dc, oldFont);
+        ReleaseDC(control, dc);
+
+        return ok ? std::max(minimumWidth, static_cast<int>(measured.cx) + horizontalPadding) : minimumWidth;
+    }
+
     HRESULT Initialize(HINSTANCE instance, int showCmd)
     {
+        EnablePerMonitorDpiAwareness();
         CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         instance_ = instance;
 
@@ -2401,15 +2617,23 @@ public:
         if (!RegisterClassExW(&wc))
             return HRESULT_FROM_WIN32(GetLastError());
 
+        RECT workArea{};
+        if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0))
+            workArea = RECT{ 0, 0, 1920, 1080 };
+        const int workWidth = std::max(1L, workArea.right - workArea.left);
+        const int workHeight = std::max(1L, workArea.bottom - workArea.top);
+        const int initialWidth = std::max(1180, std::min(1720, workWidth - 12));
+        const int initialHeight = std::max(700, std::min(1040, workHeight - 12));
+
         hwnd_ = CreateWindowExW(
-            0,
+            WS_EX_APPWINDOW,
             wc.lpszClassName,
-            L"DirectX Chess - Stockfish Opponent",
+            L"DirectX Chess - Analysis & MP4 Studio",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1260,
-            940,
+            initialWidth,
+            initialHeight,
             nullptr,
             nullptr,
             instance_,
@@ -2420,9 +2644,17 @@ public:
             return HRESULT_FROM_WIN32(GetLastError());
 
         g_debugNotifyHwnd = hwnd_;
+        EnableImmersiveDarkTitleBar();
+        EnsureUiVisualResources();
 
         HR_CHECK(CreateDeviceIndependentResources());
         CreateControls();
+        ApplyModernStyleToChildren();
+        {
+            RECT styledClient{};
+            GetClientRect(hwnd_, &styledClient);
+            LayoutControls(static_cast<UINT>(std::max(1L, styledClient.right - styledClient.left)));
+        }
         LoadSoundAssets();
         LoadOpeningBook();
         ResetBoard();
@@ -2501,6 +2733,9 @@ private:
         bool hasQualityMarker = false;
         bool hasAccuracyLoss = false;
         int accuracyLossCp = 0;
+        bool hasAccuracyWinPercentage = false;
+        double accuracyWinPercentageLoss = 0.0;
+        double moveAccuracyPercent = 0.0;
         bool hasAccuracySummary = false;
         int whiteAccuracyMoveCount = 0;
         int blackAccuracyMoveCount = 0;
@@ -2508,8 +2743,84 @@ private:
         double blackAccuracyPercent = 0.0;
         int whiteEstimatedElo = 0;
         int blackEstimatedElo = 0;
+        std::wstring analysisEngineName;
+        int analysisDepth = 0;
+        int analysisTargetDepth = 0;
+        bool hasClockSnapshot = false;
+        int whiteClockAfterMs = 0;
+        int blackClockAfterMs = 0;
+        std::wstring turnStatusText;
+        std::wstring resultStatusText;
+        bool finalGameFrame = false;
         std::vector<std::wstring> topLineTexts;
+        std::vector<std::string> topLinePvs;
         std::wstring brilliantWhyText;
+        std::wstring brilliantSimulationLineText;
+        bool brilliantPathway = false;
+        bool isBrilliantPathwayReturn = false;
+        bool brilliantPathwayFinal = false;
+        int brilliantPathwayStep = 0;
+        int brilliantPathwayStepCount = 0;
+        double holdMultiplier = 1.0;
+    };
+
+    enum class BrilliantPathwayOutcome
+    {
+        None,
+        Checkmate,
+        MaterialWin,
+        PositionalAdvantage
+    };
+
+    struct BrilliantPathwayCandidate
+    {
+        std::vector<std::string> moves;
+        bool directTopEnginePv = false;
+        int sourceOrder = 0;
+    };
+
+    struct BrilliantPathwayPlan
+    {
+        std::vector<std::string> moves;
+        BrilliantPathwayOutcome outcome = BrilliantPathwayOutcome::None;
+        int materialGainUnits = 0;
+        bool directTopEnginePv = false;
+        int sourceOrder = 0;
+        long long rankScore = std::numeric_limits<long long>::min();
+    };
+
+    struct BrilliantPathwayInsertStats
+    {
+        int brilliantMoves = 0;
+        int simulationsAdded = 0;
+        int skippedBecauseMainLineCompleted = 0;
+        int missingVerifiedContinuation = 0;
+    };
+
+    struct Mp4PcmClip
+    {
+        UINT sampleRate = 48000;
+        std::vector<int16_t> stereoSamples;
+
+        size_t FrameCount() const { return stereoSamples.size() / 2u; }
+        bool valid() const { return sampleRate > 0 && FrameCount() > 0; }
+    };
+
+    struct Mp4AudioEvent
+    {
+        LONGLONG startSample = 0;
+        const Mp4PcmClip* clip = nullptr;
+    };
+
+    struct Mp4WriteResult
+    {
+        bool ok = false;
+        bool audioRequested = false;
+        bool audioWritten = false;
+        bool usedSynthesizedAudio = false;
+        bool videoOnlyFallback = false;
+        HRESULT failureHr = S_OK;
+        HRESULT audioFailureHr = S_OK;
     };
 
     enum class OptionsPopupKind
@@ -2517,7 +2828,8 @@ private:
         None,
         HumanTime,
         InstantReply,
-        GifExport
+        GifExport,
+        Mp4Export
     };
 
     enum GifExportSettingEditIndex
@@ -2529,6 +2841,23 @@ private:
         kGifSettingFinalDelayMs,
         kGifSettingBrilliantPauseMultiplier,
         kGifSettingBlunderPauseMultiplier
+    };
+
+    enum Mp4ExportSettingEditIndex
+    {
+        kMp4SettingWidth = 0,
+        kMp4SettingHeight,
+        kMp4SettingFps,
+        kMp4SettingBitrateMbps,
+        kMp4SettingMoveDelayMs,
+        kMp4SettingStartDelayMs,
+        kMp4SettingFinalDelayMs,
+        kMp4SettingPlaybackSpeed,
+        kMp4SettingBoardScalePercent,
+        kMp4SettingBrilliantPauseMultiplier,
+        kMp4SettingBlunderPauseMultiplier,
+        kMp4SettingStartPly,
+        kMp4SettingEndPly
     };
 
     enum HumanTimeSkipCheckIndex
@@ -2605,6 +2934,40 @@ private:
 
         switch (message)
         {
+        case WM_ERASEBKGND:
+            if (app)
+            {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(dc, &rc, app->controlBackgroundBrush_);
+                return 1;
+            }
+            break;
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            if (app)
+            {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, RGB(235, 238, 241));
+                SetBkColor(dc, RGB(34, 38, 42));
+                SetBkMode(dc, TRANSPARENT);
+                return reinterpret_cast<LRESULT>(app->controlBackgroundBrush_);
+            }
+            break;
+
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+            if (app)
+            {
+                HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, RGB(248, 249, 250));
+                SetBkColor(dc, RGB(34, 38, 42));
+                return reinterpret_cast<LRESULT>(app->controlBackgroundBrush_);
+            }
+            break;
+
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE && app)
             {
@@ -2638,6 +3001,73 @@ private:
     {
         switch (message)
         {
+        case WM_GETMINMAXINFO:
+        {
+            auto* minMax = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (minMax)
+            {
+                minMax->ptMinTrackSize.x = 1180;
+                minMax->ptMinTrackSize.y = 700;
+            }
+            return 0;
+        }
+
+        case WM_DPICHANGED:
+        {
+            CloseOptionsPopup();
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            if (suggested)
+            {
+                SetWindowPos(hwnd_, nullptr, suggested->left, suggested->top,
+                    suggested->right - suggested->left, suggested->bottom - suggested->top,
+                    SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            ApplyModernStyleToChildren();
+            DiscardDeviceResources();
+            InvalidateRect(hwnd_, nullptr, TRUE);
+            return 0;
+        }
+
+        case WM_ERASEBKGND:
+        {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (dc)
+            {
+                RECT rc{};
+                GetClientRect(hwnd_, &rc);
+                HBRUSH brush = windowBackgroundBrush_;
+                if (!brush)
+                    brush = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+                FillRect(dc, &rc, brush);
+            }
+            return 1;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+        {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (dc)
+            {
+                SetTextColor(dc, RGB(232, 235, 238));
+                SetBkColor(dc, RGB(34, 38, 42));
+                SetBkMode(dc, TRANSPARENT);
+            }
+            return reinterpret_cast<LRESULT>(controlBackgroundBrush_);
+        }
+
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORLISTBOX:
+        {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            if (dc)
+            {
+                SetTextColor(dc, RGB(245, 247, 249));
+                SetBkColor(dc, RGB(34, 38, 42));
+            }
+            return reinterpret_cast<LRESULT>(controlBackgroundBrush_);
+        }
+
         case WM_SIZE:
         {
             if (wParam == SIZE_MINIMIZED)
@@ -2655,16 +3085,27 @@ private:
                     DiscardDeviceResources();
             }
 
-            // Redraw parent and child controls. Without WS_CLIPCHILDREN plus this
-            // full child redraw, Direct2D can visually paint over the Win32 menu
-            // controls while the window is being resized.
+            // Discard copied pixels and erase the complete client background before
+            // the next Direct2D frame. This prevents the former frame from being
+            // stretched/left behind while native child controls are moving.
             RedrawWindow(hwnd_, nullptr, nullptr,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN |
+                (interactiveResize_ ? 0 : RDW_UPDATENOW));
             return 0;
         }
 
+        case WM_ENTERSIZEMOVE:
+            interactiveResize_ = true;
+            return 0;
+
+        case WM_EXITSIZEMOVE:
+            interactiveResize_ = false;
+            RedrawWindow(hwnd_, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            return 0;
+
         case WM_DISPLAYCHANGE:
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            InvalidateRect(hwnd_, nullptr, TRUE);
             return 0;
 
         case WM_UCI_LOG_UPDATED:
@@ -2762,6 +3203,11 @@ private:
             if (source == exportGifButton_)
             {
                 ShowGifExportOptionsPopup(screenPoint);
+                return 0;
+            }
+            if (source == exportMp4Button_)
+            {
+                ShowMp4ExportOptionsPopup(screenPoint);
                 return 0;
             }
             break;
@@ -2868,7 +3314,7 @@ private:
                     pgnFirstPassActive_ = false;
                     pgnFirstPassDone_ = 0;
                     pgnFirstPassTotal_ = 0;
-                    engineStatusText_ = L"PGN move analysis cancelled.";
+                    engineStatusText_ = L"Indepth analysis cancelled.";
                     RequestAnalysisRestartDeferred(L"move evaluation disabled", true);
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -2876,7 +3322,7 @@ private:
             }
             if (id == ID_FULL_CONTINUOUS_ANALYSIS_CHECK)
             {
-                RequestAnalysisRestartDeferred(IsFullContinuousAnalysisEnabled() ? L"full game analysis enabled" : L"focused move analysis enabled", true);
+                RequestAnalysisRestartDeferred(IsFullContinuousAnalysisEnabled() ? L"Indepth analysis: deep full game enabled" : L"Indepth analysis: focused move enabled", true);
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
@@ -3068,6 +3514,11 @@ private:
                 ExportGifToFileDialog();
                 return 0;
             }
+            if (id == ID_EXPORT_MP4_BUTTON)
+            {
+                ExportMp4ToFileDialog();
+                return 0;
+            }
             if (id == ID_FIRST_MOVE_BUTTON)
             {
                 JumpMoveHistoryToStart();
@@ -3117,6 +3568,8 @@ private:
                 if (HandleBrilliantWhyClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
                 if (HandleAnalysisLineClick(static_cast<float>(x), static_cast<float>(y)))
+                    return 0;
+                if (HandleMoveListClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
                 if (HandleQualityNavClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
@@ -3570,6 +4023,12 @@ private:
             renderTarget_.GetAddressOf()
         ));
 
+        // Keep Direct2D in a 1 DIP == 1 physical pixel coordinate system.  All
+        // child HWNDs, hit testing, and board geometry use those same pixels.
+        renderTarget_->SetDpi(96.0f, 96.0f);
+        renderTarget_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        renderTarget_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+
         HR_CHECK(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xF0D9B5), lightSquareBrush_.GetAddressOf()));
         HR_CHECK(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xB58863), darkSquareBrush_.GetAddressOf()));
         HR_CHECK(renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x7FB069, 0.78f), selectedBrush_.GetAddressOf()));
@@ -3656,6 +4115,14 @@ private:
 
     void CreateControls()
     {
+        quickActionsGroup_ = CreateWindowExW(0, L"BUTTON", L"Game & export", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 40, hwnd_, nullptr, instance_, nullptr);
+        modeGroup_ = CreateWindowExW(0, L"BUTTON", L"Mode & board", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 40, hwnd_, nullptr, instance_, nullptr);
+        primaryEngineGroup_ = CreateWindowExW(0, L"BUTTON", L"Primary engine", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 64, hwnd_, nullptr, instance_, nullptr);
+        secondaryEngineGroup_ = CreateWindowExW(0, L"BUTTON", L"Secondary engine", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 64, hwnd_, nullptr, instance_, nullptr);
+        analysisControlsGroup_ = CreateWindowExW(0, L"BUTTON", L"Analysis & runtime", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 64, hwnd_, nullptr, instance_, nullptr);
+        humanControlsGroup_ = CreateWindowExW(0, L"BUTTON", L"Humanization", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 42, hwnd_, nullptr, instance_, nullptr);
+        customOptionsGroup_ = CreateWindowExW(0, L"BUTTON", L"Engine custom options", WS_CHILD | BS_GROUPBOX, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
+
         primaryEngineLabel_ = CreateWindowExW(0, L"STATIC", L"Primary Engine", WS_CHILD | WS_VISIBLE, 0, 0, 120, 24, hwnd_, nullptr, instance_, nullptr);
         primaryEngineCombo_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST, 0, 0, 260, 220, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_ENGINE_COMBO), instance_, nullptr);
         eloLabel_ = CreateWindowExW(0, L"STATIC", L"Elo:", WS_CHILD | WS_VISIBLE, 0, 0, 35, 24, hwnd_, nullptr, instance_, nullptr);
@@ -3678,17 +4145,17 @@ private:
         secondaryUseForAnalysisCheck_ = CreateWindowExW(0, L"BUTTON", L"Use for analysis", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 140, 24, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_USE_ANALYSIS_CHECK), instance_, nullptr);
 
         modePlayStockfishRadio_ = CreateWindowExW(0, L"BUTTON", L"Play Stockfish", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 125, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_PLAY_STOCKFISH_RADIO), instance_, nullptr);
-        modeAnalyzePositionRadio_ = CreateWindowExW(0, L"BUTTON", L"Evaluate position", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 140, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ANALYZE_POSITION_RADIO), instance_, nullptr);
+        modeAnalyzePositionRadio_ = CreateWindowExW(0, L"BUTTON", L"Evaluate position", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 150, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ANALYZE_POSITION_RADIO), instance_, nullptr);
         modeEngineVsEngineRadio_ = CreateWindowExW(0, L"BUTTON", L"Engine 1v1", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ENGINE_VS_ENGINE_RADIO), instance_, nullptr);
         modeRemotePlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Remote Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_REMOTE_PLAY_RADIO), instance_, nullptr);
         modeNoOperationRadio_ = CreateWindowExW(0, L"BUTTON", L"Board edit", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 118, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_NO_OPERATION_RADIO), instance_, nullptr);
         showLinesCheck_ = CreateWindowExW(0, L"STATIC", L"Lines:", WS_CHILD | WS_VISIBLE, 0, 0, 46, 24, hwnd_, nullptr, instance_, nullptr);
         linesCountEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_LINES_COUNT_EDIT), instance_, nullptr);
-        randomizeLinesCheck_ = CreateWindowExW(0, L"BUTTON", L"Randomize", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_RANDOMIZE_LINES_CHECK), instance_, nullptr);
-        evaluateMovesCheck_ = CreateWindowExW(0, L"BUTTON", L"Evaluate position", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 145, 24, hwnd_, reinterpret_cast<HMENU>(ID_EVALUATE_MOVES_CHECK), instance_, nullptr);
-        fullContinuousAnalysisCheck_ = CreateWindowExW(0, L"BUTTON", L"Full game deep", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 130, 24, hwnd_, reinterpret_cast<HMENU>(ID_FULL_CONTINUOUS_ANALYSIS_CHECK), instance_, nullptr);
+        randomizeLinesCheck_ = CreateWindowExW(0, L"BUTTON", L"Randomize", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 118, 24, hwnd_, reinterpret_cast<HMENU>(ID_RANDOMIZE_LINES_CHECK), instance_, nullptr);
+        evaluateMovesCheck_ = CreateWindowExW(0, L"BUTTON", L"Indepth analysis", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 148, 24, hwnd_, reinterpret_cast<HMENU>(ID_EVALUATE_MOVES_CHECK), instance_, nullptr);
+        fullContinuousAnalysisCheck_ = CreateWindowExW(0, L"BUTTON", L"Deep full game", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 130, 24, hwnd_, reinterpret_cast<HMENU>(ID_FULL_CONTINUOUS_ANALYSIS_CHECK), instance_, nullptr);
         fixedDepthAnalysisCheck_ = CreateWindowExW(0, L"BUTTON", L"Fixed Depth", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 104, 24, hwnd_, reinterpret_cast<HMENU>(ID_FIXED_DEPTH_ANALYSIS_CHECK), instance_, nullptr);
-        remoteEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Client Eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_REMOTE_EVAL_CHECK), instance_, nullptr);
+        remoteEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Remote eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_REMOTE_EVAL_CHECK), instance_, nullptr);
         remotePlayAsEngineCheck_ = CreateWindowExW(0, L"BUTTON", L"Play as Engine", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 132, 24, hwnd_, reinterpret_cast<HMENU>(ID_REMOTE_PLAY_AS_ENGINE_CHECK), instance_, nullptr);
         clockLabel_ = CreateWindowExW(0, L"STATIC", L"Clock:", WS_CHILD | WS_VISIBLE, 0, 0, 48, 24, hwnd_, nullptr, instance_, nullptr);
         clockEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 50, 24, hwnd_, reinterpret_cast<HMENU>(ID_CLOCK_EDIT), instance_, nullptr);
@@ -3707,13 +4174,13 @@ private:
         uciConfigSwitchButton_ = CreateWindowExW(0, L"BUTTON", L"Switch to secondary", WS_CHILD | BS_PUSHBUTTON, 0, 0, 132, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SWITCH_BUTTON), instance_, nullptr);
         uciConfigSaveButton_ = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | BS_PUSHBUTTON, 0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SAVE_BUTTON), instance_, nullptr);
         uciConfigEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN, 0, 0, 330, 88, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_EDIT), instance_, nullptr);
-        customPrimaryHeader_ = CreateWindowExW(0, L"STATIC", L"Primary custom", WS_CHILD | WS_VISIBLE, 0, 0, 68, 20, hwnd_, nullptr, instance_, nullptr);
-        customSecondaryHeader_ = CreateWindowExW(0, L"STATIC", L"Secondary custom", WS_CHILD | WS_VISIBLE, 0, 0, 74, 20, hwnd_, nullptr, instance_, nullptr);
-        customPrimaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
-        customSecondaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
+        customPrimaryHeader_ = CreateWindowExW(0, L"STATIC", L"Primary custom", WS_CHILD, 0, 0, 68, 20, hwnd_, nullptr, instance_, nullptr);
+        customSecondaryHeader_ = CreateWindowExW(0, L"STATIC", L"Secondary custom", WS_CHILD, 0, 0, 74, 20, hwnd_, nullptr, instance_, nullptr);
+        customPrimaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
+        customSecondaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
         customPrimaryScroll_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 14, 80, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_CUSTOM_SCROLL), instance_, nullptr);
         customSecondaryScroll_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 14, 80, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_CUSTOM_SCROLL), instance_, nullptr);
-        customOptionsDivider_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_ETCHEDVERT, 0, 0, 2, 97, hwnd_, nullptr, instance_, nullptr);
+        customOptionsDivider_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ETCHEDVERT, 0, 0, 2, 97, hwnd_, nullptr, instance_, nullptr);
         for (int i = 0; i < kMaxCustomOptionInputs; ++i)
         {
             primaryCustomOptionLabels_[static_cast<size_t>(i)] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 45, 20, hwnd_, nullptr, instance_, nullptr);
@@ -3732,20 +4199,22 @@ private:
         copyPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Copy PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_COPY_PGN_BUTTON), instance_, nullptr);
         savePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Save PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_PGN_BUTTON), instance_, nullptr);
         exportGifButton_ = CreateWindowExW(0, L"BUTTON", L"Export GIF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_GIF_BUTTON), instance_, nullptr);
+        exportMp4Button_ = CreateWindowExW(0, L"BUTTON", L"Export MP4", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 98, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_MP4_BUTTON), instance_, nullptr);
+        exportHintLabel_ = CreateWindowExW(0, L"STATIC", L"Right-click Export GIF / MP4 for settings", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 290, 24, hwnd_, nullptr, instance_, nullptr);
         // Legacy fixed extra move-delay controls are kept hidden for settings compatibility.
         // Human Time tuning now lives under the HT right-click dropdown.
         moveDelayLabel_ = CreateWindowExW(0, L"STATIC", L"Delay:", WS_CHILD, 0, 0, 44, 24, hwnd_, nullptr, instance_, nullptr);
         moveDelayEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_MOVE_DELAY_EDIT), instance_, nullptr);
         swapEngineSidesButton_ = CreateWindowExW(0, L"BUTTON", L"Swap W/B", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 102, 24, hwnd_, reinterpret_cast<HMENU>(ID_SWAP_ENGINE_SIDES_BUTTON), instance_, nullptr);
         soundToggleButton_ = CreateWindowExW(0, L"BUTTON", L"Sound: On", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_SOUND_TOGGLE_BUTTON), instance_, nullptr);
-        humanMoveCheck_ = CreateWindowExW(0, L"BUTTON", L"Human", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 78, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_MOVE_CHECK), instance_, nullptr);
+        humanMoveCheck_ = CreateWindowExW(0, L"BUTTON", L"Human bot", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 78, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_MOVE_CHECK), instance_, nullptr);
         humanEloLabel_ = CreateWindowExW(0, L"STATIC", L"Elo:", WS_CHILD | WS_VISIBLE, 0, 0, 34, 24, hwnd_, nullptr, instance_, nullptr);
         humanEloEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"2400", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 62, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_ELO_EDIT), instance_, nullptr);
-        humanTimeCheck_ = CreateWindowExW(0, L"BUTTON", L"HT", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 48, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_TIME_CHECK), instance_, nullptr);
+        humanTimeCheck_ = CreateWindowExW(0, L"BUTTON", L"Human time", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 48, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_TIME_CHECK), instance_, nullptr);
         instantReplyCheck_ = CreateWindowExW(0, L"BUTTON", L"Instant reply", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 112, 24, hwnd_, reinterpret_cast<HMENU>(ID_INSTANT_REPLY_CHECK), instance_, nullptr);
         firstMoveButton_ = CreateWindowExW(0, L"BUTTON", L"First", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 54, 26, hwnd_, reinterpret_cast<HMENU>(ID_FIRST_MOVE_BUTTON), instance_, nullptr);
-        prevMoveButton_ = CreateWindowExW(0, L"BUTTON", L"<=", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 44, 26, hwnd_, reinterpret_cast<HMENU>(ID_PREV_MOVE_BUTTON), instance_, nullptr);
-        nextMoveButton_ = CreateWindowExW(0, L"BUTTON", L"=>", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 44, 26, hwnd_, reinterpret_cast<HMENU>(ID_NEXT_MOVE_BUTTON), instance_, nullptr);
+        prevMoveButton_ = CreateWindowExW(0, L"BUTTON", L"Prev", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 44, 26, hwnd_, reinterpret_cast<HMENU>(ID_PREV_MOVE_BUTTON), instance_, nullptr);
+        nextMoveButton_ = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 44, 26, hwnd_, reinterpret_cast<HMENU>(ID_NEXT_MOVE_BUTTON), instance_, nullptr);
         lastMoveButton_ = CreateWindowExW(0, L"BUTTON", L"Last", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 54, 26, hwnd_, reinterpret_cast<HMENU>(ID_LAST_MOVE_BUTTON), instance_, nullptr);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -3770,184 +4239,235 @@ private:
         if (!primaryEngineLabel_)
             return;
 
-        const int margin = 18;
-        const int gutter = 26;
-        const int colW = std::max(360, (static_cast<int>(width) - margin * 2 - gutter) / 2);
-        const int leftX = margin;
-        const int rightX = margin + colW + gutter;
+        const int clientW = std::max(1180, static_cast<int>(width));
+        const int margin = 12;
+        const int gap = 10;
+        const int controlH = 24;
 
-        // Compact rows, with the right-side header pocket reserved for UCI config text.
-        const int row1 = 48;
-        const int row2 = 78;
-        const int row3 = 110;
-        const int row4 = 140;
-        const int row5 = 170;
-        const int row6 = 200;
+        // Titles are rendered in dedicated Direct2D card headers.  Controls sit
+        // below those headers, so no group title can be painted over by a button,
+        // checkbox, combo box, edit box, or custom-option list.
+        const int actionsY = 4;
+        const int actionsH = 48;
+        const int modeY = 54;
+        const int modeH = 68;
+        const int enginesY = 124;
+        const int enginesH = 76;
+        const int lowerY = 202;
+        const int lowerH = 148;
+        const int analysisH = 96;
+        const int humanY = lowerY + 98;
+        const int humanH = 50;
 
-        SetWindowPos(primaryEngineLabel_, nullptr, leftX, row1 + 4, 158, 24, SWP_NOZORDER);
-        SetWindowPos(primaryEngineCombo_, nullptr, leftX + 162, row1, colW - 162, 250, SWP_NOZORDER);
+        controlsBottom_ = static_cast<float>(lowerY + lowerH);
+        statusStripTop_ = controlsBottom_ + 6.0f;
+        statusStripBottom_ = statusStripTop_ + 32.0f;
 
-        SetWindowPos(secondaryEngineLabel_, nullptr, rightX, row1 + 4, 170, 24, SWP_NOZORDER);
-        SetWindowPos(secondaryEngineCombo_, nullptr, rightX + 176, row1, colW - 176, 250, SWP_NOZORDER);
+        const int customW = ClampInt(static_cast<int>(clientW * 0.31), 350, 500);
+        const int leftToolsW = clientW - margin * 2 - gap - customW;
+        const int customX = margin + leftToolsW + gap;
+        const int engineW = (clientW - margin * 2 - gap) / 2;
+        const int primaryX = margin;
+        const int secondaryX = margin + engineW + gap;
 
-        int x = leftX;
-        SetWindowPos(maxStrengthCheck_, nullptr, x, row2 + 1, 118, 24, SWP_NOZORDER);
-        x += 122;
-        SetWindowPos(eloLabel_, nullptr, x, row2 + 4, 30, 24, SWP_NOZORDER);
-        x += 32;
-        SetWindowPos(eloEdit_, nullptr, x, row2, 66, 24, SWP_NOZORDER);
-        x += 74;
-        SetWindowPos(depthLabel_, nullptr, x, row2 + 4, 48, 24, SWP_NOZORDER);
-        x += 50;
-        SetWindowPos(depthEdit_, nullptr, x, row2, 45, 24, SWP_NOZORDER);
-        x += 49;
-        SetWindowPos(depthDownButton_, nullptr, x, row2, 22, 24, SWP_NOZORDER);
-        x += 24;
-        SetWindowPos(depthUpButton_, nullptr, x, row2, 22, 24, SWP_NOZORDER);
+        quickActionsCardRect_ = D2D1::RectF(static_cast<float>(margin), static_cast<float>(actionsY),
+            static_cast<float>(clientW - margin), static_cast<float>(actionsY + actionsH));
+        modeCardRect_ = D2D1::RectF(static_cast<float>(margin), static_cast<float>(modeY),
+            static_cast<float>(clientW - margin), static_cast<float>(modeY + modeH));
+        primaryEngineCardRect_ = D2D1::RectF(static_cast<float>(primaryX), static_cast<float>(enginesY),
+            static_cast<float>(primaryX + engineW), static_cast<float>(enginesY + enginesH));
+        secondaryEngineCardRect_ = D2D1::RectF(static_cast<float>(secondaryX), static_cast<float>(enginesY),
+            static_cast<float>(secondaryX + engineW), static_cast<float>(enginesY + enginesH));
+        analysisControlsCardRect_ = D2D1::RectF(static_cast<float>(margin), static_cast<float>(lowerY),
+            static_cast<float>(margin + leftToolsW), static_cast<float>(lowerY + analysisH));
+        humanControlsCardRect_ = D2D1::RectF(static_cast<float>(margin), static_cast<float>(humanY),
+            static_cast<float>(margin + leftToolsW), static_cast<float>(humanY + humanH));
+        customOptionsCardRect_ = D2D1::RectF(static_cast<float>(customX), static_cast<float>(lowerY),
+            static_cast<float>(customX + customW), static_cast<float>(lowerY + lowerH));
 
-        x = rightX;
-        SetWindowPos(secondaryMaxStrengthCheck_, nullptr, x, row2 + 1, 118, 24, SWP_NOZORDER);
-        x += 122;
-        SetWindowPos(secondaryEloLabel_, nullptr, x, row2 + 4, 30, 24, SWP_NOZORDER);
-        x += 32;
-        SetWindowPos(secondaryEloEdit_, nullptr, x, row2, 66, 24, SWP_NOZORDER);
-        x += 74;
-        SetWindowPos(secondaryDepthLabel_, nullptr, x, row2 + 4, 48, 24, SWP_NOZORDER);
-        x += 50;
-        SetWindowPos(secondaryDepthEdit_, nullptr, x, row2, 45, 24, SWP_NOZORDER);
-        x += 49;
-        SetWindowPos(secondaryDepthDownButton_, nullptr, x, row2, 22, 24, SWP_NOZORDER);
-        x += 24;
-        SetWindowPos(secondaryDepthUpButton_, nullptr, x, row2, 22, 24, SWP_NOZORDER);
-        x += 30;
-        SetWindowPos(secondaryUseForAnalysisCheck_, nullptr, x, row2 + 1, 140, 24, SWP_NOZORDER);
+        auto move = [](HWND window, int x, int y, int w, int h) {
+            if (window)
+            {
+                // Never copy the old child-window pixels into the new rectangle.
+                // Combined with one final full redraw this removes resize trails.
+                SetWindowPos(window, nullptr, x, y, std::max(1, w), std::max(1, h),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                    SWP_NOREDRAW | SWP_NOCOPYBITS);
+            }
+            };
+        auto captionWidth = [&](HWND control, int minimum) {
+            return MeasureControlCaptionWidth(control, minimum, 30);
+            };
 
-        x = 14;
-        SetWindowPos(modePlayStockfishRadio_, nullptr, x, row3 + 1, 125, 24, SWP_NOZORDER);
-        x += 128;
-        SetWindowPos(modeAnalyzePositionRadio_, nullptr, x, row3 + 1, 140, 24, SWP_NOZORDER);
-        x += 143;
-        SetWindowPos(modeEngineVsEngineRadio_, nullptr, x, row3 + 1, 110, 24, SWP_NOZORDER);
-        x += 112;
-        SetWindowPos(modeRemotePlayRadio_, nullptr, x, row3 + 1, 120, 24, SWP_NOZORDER);
-        x += 122;
-        SetWindowPos(modeNoOperationRadio_, nullptr, x, row3 + 1, 118, 24, SWP_NOZORDER);
-        x += 120;
-        SetWindowPos(showLinesCheck_, nullptr, x, row3 + 4, 42, 20, SWP_NOZORDER);
-        x += 46;
-        SetWindowPos(linesCountEdit_, nullptr, x, row3, 42, 24, SWP_NOZORDER);
-        x += 48;
-        SetWindowPos(randomizeLinesCheck_, nullptr, x, row3 + 1, 96, 24, SWP_NOZORDER);
-        x += 100;
-        SetWindowPos(evaluateMovesCheck_, nullptr, x, row3 + 1, 145, 24, SWP_NOZORDER);
+        // The old native group boxes caused captions and borders to overpaint
+        // their sibling controls on some themes. They remain hidden; cards are
+        // drawn by DrawControlDashboardChrome().
+        for (HWND group : { quickActionsGroup_, modeGroup_, primaryEngineGroup_, secondaryEngineGroup_,
+            analysisControlsGroup_, humanControlsGroup_, customOptionsGroup_ })
+        {
+            if (group)
+                ShowWindow(group, SW_HIDE);
+        }
 
-        x = 14;
-        SetWindowPos(remoteEvalCheck_, nullptr, x, row4 + 1, 110, 24, SWP_NOZORDER);
-        x += 114;
-        SetWindowPos(fixedDepthAnalysisCheck_, nullptr, x, row4 + 1, 104, 24, SWP_NOZORDER);
-        x += 110;
-        SetWindowPos(remotePlayAsEngineCheck_, nullptr, x, row4 + 1, 132, 24, SWP_NOZORDER);
-        x += 136;
-        SetWindowPos(playWhiteRadio_, nullptr, x, row4 + 1, 104, 24, SWP_NOZORDER);
-        x += 108;
-        SetWindowPos(playBlackRadio_, nullptr, x, row4 + 1, 104, 24, SWP_NOZORDER);
-        x += 112;
-        SetWindowPos(swapEngineSidesButton_, nullptr, x, row4, 102, 24, SWP_NOZORDER);
-        x += 110;
-        SetWindowPos(soundToggleButton_, nullptr, x, row4, 96, 24, SWP_NOZORDER);
-        x += 108;
-        SetWindowPos(fullContinuousAnalysisCheck_, nullptr, x, row4 + 1, 124, 24, SWP_NOZORDER);
+        // Game & export toolbar.
+        int x = margin + 14;
+        const int actionTop = actionsY + 20;
+        move(loadPgnButton_, x, actionTop, 82, controlH); x += 88;
+        move(pastePgnButton_, x, actionTop, 88, controlH); x += 94;
+        move(copyPgnButton_, x, actionTop, 86, controlH); x += 92;
+        move(savePgnButton_, x, actionTop, 82, controlH); x += 88;
+        move(loadGifButton_, x, actionTop, 82, controlH); x += 88;
+        move(exportGifButton_, x, actionTop, 92, controlH); x += 98;
+        move(exportMp4Button_, x, actionTop, 104, controlH); x += 112;
+        move(soundToggleButton_, x, actionTop, 98, controlH);
+        move(exportHintLabel_, clientW - margin - 318, actionTop + 3, 300, controlH);
 
-        x = 14;
-        SetWindowPos(clockLabel_, nullptr, x, row5 + 4, 48, 24, SWP_NOZORDER);
-        x += 52;
-        SetWindowPos(clockEdit_, nullptr, x, row5, 50, 24, SWP_NOZORDER);
-        x += 60;
-        SetWindowPos(drawsCheck_, nullptr, x, row5 + 1, 95, 24, SWP_NOZORDER);
-        x += 103;
-        SetWindowPos(engineTimeoutLabel_, nullptr, x, row5 + 4, 78, 24, SWP_NOZORDER);
-        x += 82;
-        SetWindowPos(engineTimeoutEdit_, nullptr, x, row5, 48, 24, SWP_NOZORDER);
-        x += 58;
-        SetWindowPos(humanMoveCheck_, nullptr, x, row5 + 1, 76, 24, SWP_NOZORDER);
-        x += 80;
-        SetWindowPos(humanEloLabel_, nullptr, x, row5 + 4, 30, 24, SWP_NOZORDER);
-        x += 32;
-        SetWindowPos(humanEloEdit_, nullptr, x, row5, 58, 24, SWP_NOZORDER);
-        x += 64;
-        SetWindowPos(humanTimeCheck_, nullptr, x, row5 + 1, 48, 24, SWP_NOZORDER);
-        x += 54;
-        SetWindowPos(instantReplyCheck_, nullptr, x, row5 + 1, 112, 24, SWP_NOZORDER);
-        x += 118;
-        SetWindowPos(engineThreadsLabel_, nullptr, x, row5 + 4, 58, 24, SWP_NOZORDER);
-        x += 62;
-        SetWindowPos(engineThreadsEdit_, nullptr, x, row5, 38, 24, SWP_NOZORDER);
-        x += 42;
-        SetWindowPos(engineThreadsDownButton_, nullptr, x, row5, 22, 24, SWP_NOZORDER);
-        x += 24;
-        SetWindowPos(engineThreadsUpButton_, nullptr, x, row5, 22, 24, SWP_NOZORDER);
-        x += 30;
-        SetWindowPos(loadGifButton_, nullptr, x, row5, 82, 24, SWP_NOZORDER);
+        // Mode row 1: operating mode. Row 2: board orientation and game rules.
+        x = margin + 14;
+        const int modeRow1 = modeY + 20;
+        int w = captionWidth(modePlayStockfishRadio_, 132);
+        move(modePlayStockfishRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeAnalyzePositionRadio_, 150);
+        move(modeAnalyzePositionRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeEngineVsEngineRadio_, 112);
+        move(modeEngineVsEngineRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeRemotePlayRadio_, 122);
+        move(modeRemotePlayRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeNoOperationRadio_, 112);
+        move(modeNoOperationRadio_, x, modeRow1, w, controlH);
 
-        x = 14;
-        SetWindowPos(humanDepthOffsetLabel_, nullptr, x, row6 + 4, 118, 24, SWP_NOZORDER);
-        x += 122;
-        SetWindowPos(humanDepthOffsetEdit_, nullptr, x, row6, 44, 24, SWP_NOZORDER);
-        x += 48;
-        SetWindowPos(humanDepthOffsetUpButton_, nullptr, x, row6, 18, 12, SWP_NOZORDER);
-        SetWindowPos(humanDepthOffsetDownButton_, nullptr, x, row6 + 12, 18, 12, SWP_NOZORDER);
-        x += 32;
-        SetWindowPos(cancelAnalysisButton_, nullptr, x, row6, 112, 24, SWP_NOZORDER);
-        x += 122;
-        SetWindowPos(cancelPlayEngineButton_, nullptr, x, row6, 130, 24, SWP_NOZORDER);
-        x += 150;
-        SetWindowPos(loadPgnButton_, nullptr, x, row6, 84, 24, SWP_NOZORDER);
-        x += 94;
-        SetWindowPos(pastePgnButton_, nullptr, x, row6, 88, 24, SWP_NOZORDER);
-        x += 98;
-        SetWindowPos(copyPgnButton_, nullptr, x, row6, 86, 24, SWP_NOZORDER);
-        x += 96;
-        SetWindowPos(savePgnButton_, nullptr, x, row6, 82, 24, SWP_NOZORDER);
-        x += 90;
-        SetWindowPos(exportGifButton_, nullptr, x, row6, 88, 24, SWP_NOZORDER);
-        x += 96;
+        x = margin + 14;
+        const int modeRow2 = modeY + 43;
+        w = captionWidth(playWhiteRadio_, 120);
+        move(playWhiteRadio_, x, modeRow2, w, controlH); x += w + 7;
+        w = captionWidth(playBlackRadio_, 120);
+        move(playBlackRadio_, x, modeRow2, w, controlH); x += w + 9;
+        move(swapEngineSidesButton_, x, modeRow2, 96, controlH); x += 104;
+        move(clockLabel_, x, modeRow2 + 3, 46, controlH); x += 47;
+        move(clockEdit_, x, modeRow2, 50, controlH); x += 58;
+        move(drawsCheck_, x, modeRow2, captionWidth(drawsCheck_, 74), controlH);
+
+        // Primary engine card.
+        const int engineLine1 = enginesY + 20;
+        const int engineLine2 = enginesY + 47;
+        move(primaryEngineLabel_, primaryX + 14, engineLine1 + 3, 150, controlH);
+        move(primaryEngineCombo_, primaryX + 166, engineLine1, engineW - 180, 240);
+        x = primaryX + 14;
+        w = captionWidth(maxStrengthCheck_, 118);
+        move(maxStrengthCheck_, x, engineLine2, w, controlH); x += w + 6;
+        move(eloLabel_, x, engineLine2 + 3, 30, controlH); x += 31;
+        move(eloEdit_, x, engineLine2, 64, controlH); x += 70;
+        move(depthLabel_, x, engineLine2 + 3, 48, controlH); x += 49;
+        move(depthEdit_, x, engineLine2, 46, controlH); x += 50;
+        move(depthDownButton_, x, engineLine2, 22, controlH); x += 24;
+        move(depthUpButton_, x, engineLine2, 22, controlH);
+
+        // Secondary engine card.
+        move(secondaryEngineLabel_, secondaryX + 14, engineLine1 + 3, 162, controlH);
+        move(secondaryEngineCombo_, secondaryX + 178, engineLine1, engineW - 192, 240);
+        x = secondaryX + 14;
+        w = captionWidth(secondaryMaxStrengthCheck_, 118);
+        move(secondaryMaxStrengthCheck_, x, engineLine2, w, controlH); x += w + 6;
+        move(secondaryEloLabel_, x, engineLine2 + 3, 30, controlH); x += 31;
+        move(secondaryEloEdit_, x, engineLine2, 64, controlH); x += 70;
+        move(secondaryDepthLabel_, x, engineLine2 + 3, 48, controlH); x += 49;
+        move(secondaryDepthEdit_, x, engineLine2, 46, controlH); x += 50;
+        move(secondaryDepthDownButton_, x, engineLine2, 22, controlH); x += 24;
+        move(secondaryDepthUpButton_, x, engineLine2, 22, controlH); x += 30;
+        w = captionWidth(secondaryUseForAnalysisCheck_, 138);
+        move(secondaryUseForAnalysisCheck_, x, engineLine2, w, controlH);
+
+        // Analysis & runtime. The old Evaluate-position feature is this
+        // "Indepth analysis" checkbox; the Evaluate position radio remains the
+        // separate operating mode above.
+        const int analysisRow1 = lowerY + 21;
+        const int analysisRow2 = lowerY + 46;
+        const int analysisRow3 = lowerY + 71;
+        x = margin + 14;
+        move(showLinesCheck_, x, analysisRow1 + 3, 40, controlH); x += 42;
+        move(linesCountEdit_, x, analysisRow1, 42, controlH); x += 49;
+        w = captionWidth(randomizeLinesCheck_, 120);
+        move(randomizeLinesCheck_, x, analysisRow1, w, controlH); x += w + 7;
+        w = captionWidth(evaluateMovesCheck_, 154);
+        move(evaluateMovesCheck_, x, analysisRow1, w, controlH); x += w + 7;
+        w = captionWidth(fullContinuousAnalysisCheck_, 146);
+        move(fullContinuousAnalysisCheck_, x, analysisRow1, w, controlH); x += w + 7;
+        w = captionWidth(fixedDepthAnalysisCheck_, 120);
+        move(fixedDepthAnalysisCheck_, x, analysisRow1, w, controlH);
+
+        x = margin + 14;
+        w = captionWidth(remoteEvalCheck_, 112);
+        move(remoteEvalCheck_, x, analysisRow2, w, controlH); x += w + 8;
+        w = captionWidth(remotePlayAsEngineCheck_, 148);
+        move(remotePlayAsEngineCheck_, x, analysisRow2, w, controlH); x += w + 10;
+        move(engineTimeoutLabel_, x, analysisRow2 + 3, 76, controlH); x += 77;
+        move(engineTimeoutEdit_, x, analysisRow2, 48, controlH); x += 56;
+        move(engineThreadsLabel_, x, analysisRow2 + 3, 60, controlH); x += 61;
+        move(engineThreadsEdit_, x, analysisRow2, 40, controlH); x += 44;
+        move(engineThreadsDownButton_, x, analysisRow2, 22, controlH); x += 24;
+        move(engineThreadsUpButton_, x, analysisRow2, 22, controlH);
+
+        x = margin + 14;
+        move(cancelAnalysisButton_, x, analysisRow3, 120, controlH); x += 128;
+        move(cancelPlayEngineButton_, x, analysisRow3, 142, controlH);
+
+        // Humanization controls. Long labels are measured from the actual Segoe
+        // UI font so neither Human bot nor Human time can be truncated.
+        x = margin + 14;
+        const int humanTop = humanY + 21;
+        w = captionWidth(humanMoveCheck_, 104);
+        move(humanMoveCheck_, x, humanTop, w, controlH); x += w + 6;
+        move(humanEloLabel_, x, humanTop + 3, 30, controlH); x += 31;
+        move(humanEloEdit_, x, humanTop, 60, controlH); x += 67;
+        w = captionWidth(humanTimeCheck_, 112);
+        move(humanTimeCheck_, x, humanTop, w, controlH); x += w + 7;
+        w = captionWidth(instantReplyCheck_, 118);
+        move(instantReplyCheck_, x, humanTop, w, controlH); x += w + 8;
+        move(humanDepthOffsetLabel_, x, humanTop + 3, 114, controlH); x += 116;
+        move(humanDepthOffsetEdit_, x, humanTop, 46, controlH); x += 50;
+        move(humanDepthOffsetUpButton_, x, humanTop, 20, 12);
+        move(humanDepthOffsetDownButton_, x, humanTop + 12, 20, 12);
+
         if (moveDelayLabel_)
             ShowWindow(moveDelayLabel_, SW_HIDE);
         if (moveDelayEdit_)
             ShowWindow(moveDelayEdit_, SW_HIDE);
-        UpdateMoveNavButtons();
+        if (uciConfigSwitchButton_)
+            ShowWindow(uciConfigSwitchButton_, SW_HIDE);
+        if (uciConfigSaveButton_)
+            ShowWindow(uciConfigSaveButton_, SW_HIDE);
+        if (uciConfigEdit_)
+            ShowWindow(uciConfigEdit_, SW_HIDE);
 
-        ShowWindow(uciConfigSwitchButton_, SW_HIDE);
-        ShowWindow(uciConfigSaveButton_, SW_HIDE);
-        ShowWindow(uciConfigEdit_, SW_HIDE);
+        // Engine custom options: native etched frames/divider are intentionally
+        // hidden. Two Direct2D sub-cards replace the unexplained stacked boxes.
+        if (customPrimaryHeader_) ShowWindow(customPrimaryHeader_, SW_HIDE);
+        if (customSecondaryHeader_) ShowWindow(customSecondaryHeader_, SW_HIDE);
+        if (customPrimaryPanel_) ShowWindow(customPrimaryPanel_, SW_HIDE);
+        if (customSecondaryPanel_) ShowWindow(customSecondaryPanel_, SW_HIDE);
+        if (customOptionsDivider_) ShowWindow(customOptionsDivider_, SW_HIDE);
 
-        // Scrollable custom-option lists.  Raised by one toggle-row height,
-        // widened 50px from v57, and recentered around the previous midpoint.
-        const int previousCustomRight = std::max(rightX + 203, static_cast<int>(width) - 18);
-        const int previousCustomLeft = std::max(rightX, previousCustomRight - 242);
-        const int previousCustomCenter = (previousCustomLeft + previousCustomRight) / 2;
-        const int customWidth = 292;
-        const int customLeft = std::max(rightX, previousCustomCenter - customWidth / 2);
-        const int customRight = customLeft + customWidth;
-        const int customTop = row3 + 4;
-        const int customGap = 12;
-        const int halfCustom = std::max(110, (customRight - customLeft - customGap) / 2);
-        const int dividerX = customLeft + halfCustom + customGap / 2;
-        const int headerH = 20;
+        const int customInset = 10;
+        const int customGap = 8;
+        const int customInnerLeft = customX + customInset;
+        const int customInnerRight = customX + customW - customInset;
+        const int customInnerTop = lowerY + 23;
+        const int customInnerBottom = lowerY + lowerH - 10;
+        const int halfCustom = std::max(120, (customInnerRight - customInnerLeft - customGap) / 2);
+        const int secondaryLeft = customInnerLeft + halfCustom + customGap;
         const int rowH = 22;
-        const int listTop = customTop + headerH;
-        const int listH = rowH * kVisibleCustomOptionRows + 4;
+        const int listTop = customInnerTop + 25;
+        const int listH = std::max(24, std::min(rowH * kVisibleCustomOptionRows + 4, customInnerBottom - listTop - 3));
         const int scrollW = 12;
-        const int editW = 42;
-        const int secondaryLeft = dividerX + customGap / 2;
+        const int editW = 50;
 
-        SetWindowPos(customPrimaryHeader_, nullptr, customLeft, customTop, halfCustom, headerH, SWP_NOZORDER);
-        SetWindowPos(customSecondaryHeader_, nullptr, secondaryLeft, customTop, halfCustom, headerH, SWP_NOZORDER);
-        SetWindowPos(customPrimaryPanel_, nullptr, customLeft, listTop, halfCustom, listH, SWP_NOZORDER);
-        SetWindowPos(customSecondaryPanel_, nullptr, secondaryLeft, listTop, halfCustom, listH, SWP_NOZORDER);
-        SetWindowPos(customPrimaryScroll_, nullptr, customLeft + halfCustom - scrollW - 2, listTop + 2, scrollW, listH - 4, SWP_NOZORDER);
-        SetWindowPos(customSecondaryScroll_, nullptr, secondaryLeft + halfCustom - scrollW - 2, listTop + 2, scrollW, listH - 4, SWP_NOZORDER);
-        SetWindowPos(customOptionsDivider_, nullptr, dividerX, customTop, 2, headerH + listH, SWP_NOZORDER);
+        customPrimaryCardRect_ = D2D1::RectF(static_cast<float>(customInnerLeft), static_cast<float>(customInnerTop),
+            static_cast<float>(customInnerLeft + halfCustom), static_cast<float>(customInnerBottom));
+        customSecondaryCardRect_ = D2D1::RectF(static_cast<float>(secondaryLeft), static_cast<float>(customInnerTop),
+            static_cast<float>(secondaryLeft + halfCustom), static_cast<float>(customInnerBottom));
+
+        move(customPrimaryScroll_, customInnerLeft + halfCustom - scrollW - 4, listTop + 1, scrollW, listH - 2);
+        move(customSecondaryScroll_, secondaryLeft + halfCustom - scrollW - 4, listTop + 1, scrollW, listH - 2);
 
         primaryCustomScrollOffset_ = ClampInt(primaryCustomScrollOffset_, 0, std::max(0, primaryCustomOptionCount_ - kVisibleCustomOptionRows));
         secondaryCustomScrollOffset_ = ClampInt(secondaryCustomScrollOffset_, 0, std::max(0, secondaryCustomOptionCount_ - kVisibleCustomOptionRows));
@@ -3955,35 +4475,35 @@ private:
 
         const int primaryStart = primaryCustomScrollOffset_;
         const int secondaryStart = secondaryCustomScrollOffset_;
-
         for (int i = 0; i < kMaxCustomOptionInputs; ++i)
         {
             const bool primaryVisible = i >= primaryStart && i < primaryStart + kVisibleCustomOptionRows && i < primaryCustomOptionCount_;
             const bool secondaryVisible = i >= secondaryStart && i < secondaryStart + kVisibleCustomOptionRows && i < secondaryCustomOptionCount_;
             const int primaryRow = i - primaryStart;
             const int secondaryRow = i - secondaryStart;
-            const int primaryY = listTop + 3 + primaryRow * rowH;
-            const int secondaryY = listTop + 3 + secondaryRow * rowH;
+            const int primaryY = listTop + 2 + primaryRow * rowH;
+            const int secondaryY = listTop + 2 + secondaryRow * rowH;
+            const int labelW = std::max(20, halfCustom - editW - scrollW - 14);
 
-            const int customLabelW = std::max(12, halfCustom - editW - scrollW - 12);
-
-            SetWindowPos(primaryCustomOptionLabels_[static_cast<size_t>(i)], nullptr, customLeft + 4, primaryY + 1, customLabelW, 20, SWP_NOZORDER);
-            SetWindowPos(primaryCustomOptionEdits_[static_cast<size_t>(i)], nullptr, customLeft + halfCustom - editW - scrollW - 6, primaryY, editW, 21, SWP_NOZORDER);
-            FitCustomOptionLabelFont(primaryCustomOptionLabels_[static_cast<size_t>(i)], customLabelW, 20);
+            move(primaryCustomOptionLabels_[static_cast<size_t>(i)], customInnerLeft + 6, primaryY + 1, labelW, 20);
+            move(primaryCustomOptionEdits_[static_cast<size_t>(i)], customInnerLeft + halfCustom - editW - scrollW - 7, primaryY, editW, 21);
+            FitCustomOptionLabelFont(primaryCustomOptionLabels_[static_cast<size_t>(i)], labelW, 20);
             ShowWindow(primaryCustomOptionLabels_[static_cast<size_t>(i)], primaryVisible ? SW_SHOW : SW_HIDE);
             ShowWindow(primaryCustomOptionEdits_[static_cast<size_t>(i)], primaryVisible ? SW_SHOW : SW_HIDE);
 
-            SetWindowPos(secondaryCustomOptionLabels_[static_cast<size_t>(i)], nullptr, secondaryLeft + 4, secondaryY + 1, customLabelW, 20, SWP_NOZORDER);
-            SetWindowPos(secondaryCustomOptionEdits_[static_cast<size_t>(i)], nullptr, secondaryLeft + halfCustom - editW - scrollW - 6, secondaryY, editW, 21, SWP_NOZORDER);
-            FitCustomOptionLabelFont(secondaryCustomOptionLabels_[static_cast<size_t>(i)], customLabelW, 20);
+            move(secondaryCustomOptionLabels_[static_cast<size_t>(i)], secondaryLeft + 6, secondaryY + 1, labelW, 20);
+            move(secondaryCustomOptionEdits_[static_cast<size_t>(i)], secondaryLeft + halfCustom - editW - scrollW - 7, secondaryY, editW, 21);
+            FitCustomOptionLabelFont(secondaryCustomOptionLabels_[static_cast<size_t>(i)], labelW, 20);
             ShowWindow(secondaryCustomOptionLabels_[static_cast<size_t>(i)], secondaryVisible ? SW_SHOW : SW_HIDE);
             ShowWindow(secondaryCustomOptionEdits_[static_cast<size_t>(i)], secondaryVisible ? SW_SHOW : SW_HIDE);
         }
 
-        // Force all menu/header child windows to repaint after resize/layout.
-        // This fixes controls appearing blank/disappearing until hovered.
+        UpdateMoveNavButtons();
         if (hwnd_)
-            RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+        {
+            RedrawWindow(hwnd_, nullptr, nullptr,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
     }
 
     int EngineSlotForSide(PieceColor color) const
@@ -5151,7 +5671,7 @@ private:
         openingBook_.clear();
 
         const std::wstring path = AssetPath(L"openings\\openings.tsv");
-        std::ifstream file(path);
+        std::ifstream file(path.c_str());
         if (!file)
         {
             AddDebugLogLine("!! openings database not found: assets/openings/openings.tsv");
@@ -5224,15 +5744,14 @@ private:
         return false;
     }
 
-    std::wstring CurrentOpeningText() const
+    std::wstring OpeningTextThroughPly(int limit) const
     {
         if (openingBook_.empty())
             return L"";
 
-        int limit = IsViewingHistory() ? viewedPly_ : static_cast<int>(history_.size());
+        limit = ClampInt(limit, 0, static_cast<int>(history_.size()));
         if (limit <= 0)
             return L"";
-        limit = ClampInt(limit, 0, static_cast<int>(history_.size()));
 
         const OpeningEntry* best = nullptr;
         int bestLen = 0;
@@ -5264,6 +5783,14 @@ private:
         if (!exact)
             out += L" (developing)";
         return out;
+    }
+
+    std::wstring CurrentOpeningText() const
+    {
+        const int limit = IsViewingHistory()
+            ? viewedPly_
+            : static_cast<int>(history_.size());
+        return OpeningTextThroughPly(limit);
     }
 
     void UpdateControlEnabledState()
@@ -5339,6 +5866,8 @@ private:
             EnableWindow(linesCountEdit_, (haveEngines && (appMode_ == AppMode::AnalyzePosition || IsRandomizeLinesEnabled())) ? TRUE : FALSE);
         if (randomizeLinesCheck_)
             EnableWindow(randomizeLinesCheck_, engineConfigEnabled);
+        if (evaluateMovesCheck_)
+            EnableWindow(evaluateMovesCheck_, (haveEngines && appMode_ != AppMode::NoOperation) ? TRUE : FALSE);
         if (fullContinuousAnalysisCheck_)
             EnableWindow(fullContinuousAnalysisCheck_, (haveEngines && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (remoteEvalCheck_)
@@ -5350,6 +5879,10 @@ private:
             EnableWindow(swapEngineSidesButton_, haveEngines ? TRUE : FALSE);
         if (soundToggleButton_)
             EnableWindow(soundToggleButton_, TRUE);
+        if (exportGifButton_)
+            EnableWindow(exportGifButton_, TRUE);
+        if (exportMp4Button_)
+            EnableWindow(exportMp4Button_, TRUE);
         if (humanMoveCheck_)
             EnableWindow(humanMoveCheck_, engineConfigEnabled);
         if (humanEloEdit_)
@@ -5963,7 +6496,7 @@ private:
         wc.lpfnWndProc = ChessApp::OptionsPopupWndProc;
         wc.hInstance = instance_;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = L"DirectXChessOptionsPopupClass";
 
         popupClassAtom = RegisterClassExW(&wc);
@@ -5986,8 +6519,10 @@ private:
 
     void ApplyPopupFont(HWND child)
     {
-        if (child)
-            SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        if (!child)
+            return;
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_ ? uiFont_ : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+        SetWindowTheme(child, L"DarkMode_Explorer", nullptr);
     }
 
     HWND CreatePopupLabel(const wchar_t* text, int x, int y, int w, int h)
@@ -6038,10 +6573,89 @@ private:
             gifExportEmbedPgn_ = SendMessageW(gifExportEmbedPgnCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportShowEloAccuracyCheck_)
             gifExportShowEloAccuracy_ = SendMessageW(gifExportShowEloAccuracyCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportShowBrilliantPathwayCheck_)
+            gifExportShowBrilliantPathway_ = SendMessageW(gifExportShowBrilliantPathwayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
             engineStatusText_ = L"GIF export settings updated.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    void CommitMp4ExportPopupState(bool updateStatus)
+    {
+        auto evenDimension = [](int value, int minimum, int maximum) {
+            value = ClampInt(value, minimum, maximum);
+            if (value & 1)
+                --value;
+            return std::max(minimum, value);
+            };
+
+        if (mp4ExportSettingEdits_[kMp4SettingWidth])
+            mp4ExportWidth_ = evenDimension(ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingWidth], mp4ExportWidth_, 1280, 3840), 1280, 3840);
+        if (mp4ExportSettingEdits_[kMp4SettingHeight])
+            mp4ExportHeight_ = evenDimension(ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingHeight], mp4ExportHeight_, 720, 2160), 720, 2160);
+        if (mp4ExportSettingEdits_[kMp4SettingFps])
+            mp4ExportFps_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingFps], mp4ExportFps_, 1, 120);
+        if (mp4ExportSettingEdits_[kMp4SettingBitrateMbps])
+            mp4ExportBitrateMbps_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBitrateMbps], mp4ExportBitrateMbps_, 1, 100);
+        if (mp4ExportSettingEdits_[kMp4SettingMoveDelayMs])
+            mp4ExportMoveDelayMs_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingMoveDelayMs], mp4ExportMoveDelayMs_, 10, 60000);
+        if (mp4ExportSettingEdits_[kMp4SettingStartDelayMs])
+            mp4ExportStartDelayMs_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingStartDelayMs], mp4ExportStartDelayMs_, 10, 60000);
+        if (mp4ExportSettingEdits_[kMp4SettingFinalDelayMs])
+            mp4ExportFinalDelayMs_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingFinalDelayMs], mp4ExportFinalDelayMs_, 10, 60000);
+        if (mp4ExportSettingEdits_[kMp4SettingPlaybackSpeed])
+            mp4ExportPlaybackSpeed_ = ReadDoubleEditNoWrite(mp4ExportSettingEdits_[kMp4SettingPlaybackSpeed], mp4ExportPlaybackSpeed_, 0.10, 8.0);
+        if (mp4ExportSettingEdits_[kMp4SettingBoardScalePercent])
+            mp4ExportBoardScalePercent_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBoardScalePercent], mp4ExportBoardScalePercent_, 60, 120);
+        if (mp4ExportSettingEdits_[kMp4SettingBrilliantPauseMultiplier])
+            mp4ExportBrilliantPauseMultiplier_ = ReadDoubleEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBrilliantPauseMultiplier], mp4ExportBrilliantPauseMultiplier_, 0.0, 10.0);
+        if (mp4ExportSettingEdits_[kMp4SettingBlunderPauseMultiplier])
+            mp4ExportBlunderPauseMultiplier_ = ReadDoubleEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBlunderPauseMultiplier], mp4ExportBlunderPauseMultiplier_, 0.0, 10.0);
+
+        const int maxPly = static_cast<int>(history_.size());
+        if (mp4ExportSettingEdits_[kMp4SettingStartPly])
+            mp4ExportStartPly_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingStartPly], mp4ExportStartPly_, 0, maxPly);
+        if (mp4ExportSettingEdits_[kMp4SettingEndPly])
+            mp4ExportEndPly_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingEndPly], maxPly, 0, maxPly);
+        if (mp4ExportEndPly_ < mp4ExportStartPly_)
+            std::swap(mp4ExportStartPly_, mp4ExportEndPly_);
+
+        if (mp4ExportUseAssetPiecesCheck_)
+            mp4ExportUseAssetPieces_ = SendMessageW(mp4ExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportEvaluatePositionCheck_)
+            mp4ExportEvaluatePosition_ = SendMessageW(mp4ExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowLinesCheck_)
+            mp4ExportShowLines_ = SendMessageW(mp4ExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportEmbedPgnCheck_)
+            mp4ExportEmbedPgn_ = SendMessageW(mp4ExportEmbedPgnCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowEloAccuracyCheck_)
+            mp4ExportShowEloAccuracy_ = SendMessageW(mp4ExportShowEloAccuracyCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowEvalBarCheck_)
+            mp4ExportShowEvalBar_ = SendMessageW(mp4ExportShowEvalBarCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowEvalGraphCheck_)
+            mp4ExportShowEvalGraph_ = SendMessageW(mp4ExportShowEvalGraphCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowMoveListCheck_)
+            mp4ExportShowMoveList_ = SendMessageW(mp4ExportShowMoveListCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowQualitySummaryCheck_)
+            mp4ExportShowQualitySummary_ = SendMessageW(mp4ExportShowQualitySummaryCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowArrowsCheck_)
+            mp4ExportShowArrows_ = SendMessageW(mp4ExportShowArrowsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowBrilliantPathwayCheck_)
+            mp4ExportShowBrilliantPathway_ = SendMessageW(mp4ExportShowBrilliantPathwayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportIncludeAudioCheck_)
+            mp4ExportIncludeAudio_ = SendMessageW(mp4ExportIncludeAudioCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportYoutubeShortsCheck_)
+            mp4ExportYoutubeShorts_ = SendMessageW(mp4ExportYoutubeShortsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+        if (updateStatus)
+        {
+            engineStatusText_ = mp4ExportYoutubeShorts_
+                ? L"MP4 export settings updated (9:16 YouTube Shorts, H.264 / optional AAC)."
+                : L"MP4 export settings updated (horizontal H.264 / optional AAC).";
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
@@ -6055,6 +6669,8 @@ private:
             // click-away auto-close destroys those HWNDs.
             if (optionsPopupKind_ == OptionsPopupKind::GifExport)
                 CommitGifExportPopupState(false);
+            else if (optionsPopupKind_ == OptionsPopupKind::Mp4Export)
+                CommitMp4ExportPopupState(false);
             else
                 SaveHumanTimeInstantSettingsFile();
 
@@ -6084,6 +6700,21 @@ private:
         gifExportShowLinesCheck_ = nullptr;
         gifExportEmbedPgnCheck_ = nullptr;
         gifExportShowEloAccuracyCheck_ = nullptr;
+        gifExportShowBrilliantPathwayCheck_ = nullptr;
+        mp4ExportSettingEdits_.fill(nullptr);
+        mp4ExportUseAssetPiecesCheck_ = nullptr;
+        mp4ExportEvaluatePositionCheck_ = nullptr;
+        mp4ExportShowLinesCheck_ = nullptr;
+        mp4ExportEmbedPgnCheck_ = nullptr;
+        mp4ExportShowEloAccuracyCheck_ = nullptr;
+        mp4ExportShowEvalBarCheck_ = nullptr;
+        mp4ExportShowEvalGraphCheck_ = nullptr;
+        mp4ExportShowMoveListCheck_ = nullptr;
+        mp4ExportShowQualitySummaryCheck_ = nullptr;
+        mp4ExportShowArrowsCheck_ = nullptr;
+        mp4ExportShowBrilliantPathwayCheck_ = nullptr;
+        mp4ExportIncludeAudioCheck_ = nullptr;
+        mp4ExportYoutubeShortsCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6235,7 +6866,7 @@ private:
         EnsureOptionsPopupClass();
 
         const int popupW = 286;
-        const int popupH = 364;
+        const int popupH = 392;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
@@ -6294,7 +6925,7 @@ private:
             12, 184, 220, 18);
 
         gifExportEvaluatePositionCheck_ = CreatePopupCheck(
-            L"Evaluate position",
+            L"Evaluate missing positions",
             ID_GIF_EXPORT_EVALUATE_POSITION_CHECK,
             gifExportEvaluatePosition_,
             12, 206, 220, 18);
@@ -6317,22 +6948,132 @@ private:
             gifExportShowEloAccuracy_,
             12, 272, 220, 18);
 
-        CreatePopupLabel(L"Brilliant pause x", 12, 298, 108, 20);
+        gifExportShowBrilliantPathwayCheck_ = CreatePopupCheck(
+            L"Show brilliant pathway",
+            ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
+            gifExportShowBrilliantPathway_,
+            12, 294, 240, 18);
+
+        CreatePopupLabel(L"Brilliant pause x", 12, 320, 108, 20);
         gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBrilliantPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBrilliantPauseMultiplier,
-            126, 296, 54, 22);
+            126, 318, 54, 22);
 
-        CreatePopupLabel(L"Blunder pause x", 12, 324, 108, 20);
+        CreatePopupLabel(L"Blunder pause x", 12, 346, 108, 20);
         gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBlunderPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBlunderPauseMultiplier,
-            126, 322, 54, 22);
+            126, 344, 54, 22);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
         if (gifExportSettingEdits_[0])
             SetFocus(gifExportSettingEdits_[0]);
+    }
+
+    void ShowMp4ExportOptionsPopup(POINT screenPoint)
+    {
+        CloseOptionsPopup();
+        EnsureOptionsPopupClass();
+
+        const int popupW = 560;
+        const int popupH = 548;
+        screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
+        optionsPopupKind_ = OptionsPopupKind::Mp4Export;
+        optionsPopup_ = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            L"DirectXChessOptionsPopupClass",
+            L"",
+            WS_POPUP | WS_BORDER | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            screenPoint.x,
+            screenPoint.y,
+            popupW,
+            popupH,
+            hwnd_,
+            nullptr,
+            instance_,
+            this);
+        if (!optionsPopup_)
+            return;
+
+        SetWindowTheme(optionsPopup_, L"DarkMode_Explorer", nullptr);
+        CreatePopupLabel(L"Export MP4 - Chesskit analysis layout", 12, 8, 340, 20);
+        CreatePopupLabel(L"Horizontal H.264 by default; optional 9:16 Shorts layout and AAC move/capture audio.", 12, 29, 530, 18);
+        CreatePopupLabel(L"Video & timing", 12, 53, 180, 18);
+        CreatePopupLabel(L"Included analysis panels", 300, 53, 220, 18);
+
+        const int labelX = 12;
+        const int editX = 180;
+        const int rowStart = 75;
+        const int rowStep = 25;
+        auto addEdit = [&](int index, const wchar_t* label, const std::wstring& value, int row) {
+            const int y = rowStart + row * rowStep;
+            CreatePopupLabel(label, labelX, y + 2, 162, 20);
+            mp4ExportSettingEdits_[static_cast<size_t>(index)] = CreatePopupEdit(
+                value,
+                ID_MP4_EXPORT_SETTING_EDIT_BASE + index,
+                editX, y, 78, 22);
+            };
+
+        const int effectiveEndPly = mp4ExportEndPly_ < 0
+            ? static_cast<int>(history_.size())
+            : ClampInt(mp4ExportEndPly_, 0, static_cast<int>(history_.size()));
+
+        addEdit(kMp4SettingWidth, L"Width (even, min 1280)", std::to_wstring(mp4ExportWidth_), 0);
+        addEdit(kMp4SettingHeight, L"Height (even, min 720)", std::to_wstring(mp4ExportHeight_), 1);
+        addEdit(kMp4SettingFps, L"Frames per second", std::to_wstring(mp4ExportFps_), 2);
+        addEdit(kMp4SettingBitrateMbps, L"Bitrate (Mbps)", std::to_wstring(mp4ExportBitrateMbps_), 3);
+        addEdit(kMp4SettingPlaybackSpeed, L"Playback speed (x)", FormatPopupDouble(mp4ExportPlaybackSpeed_), 4);
+        addEdit(kMp4SettingBoardScalePercent, L"Board scale (%)", std::to_wstring(mp4ExportBoardScalePercent_), 5);
+        addEdit(kMp4SettingMoveDelayMs, L"Move hold (ms)", std::to_wstring(mp4ExportMoveDelayMs_), 6);
+        addEdit(kMp4SettingStartDelayMs, L"Start hold (ms)", std::to_wstring(mp4ExportStartDelayMs_), 7);
+        addEdit(kMp4SettingFinalDelayMs, L"Final hold (ms)", std::to_wstring(mp4ExportFinalDelayMs_), 8);
+        addEdit(kMp4SettingBrilliantPauseMultiplier, L"Brilliant pause (x)", FormatPopupDouble(mp4ExportBrilliantPauseMultiplier_), 9);
+        addEdit(kMp4SettingBlunderPauseMultiplier, L"Blunder pause (x)", FormatPopupDouble(mp4ExportBlunderPauseMultiplier_), 10);
+        addEdit(kMp4SettingStartPly, L"Start ply (0=start)", std::to_wstring(ClampInt(mp4ExportStartPly_, 0, static_cast<int>(history_.size()))), 11);
+        addEdit(kMp4SettingEndPly, L"End ply", std::to_wstring(effectiveEndPly), 12);
+
+        const int checkX = 300;
+        const int checkStart = 76;
+        const int checkStep = 25;
+        mp4ExportUseAssetPiecesCheck_ = CreatePopupCheck(L"Use assets/pieces icons", ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK,
+            mp4ExportUseAssetPieces_, checkX, checkStart + 0 * checkStep, 240, 20);
+        mp4ExportEvaluatePositionCheck_ = CreatePopupCheck(L"Evaluate missing positions", ID_MP4_EXPORT_EVALUATE_POSITION_CHECK,
+            mp4ExportEvaluatePosition_, checkX, checkStart + 1 * checkStep, 240, 20);
+        mp4ExportShowLinesCheck_ = CreatePopupCheck(L"Show saved principal variations", ID_MP4_EXPORT_SHOW_LINES_CHECK,
+            mp4ExportShowLines_, checkX, checkStart + 2 * checkStep, 240, 20);
+        mp4ExportEmbedPgnCheck_ = CreatePopupCheck(L"Embed PGN metadata in MP4", ID_MP4_EXPORT_EMBED_PGN_CHECK,
+            mp4ExportEmbedPgn_, checkX, checkStart + 3 * checkStep, 240, 20);
+        mp4ExportShowEloAccuracyCheck_ = CreatePopupCheck(L"Show Elo / accuracy", ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK,
+            mp4ExportShowEloAccuracy_, checkX, checkStart + 4 * checkStep, 240, 20);
+        mp4ExportShowEvalBarCheck_ = CreatePopupCheck(L"Include evaluation bar", ID_MP4_EXPORT_SHOW_EVAL_BAR_CHECK,
+            mp4ExportShowEvalBar_, checkX, checkStart + 5 * checkStep, 240, 20);
+        mp4ExportShowEvalGraphCheck_ = CreatePopupCheck(L"Include 2D evaluation graph", ID_MP4_EXPORT_SHOW_EVAL_GRAPH_CHECK,
+            mp4ExportShowEvalGraph_, checkX, checkStart + 6 * checkStep, 240, 20);
+        mp4ExportShowMoveListCheck_ = CreatePopupCheck(L"Include move list with active row", ID_MP4_EXPORT_SHOW_MOVE_LIST_CHECK,
+            mp4ExportShowMoveList_, checkX, checkStart + 7 * checkStep, 240, 20);
+        mp4ExportShowQualitySummaryCheck_ = CreatePopupCheck(L"Include move quality summary", ID_MP4_EXPORT_SHOW_QUALITY_SUMMARY_CHECK,
+            mp4ExportShowQualitySummary_, checkX, checkStart + 8 * checkStep, 240, 20);
+        mp4ExportShowArrowsCheck_ = CreatePopupCheck(L"Include best-move arrows", ID_MP4_EXPORT_SHOW_ARROWS_CHECK,
+            mp4ExportShowArrows_, checkX, checkStart + 9 * checkStep, 240, 20);
+        mp4ExportShowBrilliantPathwayCheck_ = CreatePopupCheck(L"Show brilliant pathway", ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
+            mp4ExportShowBrilliantPathway_, checkX, checkStart + 10 * checkStep, 240, 20);
+        mp4ExportIncludeAudioCheck_ = CreatePopupCheck(L"Include move / capture audio", ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK,
+            mp4ExportIncludeAudio_, checkX, checkStart + 11 * checkStep, 240, 20);
+        mp4ExportYoutubeShortsCheck_ = CreatePopupCheck(L"YouTube Shorts layout (9:16)", ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK,
+            mp4ExportYoutubeShorts_, checkX, checkStart + 12 * checkStep, 240, 20);
+
+        CreatePopupLabel(L"Shorts mode overrides the output canvas to 1080 x 1920 and stacks the board, graph, qualities, and moves vertically.",
+            300, 407, 246, 52);
+        CreatePopupLabel(L"Audio uses move.wav / capture.wav and falls back to generated clicks if an asset cannot be decoded.",
+            300, 461, 246, 42);
+        CreatePopupLabel(L"Codecs: H.264 video + optional AAC audio (Media Foundation)", 300, 510, 246, 18);
+
+        ShowWindow(optionsPopup_, SW_SHOWNORMAL);
+        SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
+        if (mp4ExportSettingEdits_[0])
+            SetFocus(mp4ExportSettingEdits_[0]);
     }
 
     bool HandleOptionsPopupCommand(int id, int code)
@@ -6456,10 +7197,37 @@ private:
             id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK ||
             id == ID_GIF_EXPORT_SHOW_LINES_CHECK ||
             id == ID_GIF_EXPORT_EMBED_PGN_CHECK ||
-            id == ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK)
+            id == ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK ||
+            id == ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
+            return true;
+        }
+
+        if (id >= ID_MP4_EXPORT_SETTING_EDIT_BASE && id < ID_MP4_EXPORT_SETTING_EDIT_BASE + kMp4ExportSettingEditCount)
+        {
+            if (code == EN_CHANGE || code == EN_KILLFOCUS)
+                CommitMp4ExportPopupState(true);
+            return true;
+        }
+
+        if (id == ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK ||
+            id == ID_MP4_EXPORT_EVALUATE_POSITION_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_LINES_CHECK ||
+            id == ID_MP4_EXPORT_EMBED_PGN_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_EVAL_BAR_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_EVAL_GRAPH_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_MOVE_LIST_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_QUALITY_SUMMARY_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_ARROWS_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK ||
+            id == ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK ||
+            id == ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK)
+        {
+            if (code == BN_CLICKED)
+                CommitMp4ExportPopupState(true);
             return true;
         }
 
@@ -6537,13 +7305,17 @@ private:
 
     int CustomOptionSlotFromScreenPoint(POINT screenPoint) const
     {
-        if (WindowContainsScreenPoint(customPrimaryHeader_, screenPoint) ||
-            WindowContainsScreenPoint(customPrimaryPanel_, screenPoint) ||
+        POINT clientPoint = screenPoint;
+        if (hwnd_)
+            ScreenToClient(hwnd_, &clientPoint);
+        const float clientX = static_cast<float>(clientPoint.x);
+        const float clientY = static_cast<float>(clientPoint.y);
+
+        if (PointInD2DRect(clientX, clientY, customPrimaryCardRect_) ||
             WindowContainsScreenPoint(customPrimaryScroll_, screenPoint))
             return 1;
 
-        if (WindowContainsScreenPoint(customSecondaryHeader_, screenPoint) ||
-            WindowContainsScreenPoint(customSecondaryPanel_, screenPoint) ||
+        if (PointInD2DRect(clientX, clientY, customSecondaryCardRect_) ||
             WindowContainsScreenPoint(customSecondaryScroll_, screenPoint))
             return 2;
 
@@ -6717,13 +7489,13 @@ private:
         refreshSide(2);
         UpdateCustomOptionScrollbars();
 
-        const bool anyPrimary = primaryCustomOptionCount_ > 0;
-        const bool anySecondary = secondaryCustomOptionCount_ > 0;
-        ShowWindow(customPrimaryHeader_, anyPrimary ? SW_SHOW : SW_HIDE);
-        ShowWindow(customPrimaryPanel_, anyPrimary ? SW_SHOW : SW_HIDE);
-        ShowWindow(customSecondaryHeader_, anySecondary ? SW_SHOW : SW_HIDE);
-        ShowWindow(customSecondaryPanel_, anySecondary ? SW_SHOW : SW_HIDE);
-        ShowWindow(customOptionsDivider_, (anyPrimary || anySecondary) ? SW_SHOW : SW_HIDE);
+        // Direct2D draws the Primary/Secondary sub-cards and the explicit
+        // "No custom options" state. Keep the former etched-frame HWNDs hidden.
+        if (customPrimaryHeader_) ShowWindow(customPrimaryHeader_, SW_HIDE);
+        if (customPrimaryPanel_) ShowWindow(customPrimaryPanel_, SW_HIDE);
+        if (customSecondaryHeader_) ShowWindow(customSecondaryHeader_, SW_HIDE);
+        if (customSecondaryPanel_) ShowWindow(customSecondaryPanel_, SW_HIDE);
+        if (customOptionsDivider_) ShowWindow(customOptionsDivider_, SW_HIDE);
 
         suppressControlChangeRestart_ = false;
 
@@ -6811,6 +7583,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
 
         engineThinking_ = false;
         analysisThinking_ = false;
@@ -6924,6 +7701,15 @@ private:
         return SelectedEnginePath(UseSecondaryForAnalysisSelection() ? secondaryEngineCombo_ : primaryEngineCombo_);
     }
 
+    std::wstring SelectedAnalysisEngineDisplayName() const
+    {
+        HWND combo = UseSecondaryForAnalysisSelection() ? secondaryEngineCombo_ : primaryEngineCombo_;
+        const EngineCandidate* candidate = SelectedEngineCandidateIncludingLoading(combo);
+        if (!candidate || candidate->displayName.empty())
+            return L"Analysis engine";
+        return candidate->displayName;
+    }
+
     bool StartAnalysisEngine()
     {
         analysisEngine_.EmergencyKillForExit();
@@ -6999,6 +7785,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         fixedDepthLastPositionAnalysisKey_.clear();
         analysisEngineRestartPending_ = true;
         analysisRestartPending_ = false;
@@ -7460,6 +8251,60 @@ private:
         gameClockLastTick_ = GetTickCount();
     }
 
+    static std::wstring FormatClockMilliseconds(int milliseconds)
+    {
+        milliseconds = std::max(0, milliseconds);
+        const int totalTenths = (milliseconds + 50) / 100;
+        const int tenths = totalTenths % 10;
+        const int totalSeconds = totalTenths / 10;
+        const int seconds = totalSeconds % 60;
+        const int totalMinutes = totalSeconds / 60;
+        const int minutes = totalMinutes % 60;
+        const int hours = totalMinutes / 60;
+
+        wchar_t buffer[48]{};
+        if (hours > 0)
+            swprintf_s(buffer, L"%d:%02d:%02d.%d", hours, minutes, seconds, tenths);
+        else
+            swprintf_s(buffer, L"%02d:%02d.%d", totalMinutes, seconds, tenths);
+        return buffer;
+    }
+
+    void StampLatestMoveClockSnapshot()
+    {
+        if (history_.empty() || !IsClockEnabled())
+            return;
+        MoveRecord& record = history_.back();
+        record.hasClockSnapshot = true;
+        record.whiteClockAfterMs = std::max(0, whiteClockMs_);
+        record.blackClockAfterMs = std::max(0, blackClockMs_);
+    }
+
+    std::wstring CurrentGameResultDisplayText() const
+    {
+        if (gameEndedOnTime_)
+            return gameResultText_;
+        if (!gameOver_)
+            return L"";
+        if (drawByRepetition_)
+            return L"Draw by threefold repetition";
+
+        const bool inCheck = IsKingInCheck(board_, currentTurn_);
+        const bool hasMoves = HasAnyLegalMoves(currentTurn_);
+        if (!hasMoves && inCheck)
+            return currentTurn_ == PieceColor::White
+            ? L"Black won by checkmate"
+            : L"White won by checkmate";
+        if (!hasMoves && !inCheck)
+            return L"Draw by stalemate";
+        return L"Game over";
+    }
+
+    static std::wstring TurnStatusForColor(PieceColor turn)
+    {
+        return turn == PieceColor::Black ? L"Black to move" : L"White to move";
+    }
+
     void ApplyRemoteClockSyncFromJson(const std::string& body, bool resetAndStartIfMissing)
     {
         if (!IsClockEnabled())
@@ -7479,6 +8324,7 @@ private:
             gameClockStarted_ = true;
             gameClockLastTick_ = GetTickCount();
             gameClockExpired_ = false;
+            StampLatestMoveClockSnapshot();
             return;
         }
 
@@ -7492,6 +8338,7 @@ private:
                 gameClockExpired_ = false;
             }
         }
+        StampLatestMoveClockSnapshot();
     }
 
     void UpdateGameClockFromTick()
@@ -7524,11 +8371,19 @@ private:
         if (*activeClock == 0)
         {
             gameClockExpired_ = true;
+            gameEndedOnTime_ = true;
+            timedOutColor_ = currentTurn_;
+            gameWinner_ = Opponent(currentTurn_);
+            gameOver_ = true;
+            gameResultText_ = gameWinner_ == PieceColor::White
+                ? L"White won on time"
+                : L"Black won on time";
             ++engineSearchToken_;
             engineThinking_ = false;
-            engineStatusText_ = currentTurn_ == PieceColor::White
-                ? L"White ran out of time."
-                : L"Black ran out of time.";
+            engine_.RequestStopSearch();
+            secondaryEngine_.RequestStopSearch();
+            engineStatusText_ = gameResultText_;
+            StampLatestMoveClockSnapshot();
         }
     }
 
@@ -8113,6 +8968,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         fixedDepthLastPositionAnalysisKey_.clear();
         ClearRemoteMoveInFlight();
 
@@ -8175,9 +9035,10 @@ private:
             renderTarget_->Clear(D2D1::ColorF(0x1E1E1E));
 
             UpdateBoardMetrics();
+            DrawControlDashboardChrome();
             DrawHeader();
-            DrawClockText();
             DrawMaterialComparison();
+            DrawEngineConsole();
             DrawEvalBar();
             DrawBoard();
             DrawLastMoveHighlights();
@@ -8189,9 +9050,10 @@ private:
             DrawDraggedPiece();
             DrawPromotionPicker();
             DrawLastMoveBadge();
+            DrawClockText();
             DrawAnalysisLinesPanel();
             DrawBrilliantWhyPanel();
-            DrawDebugLog();
+            DrawAnalysisDashboard();
 
             HRESULT hr = renderTarget_->EndDraw();
             if (hr == D2DERR_RECREATE_TARGET || FAILED(hr))
@@ -8206,173 +9068,361 @@ private:
 
     void UpdateBoardMetrics()
     {
-        D2D1_SIZE_F size = renderTarget_->GetSize();
+        const D2D1_SIZE_F size = renderTarget_->GetSize();
 
-        const float padding = 24.0f;
-        const float headerHeight = 286.0f;
-        const float gap = 22.0f;
+        // The status strip is derived from the actual control-card layout rather
+        // than a hard-coded legacy Y coordinate. The top material row receives a
+        // separate reserve and therefore cannot cover the gray status/details line.
+        const float padding = 14.0f;
+        const float panelContentTop = statusStripBottom_ + 38.0f;
+        const float boardContentTop = statusStripBottom_ + 38.0f;
+        const float bottomPadding = 14.0f;
+        const float panelGap = 12.0f;
         const float evalGap = 8.0f;
-        // Keep the eval label bubble fully to the left of the board.
-        // Extra left shift keeps the eval bar well away from the board/menu area.
-        const float evalBarLeftShift = 588.0f;
-        const float navButtonReserve = 64.0f;
-        const float analysisGap = 8.0f;
+        const float navReserve = 64.0f;
+
+        const float contentBottom = std::max(panelContentTop + 1.0f, size.height - bottomPadding);
+        const float totalContentHeight = std::max(1.0f, contentBottom - panelContentTop);
+
+        logPanelWidth_ = std::min(620.0f, std::max(430.0f, size.width * 0.365f));
+        logPanelLeft_ = std::max(padding + 520.0f, size.width - padding - logPanelWidth_);
+
         const bool showAnalysisPanel =
             AnalysisLineCount() > 0 &&
             (appMode_ == AppMode::AnalyzePosition ||
                 (appMode_ == AppMode::RemotePlay && RemoteShouldEvaluate()) ||
                 variationActive_ ||
+                !analysisLineTexts_.empty() ||
                 (IsViewingHistory() &&
                     viewedPly_ > 0 &&
                     viewedPly_ <= static_cast<int>(history_.size()) &&
                     history_[static_cast<size_t>(viewedPly_ - 1)].hasTopLines));
-        const int visibleLineCount = std::min(AnalysisLineCount(), 12);
-        analysisLinesPanelHeight_ = showAnalysisPanel ? std::max(56.0f, 36.0f + static_cast<float>(visibleLineCount) * 19.0f) : 0.0f;
+
+        const int visibleLineCount = std::min(AnalysisLineCount(), 8);
         const bool showBrilliantWhyPanel = showAnalysisPanel && !FocusedBrilliantWhyText().empty();
-        brilliantWhyPanelHeight_ = showBrilliantWhyPanel ? 25.0f : 0.0f;
-        evalBarWidth_ = 22.0f;
-        const float contentTop = headerHeight + padding * 0.45f;
-        const float contentHeight = std::max(1.0f, size.height - contentTop - padding);
-        const float boardContentHeight = std::max(1.0f, contentHeight - navButtonReserve);
+        brilliantWhyPanelHeight_ = showBrilliantWhyPanel ? 36.0f : 0.0f;
 
-        const bool sideBySide = size.width >= 1040.0f;
-        if (sideBySide)
-        {
-            // Keep the board on the left and the full analysis/debug/move-quality
-            // panel on the right. The panel is wider than the old layout, but its
-            // right edge stays inside the window so text remains inside the black box.
-            logPanelWidth_ = std::min(560.0f, std::max(460.0f, size.width * 0.40f));
-            logPanelLeft_ = size.width - padding - logPanelWidth_;
-            analysisLinesPanelLeft_ = logPanelLeft_;
-            analysisLinesPanelTop_ = contentTop;
-            analysisLinesPanelWidth_ = logPanelWidth_;
-            brilliantWhyPanelLeft_ = logPanelLeft_;
-            brilliantWhyPanelWidth_ = logPanelWidth_;
-            brilliantWhyPanelTop_ = showBrilliantWhyPanel ? analysisLinesPanelTop_ + analysisLinesPanelHeight_ + analysisGap : 0.0f;
+        const float desiredLinesHeight = showAnalysisPanel
+            ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
+            : 0.0f;
+        const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
+        const float brilliantReserve = showBrilliantWhyPanel ? brilliantWhyPanelHeight_ + panelGap : 0.0f;
+        const float maxLinesHeight = std::max(0.0f, totalContentHeight - 270.0f - reservedGaps - brilliantReserve);
+        analysisLinesPanelHeight_ = showAnalysisPanel
+            ? std::min(desiredLinesHeight, maxLinesHeight)
+            : 0.0f;
 
-            if (showAnalysisPanel)
-                logPanelTop_ = contentTop + analysisLinesPanelHeight_ + analysisGap + (showBrilliantWhyPanel ? brilliantWhyPanelHeight_ + analysisGap : 0.0f);
-            else
-                logPanelTop_ = contentTop;
-            logPanelHeight_ = std::max(80.0f, contentTop + contentHeight - logPanelTop_);
+        logPanelTop_ = panelContentTop;
+        logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ - reservedGaps - brilliantReserve;
+        logPanelHeight_ = std::max(230.0f, logPanelHeight_);
 
-            const float boardAvailableWidth = std::max(1.0f, logPanelLeft_ - gap - padding - evalBarWidth_ - evalGap);
-            boardSize_ = std::floor(std::min(boardAvailableWidth, boardContentHeight));
-            squareSize_ = boardSize_ / 8.0f;
-            boardLeft_ = std::floor(padding + evalBarWidth_ + evalGap + (boardAvailableWidth - boardSize_) * 0.5f);
-            boardTop_ = std::floor(contentTop + (boardContentHeight - boardSize_) * 0.5f);
-            evalBarLeft_ = std::max(padding + 48.0f, boardLeft_ - evalGap - evalBarWidth_ - evalBarLeftShift);
-            evalBarTop_ = boardTop_;
-            evalBarHeight_ = boardSize_;
-        }
-        else
-        {
-            logPanelWidth_ = std::max(1.0f, size.width - padding * 2.0f);
-            logPanelHeight_ = 150.0f;
-            logPanelLeft_ = padding;
-            logPanelTop_ = size.height - padding - logPanelHeight_;
+        brilliantWhyPanelLeft_ = logPanelLeft_;
+        brilliantWhyPanelWidth_ = logPanelWidth_;
+        brilliantWhyPanelTop_ = showBrilliantWhyPanel
+            ? logPanelTop_ + logPanelHeight_ + panelGap
+            : 0.0f;
 
-            analysisLinesPanelLeft_ = logPanelLeft_;
-            analysisLinesPanelWidth_ = logPanelWidth_;
-            brilliantWhyPanelLeft_ = logPanelLeft_;
-            brilliantWhyPanelWidth_ = logPanelWidth_;
-            brilliantWhyPanelTop_ = showBrilliantWhyPanel ? logPanelTop_ - analysisGap - brilliantWhyPanelHeight_ : 0.0f;
-            analysisLinesPanelTop_ = showAnalysisPanel
-                ? (showBrilliantWhyPanel
-                    ? brilliantWhyPanelTop_ - analysisGap - analysisLinesPanelHeight_
-                    : logPanelTop_ - analysisGap - analysisLinesPanelHeight_)
-                : 0.0f;
+        analysisLinesPanelLeft_ = logPanelLeft_;
+        analysisLinesPanelWidth_ = logPanelWidth_;
+        analysisLinesPanelTop_ = showAnalysisPanel
+            ? logPanelTop_ + logPanelHeight_ + panelGap + brilliantReserve
+            : 0.0f;
 
-            const float bottomPanelTop = showAnalysisPanel ? analysisLinesPanelTop_ : logPanelTop_;
-            const float boardAvailableHeight = std::max(1.0f, bottomPanelTop - gap - contentTop - navButtonReserve);
-            const float boardAvailableWidth = std::max(1.0f, size.width - padding * 2.0f - evalBarWidth_ - evalGap);
-            boardSize_ = std::floor(std::min(boardAvailableWidth, boardAvailableHeight));
-            squareSize_ = boardSize_ / 8.0f;
-            boardLeft_ = std::floor(padding + evalBarWidth_ + evalGap + (boardAvailableWidth - boardSize_) * 0.5f);
-            boardTop_ = std::floor(contentTop + (boardAvailableHeight - boardSize_) * 0.5f);
-            evalBarLeft_ = std::max(padding + 48.0f, boardLeft_ - evalGap - evalBarWidth_ - evalBarLeftShift);
-            evalBarTop_ = boardTop_;
-            evalBarHeight_ = boardSize_;
-        }
+        evalBarWidth_ = 28.0f;
+        const float boardRegionRight = logPanelLeft_ - panelGap;
+        const float boardRegionLeft = padding;
+        const float boardAvailableWidth = std::max(
+            1.0f,
+            boardRegionRight - boardRegionLeft - evalBarWidth_ - evalGap);
+        const float boardAvailableHeight = std::max(1.0f, contentBottom - boardContentTop - navReserve);
+
+        squareSize_ = std::max(1.0f, std::floor(std::min(boardAvailableWidth, boardAvailableHeight) / 8.0f));
+        boardSize_ = squareSize_ * 8.0f;
+        boardLeft_ = std::floor(
+            boardRegionLeft + evalBarWidth_ + evalGap +
+            (boardAvailableWidth - boardSize_) * 0.5f);
+        boardTop_ = std::floor(
+            boardContentTop + (boardAvailableHeight - boardSize_) * 0.5f);
+
+        // Do not move the eval bar for the console addition. It remains attached
+        // to the board exactly as before.
+        evalBarLeft_ = boardLeft_ - evalGap - evalBarWidth_;
+        evalBarTop_ = boardTop_;
+        evalBarHeight_ = boardSize_;
+
+        // Reuse only the naturally empty strip to the left of the eval label.
+        // The eval bubble extends about 39 px left of the bar, so a 50 px reserve
+        // guarantees that even a label such as "W +0.00" never overlaps console text.
+        consolePanelLeft_ = padding;
+        consolePanelTop_ = boardTop_;
+        consolePanelWidth_ = std::max(0.0f, evalBarLeft_ - 50.0f - consolePanelLeft_);
+        consolePanelHeight_ = boardSize_;
+        consolePanelVisible_ = consolePanelWidth_ >= 138.0f && consolePanelHeight_ >= 120.0f;
 
         LayoutMoveNavButtons();
     }
 
+    void DrawControlDashboardChrome()
+    {
+        ComPtr<ID2D1SolidColorBrush> cardBrush;
+        ComPtr<ID2D1SolidColorBrush> subCardBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        ComPtr<ID2D1SolidColorBrush> accentBrush;
+        ComPtr<ID2D1SolidColorBrush> mutedBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x22262A, 0.99f), cardBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x1D2328, 0.99f), subCardBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x353D44, 1.0f), borderBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 1.0f), accentBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x9FA9B1, 1.0f), mutedBrush.GetAddressOf());
+
+        ComPtr<IDWriteTextFormat> titleFormat;
+        ComPtr<IDWriteTextFormat> subTitleFormat;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", titleFormat.GetAddressOf())))
+            return;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 9.5f, L"en-us", subTitleFormat.GetAddressOf())))
+            return;
+        titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        titleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        subTitleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        subTitleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        subTitleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        auto drawCard = [&](const D2D1_RECT_F& rect, const wchar_t* title) {
+            if (rect.right <= rect.left || rect.bottom <= rect.top)
+                return;
+            const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 8.0f, 8.0f);
+            renderTarget_->FillRoundedRectangle(&rounded, cardBrush.Get());
+            renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 1.0f);
+            renderTarget_->FillRectangle(
+                D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f, rect.left + 5.0f, rect.top + 18.0f),
+                accentBrush.Get());
+            renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
+                D2D1::RectF(rect.left + 11.0f, rect.top + 1.0f, rect.right - 8.0f, rect.top + 19.0f),
+                uiTextBrush_.Get());
+            };
+
+        drawCard(quickActionsCardRect_, L"Game & export");
+        drawCard(modeCardRect_, L"Mode & board");
+        drawCard(primaryEngineCardRect_, L"Primary engine");
+        drawCard(secondaryEngineCardRect_, L"Secondary engine");
+        drawCard(analysisControlsCardRect_, L"Analysis & runtime");
+        drawCard(humanControlsCardRect_, L"Humanization");
+        drawCard(customOptionsCardRect_, L"Engine custom options");
+
+        auto drawSubCard = [&](const D2D1_RECT_F& rect, const wchar_t* title, int optionCount) {
+            if (rect.right <= rect.left || rect.bottom <= rect.top)
+                return;
+            const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 6.0f, 6.0f);
+            renderTarget_->FillRoundedRectangle(&rounded, subCardBrush.Get());
+            renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 0.9f);
+            renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), subTitleFormat.Get(),
+                D2D1::RectF(rect.left + 7.0f, rect.top + 2.0f, rect.right - 7.0f, rect.top + 22.0f),
+                uiTextBrush_.Get());
+            if (optionCount <= 0)
+            {
+                const wchar_t* none = L"No custom options";
+                renderTarget_->DrawTextW(none, static_cast<UINT32>(wcslen(none)), subTitleFormat.Get(),
+                    D2D1::RectF(rect.left + 7.0f, rect.top + 27.0f, rect.right - 7.0f, rect.bottom - 5.0f),
+                    mutedBrush.Get());
+            }
+            };
+        drawSubCard(customPrimaryCardRect_, L"Primary", primaryCustomOptionCount_);
+        drawSubCard(customSecondaryCardRect_, L"Secondary", secondaryCustomOptionCount_);
+    }
+
+    void DrawEngineConsole()
+    {
+        if (!consolePanelVisible_ || consolePanelWidth_ <= 0.0f || consolePanelHeight_ <= 0.0f)
+            return;
+
+        const D2D1_RECT_F panel = D2D1::RectF(
+            consolePanelLeft_, consolePanelTop_,
+            consolePanelLeft_ + consolePanelWidth_, consolePanelTop_ + consolePanelHeight_);
+
+        ComPtr<ID2D1SolidColorBrush> panelBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        ComPtr<ID2D1SolidColorBrush> accentBrush;
+        ComPtr<ID2D1SolidColorBrush> inputBrush;
+        ComPtr<ID2D1SolidColorBrush> outputBrush;
+        ComPtr<ID2D1SolidColorBrush> warningBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x0D1114, 0.98f), panelBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x343C42, 1.0f), borderBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 1.0f), accentBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x8AD7D2, 1.0f), inputBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xC9D1D7, 1.0f), outputBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xF2B36B, 1.0f), warningBrush.GetAddressOf());
+
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(panel, 8.0f, 8.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, panelBrush.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 1.0f);
+        renderTarget_->FillRectangle(
+            D2D1::RectF(panel.left + 1.0f, panel.top + 1.0f, panel.left + 5.0f, panel.top + 25.0f),
+            accentBrush.Get());
+
+        ComPtr<IDWriteTextFormat> titleFormat;
+        ComPtr<IDWriteTextFormat> lineFormat;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"en-us", titleFormat.GetAddressOf())))
+            return;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Consolas", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 8.5f, L"en-us", lineFormat.GetAddressOf())))
+            return;
+        titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        titleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        lineFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        lineFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        lineFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        const wchar_t* title = L"Engine console";
+        renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
+            D2D1::RectF(panel.left + 10.0f, panel.top + 2.0f, panel.right - 7.0f, panel.top + 26.0f),
+            uiTextBrush_.Get());
+
+        const D2D1_RECT_F inner = D2D1::RectF(panel.left + 7.0f, panel.top + 29.0f, panel.right - 7.0f, panel.bottom - 7.0f);
+        if (inner.right <= inner.left || inner.bottom <= inner.top)
+            return;
+
+        const std::vector<std::string> lines = g_debugLog.Snapshot();
+        const float lineHeight = 12.5f;
+        const int maxVisible = std::max(1, static_cast<int>((inner.bottom - inner.top) / lineHeight));
+        const int start = std::max(0, static_cast<int>(lines.size()) - maxVisible);
+        const size_t maxChars = static_cast<size_t>(std::max(8.0f, (inner.right - inner.left) / 5.25f));
+
+        renderTarget_->PushAxisAlignedClip(inner, D2D1_ANTIALIAS_MODE_ALIASED);
+        float y = inner.top;
+        if (lines.empty())
+        {
+            const wchar_t* waiting = L"Waiting for UCI activity...";
+            renderTarget_->DrawTextW(waiting, static_cast<UINT32>(wcslen(waiting)), lineFormat.Get(),
+                D2D1::RectF(inner.left, y, inner.right, y + lineHeight), outputBrush.Get());
+            y += lineHeight;
+        }
+        for (int i = start; i < static_cast<int>(lines.size()) && y + lineHeight <= inner.bottom + 0.5f; ++i)
+        {
+            std::string clipped = lines[static_cast<size_t>(i)];
+            std::replace(clipped.begin(), clipped.end(), '\t', ' ');
+            if (clipped.size() > maxChars)
+                clipped = clipped.substr(0, maxChars > 3 ? maxChars - 3 : maxChars) + "...";
+            const std::wstring wide = Utf8ToWide(clipped);
+
+            ID2D1SolidColorBrush* brush = outputBrush.Get();
+            if (clipped.rfind(">>", 0) == 0)
+                brush = inputBrush.Get();
+            else if (clipped.rfind("!!", 0) == 0 || IsStockfishErrorLine(clipped))
+                brush = warningBrush.Get();
+
+            renderTarget_->DrawTextW(wide.c_str(), static_cast<UINT32>(wide.size()), lineFormat.Get(),
+                D2D1::RectF(inner.left, y, inner.right, y + lineHeight), brush);
+            y += lineHeight;
+        }
+        renderTarget_->PopAxisAlignedClip();
+    }
+
     void DrawHeader()
     {
-        ComPtr<IDWriteTextFormat> titleFormat;
+        const D2D1_SIZE_F size = renderTarget_->GetSize();
+        const D2D1_RECT_F strip = D2D1::RectF(14.0f, statusStripTop_, size.width - 14.0f, statusStripBottom_);
+
+        ComPtr<ID2D1SolidColorBrush> stripBrush;
+        ComPtr<ID2D1SolidColorBrush> accentBrush;
+        ComPtr<ID2D1SolidColorBrush> mutedBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x15191D, 0.98f), stripBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 1.0f), accentBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xA8B1B8, 1.0f), mutedBrush.GetAddressOf());
+
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(strip, 8.0f, 8.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, stripBrush.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, evalFrameBrush_.Get(), 1.0f);
+        renderTarget_->FillRectangle(D2D1::RectF(strip.left, strip.top + 7.0f, strip.left + 4.0f, strip.bottom - 7.0f), accentBrush.Get());
+
+        ComPtr<IDWriteTextFormat> mainFormat;
+        ComPtr<IDWriteTextFormat> detailFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
             L"Segoe UI",
             nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            23.0f,
+            13.0f,
             L"en-us",
-            titleFormat.GetAddressOf()
-        )))
+            mainFormat.GetAddressOf())))
         {
             return;
         }
-
-        titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        D2D1_SIZE_F size = renderTarget_->GetSize();
-        D2D1_RECT_F titleRect = D2D1::RectF(0.0f, 0.0f, size.width, 44.0f);
-        renderTarget_->DrawTextW(statusText_.c_str(), static_cast<UINT32>(statusText_.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
-
-        ComPtr<IDWriteTextFormat> subFormat;
-        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+        if (FAILED(dwriteFactory_->CreateTextFormat(
             L"Segoe UI",
             nullptr,
             DWRITE_FONT_WEIGHT_NORMAL,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            13.0f,
+            10.0f,
             L"en-us",
-            subFormat.GetAddressOf()
-        )))
+            detailFormat.GetAddressOf())))
         {
-            subFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            subFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            subFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            std::wstring sub;
-            if (appMode_ == AppMode::AnalyzePosition)
-                sub = L"Evaluate position mode. ";
-            else if (appMode_ == AppMode::EngineVsEngine)
-                sub = L"Engine 1v1 mode. ";
-            else if (appMode_ == AppMode::RemotePlay)
-                sub = L"Remote Play mode. ";
-            else if (appMode_ == AppMode::NoOperation)
-                sub = L"Board edit mode. ";
-            else
-                sub = L"Play Stockfish mode. ";
-            sub += L"Board oriented to ";
-            sub += playerColor_ == PieceColor::White ? L"White" : L"Black";
-            sub += L". R = reset, Esc = quit.";
-            if (IsViewingHistory())
-            {
-                sub += L"  Viewing move ";
-                sub += std::to_wstring(viewedPly_);
-                sub += L"/";
-                sub += std::to_wstring(history_.size());
-                sub += L" (read-only).";
-            }
-            const std::wstring openingText = CurrentOpeningText();
-            if (!openingText.empty())
-                sub += L"  " + openingText + L".";
-            if (!lastMoveQualityText_.empty() && !IsViewingHistory())
-                sub += L"  Last move: " + lastMoveQualityText_;
-            if (!engineStatusText_.empty())
-                sub += L"  " + engineStatusText_;
-            const float statusTop = 232.0f;
-            const float statusBottom = 270.0f;
-            D2D1_RECT_F statusBackground = D2D1::RectF(14.0f, statusTop - 5.0f, size.width - 14.0f, statusBottom);
-            renderTarget_->FillRectangle(statusBackground, evalLabelBackgroundBrush_.Get());
-            D2D1_RECT_F subRect = D2D1::RectF(22.0f, statusTop, size.width - 22.0f, statusBottom);
-            renderTarget_->DrawTextW(sub.c_str(), static_cast<UINT32>(sub.size()), subFormat.Get(), subRect, uiTextBrush_.Get());
+            return;
         }
+
+        mainFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        mainFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        mainFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        detailFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        detailFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        detailFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        std::wstring modeText;
+        switch (appMode_)
+        {
+        case AppMode::AnalyzePosition: modeText = L"Evaluate position"; break;
+        case AppMode::EngineVsEngine: modeText = L"Engine 1v1"; break;
+        case AppMode::RemotePlay: modeText = L"Remote Play"; break;
+        case AppMode::NoOperation: modeText = L"Board editor"; break;
+        default: modeText = L"Play"; break;
+        }
+
+        std::wstring detail = modeText;
+        detail += L"  |  view ";
+        detail += playerColor_ == PieceColor::White ? L"White" : L"Black";
+        detail += L"  |  ";
+        if (IsViewingHistory())
+        {
+            detail += L"move ";
+            detail += std::to_wstring(viewedPly_);
+            detail += L"/";
+            detail += std::to_wstring(history_.size());
+        }
+        else
+        {
+            detail += L"live move ";
+            detail += std::to_wstring(history_.size());
+        }
+
+        const std::wstring opening = CurrentOpeningText();
+        if (!opening.empty())
+        {
+            detail += L"  |  ";
+            detail += opening;
+        }
+        if (!engineStatusText_.empty())
+        {
+            detail += L"  |  ";
+            detail += engineStatusText_;
+        }
+        if (detail.size() > 230)
+            detail = detail.substr(0, 227) + L"...";
+
+        const float titleW = std::min(360.0f, std::max(235.0f, size.width * 0.24f));
+        const D2D1_RECT_F mainRect = D2D1::RectF(strip.left + 14.0f, strip.top + 1.0f, strip.left + titleW, strip.bottom - 1.0f);
+        const D2D1_RECT_F detailRect = D2D1::RectF(strip.left + titleW + 8.0f, strip.top + 1.0f, strip.right - 12.0f, strip.bottom - 1.0f);
+        renderTarget_->DrawTextW(statusText_.c_str(), static_cast<UINT32>(statusText_.size()), mainFormat.Get(), mainRect, uiTextBrush_.Get());
+        renderTarget_->DrawTextW(detail.c_str(), static_cast<UINT32>(detail.size()), detailFormat.Get(), detailRect, mutedBrush.Get());
     }
 
     void DrawClockText()
@@ -8382,26 +9432,32 @@ private:
             return;
 
         ComPtr<IDWriteTextFormat> clockFormat;
+        ComPtr<ID2D1SolidColorBrush> clockBack;
         if (FAILED(dwriteFactory_->CreateTextFormat(
             L"Segoe UI",
             nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
             DWRITE_FONT_STRETCH_NORMAL,
-            17.0f,
+            13.0f,
             L"en-us",
-            clockFormat.GetAddressOf()
-        )))
+            clockFormat.GetAddressOf())))
         {
             return;
         }
-
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x101418, 0.86f), clockBack.GetAddressOf());
         clockFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         clockFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-        const float top = std::max(270.0f, boardTop_ - 28.0f);
-        const float bottom = std::max(top + 22.0f, boardTop_ - 4.0f);
-        D2D1_RECT_F rect = D2D1::RectF(boardLeft_, top, boardLeft_ + boardSize_, bottom);
+        const float width = 112.0f;
+        const D2D1_RECT_F rect = D2D1::RectF(
+            boardLeft_ + boardSize_ - width - 8.0f,
+            boardTop_ + 8.0f,
+            boardLeft_ + boardSize_ - 8.0f,
+            boardTop_ + 34.0f);
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 7.0f, 7.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, clockBack.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, evalFrameBrush_.Get(), 1.0f);
         renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), clockFormat.Get(), rect, uiTextBrush_.Get());
     }
 
@@ -8431,9 +9487,8 @@ private:
         }
     }
 
-    int DisplayedPieceCount(PieceColor color, PieceType type) const
+    static int PieceCountOnBoard(const Board& board, PieceColor color, PieceType type)
     {
-        const Board& board = DisplayBoardForDrawing();
         int count = 0;
         for (const auto& row : board)
         {
@@ -8446,128 +9501,135 @@ private:
         return count;
     }
 
+    static int CapturedPieceCountOnBoard(const Board& board, PieceColor color, PieceType type)
+    {
+        return std::max(0, StandardPieceCount(type) - PieceCountOnBoard(board, color, type));
+    }
+
+    static int CapturedMaterialValueOnBoard(const Board& board, PieceColor color)
+    {
+        int value = 0;
+        const PieceType types[] = {
+            PieceType::Queen, PieceType::Rook, PieceType::Bishop,
+            PieceType::Knight, PieceType::Pawn
+        };
+        for (PieceType type : types)
+            value += CapturedPieceCountOnBoard(board, color, type) * MaterialDisplayValue(type);
+        return value;
+    }
+
+    static int BoardMaterialScoreForColor(const Board& board, PieceColor color)
+    {
+        int score = 0;
+        for (const auto& row : board)
+        {
+            for (const Piece& piece : row)
+            {
+                if (piece.color == color)
+                    score += MaterialDisplayValue(piece.type);
+            }
+        }
+        return score;
+    }
+
+    static int BoardMaterialAdvantageForSide(const Board& board, PieceColor side)
+    {
+        if (side == PieceColor::None)
+            return 0;
+        return BoardMaterialScoreForColor(board, side) -
+            BoardMaterialScoreForColor(board, Opponent(side));
+    }
+
+    float MaterialRailHeight() const
+    {
+        return std::max(18.0f, std::min(24.0f, squareSize_ * 0.28f));
+    }
+
+    int DisplayedPieceCount(PieceColor color, PieceType type) const
+    {
+        return PieceCountOnBoard(DisplayBoardForDrawing(), color, type);
+    }
+
     int CapturedPieceCountForColor(PieceColor color, PieceType type) const
     {
-        return std::max(0, StandardPieceCount(type) - DisplayedPieceCount(color, type));
+        return CapturedPieceCountOnBoard(DisplayBoardForDrawing(), color, type);
     }
 
     int CapturedMaterialValueForColor(PieceColor color) const
     {
-        int value = 0;
-        const PieceType types[] = { PieceType::Queen, PieceType::Rook, PieceType::Bishop, PieceType::Knight, PieceType::Pawn };
-        for (PieceType type : types)
-            value += CapturedPieceCountForColor(color, type) * MaterialDisplayValue(type);
-        return value;
+        return CapturedMaterialValueOnBoard(DisplayBoardForDrawing(), color);
     }
 
-    void DrawCapturedMaterialRow(PieceColor capturedColor, float rowY, bool topRow, int materialAdvantage)
+    void DrawCapturedMaterialRow(PieceColor capturedColor, float rowY, int rowAdvantage)
     {
-        if (boardSize_ <= 0.0f)
+        if (boardSize_ <= 0.0f || capturedColor == PieceColor::None)
             return;
 
-        ComPtr<ID2D1SolidColorBrush> chipBrush;
-        ComPtr<ID2D1SolidColorBrush> chipOutlineBrush;
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.92f), chipBrush.GetAddressOf());
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x111111, 0.75f), chipOutlineBrush.GetAddressOf());
+        const float rowH = MaterialRailHeight();
+        const float right = boardLeft_ + boardSize_;
+        const float advantageReserve = rowAdvantage > 0
+            ? std::max(48.0f, rowH * 2.15f)
+            : 0.0f;
+        const float availableWidth = std::max(1.0f,
+            boardSize_ - advantageReserve - (advantageReserve > 0.0f ? 6.0f : 0.0f));
 
-        ComPtr<IDWriteTextFormat> countFormat;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Consolas",
-            nullptr,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            std::max(9.0f, squareSize_ * 0.13f),
-            L"en-us",
-            countFormat.GetAddressOf()
-        )))
+        const PieceType types[] = {
+            PieceType::Queen, PieceType::Rook, PieceType::Bishop,
+            PieceType::Knight, PieceType::Pawn
+        };
+        int capturedCount = 0;
+        for (PieceType type : types)
+            capturedCount += CapturedPieceCountForColor(capturedColor, type);
+
+        float iconSize = std::max(14.0f, rowH - 1.0f);
+        float advance = iconSize * 0.76f;
+        if (capturedCount > 0 && advance * capturedCount > availableWidth)
         {
-            return;
+            advance = std::max(8.0f, availableWidth / static_cast<float>(capturedCount));
+            iconSize = std::max(11.0f, std::min(iconSize, advance / 0.76f));
         }
 
-        countFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        countFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        countFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-        const float chipH = std::max(18.0f, std::min(24.0f, squareSize_ * 0.28f));
-        const float icon = chipH - 4.0f;
-        const float chipGap = 5.0f;
         float x = boardLeft_;
-        const float y = rowY;
-
-        const PieceType types[] = { PieceType::Queen, PieceType::Rook, PieceType::Bishop, PieceType::Knight, PieceType::Pawn };
-        bool drewAny = false;
         for (PieceType type : types)
         {
             const int count = CapturedPieceCountForColor(capturedColor, type);
-            if (count <= 0)
-                continue;
-
-            drewAny = true;
-            const bool showCount = count > 1;
-            const float chipW = icon + (showCount ? 24.0f : 8.0f);
-            const float reservedAdvW = topRow ? 0.0f : 72.0f;
-            if (x + chipW > boardLeft_ + boardSize_ - reservedAdvW)
-                break;
-
-            D2D1_RECT_F chipRect = D2D1::RectF(x, y, x + chipW, y + chipH);
-            D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(chipRect, 5.0f, 5.0f);
-            if (chipBrush.Get())
-                renderTarget_->FillRoundedRectangle(&rounded, chipBrush.Get());
-            if (chipOutlineBrush.Get())
-                renderTarget_->DrawRoundedRectangle(&rounded, chipOutlineBrush.Get(), 0.9f);
-
-            const Piece displayPiece{ type, capturedColor };
-            D2D1_RECT_F iconRect = D2D1::RectF(x + 2.0f, y + 2.0f, x + 2.0f + icon, y + 2.0f + icon);
-            if (ID2D1Bitmap* bitmap = PieceIconForPiece(displayPiece))
-                renderTarget_->DrawBitmap(bitmap, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-
-            if (showCount)
+            for (int i = 0; i < count; ++i)
             {
-                const std::wstring countText = L"x" + std::to_wstring(count);
-                D2D1_RECT_F countRect = D2D1::RectF(x + icon + 5.0f, y, x + chipW - 2.0f, y + chipH);
-                renderTarget_->DrawTextW(countText.c_str(), static_cast<UINT32>(countText.size()), countFormat.Get(), countRect, badgeTextDarkBrush_.Get());
+                if (x + iconSize > boardLeft_ + availableWidth + 1.0f)
+                    break;
+
+                const D2D1_RECT_F iconRect = D2D1::RectF(
+                    x,
+                    rowY + (rowH - iconSize) * 0.5f,
+                    x + iconSize,
+                    rowY + (rowH - iconSize) * 0.5f + iconSize);
+                if (ID2D1Bitmap* bitmap = PieceIconForPiece(Piece{ type, capturedColor }))
+                    renderTarget_->DrawBitmap(bitmap, iconRect, 0.96f,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                x += advance;
             }
-
-            x += chipW + chipGap;
         }
 
-        if (!drewAny)
+        // No label, no equality marker, and no pill. Only the side currently
+        // ahead receives a slightly larger bold white +N on its own oriented rail.
+        if (rowAdvantage > 0)
         {
-            D2D1_RECT_F emptyRect = D2D1::RectF(x, y, x + 76.0f, y + chipH);
-            D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(emptyRect, 5.0f, 5.0f);
-            if (chipBrush.Get())
-                renderTarget_->FillRoundedRectangle(&rounded, chipBrush.Get());
-            if (chipOutlineBrush.Get())
-                renderTarget_->DrawRoundedRectangle(&rounded, chipOutlineBrush.Get(), 0.9f);
-
-            const std::wstring none = topRow ? L"none lost" : L"none won";
-            renderTarget_->DrawTextW(none.c_str(), static_cast<UINT32>(none.size()), countFormat.Get(), emptyRect, badgeTextDarkBrush_.Get());
-            x += 82.0f;
-        }
-
-        // Only show the overall material advantage once. The top row already
-        // shows the opponent's captured material, so drawing the same "You +X"
-        // badge there made it look duplicated above the board.
-        if (!topRow)
-        {
-            std::wstring advText;
-            if (materialAdvantage > 0)
-                advText = L"You +" + std::to_wstring(materialAdvantage);
-            else if (materialAdvantage < 0)
-                advText = L"Opp +" + std::to_wstring(-materialAdvantage);
-            else
-                advText = L"Material =";
-
-            const float advW = 86.0f;
-            const float advLeft = std::min(boardLeft_ + boardSize_ - advW, std::max(x + 6.0f, boardLeft_ + boardSize_ - advW));
-            D2D1_RECT_F advRect = D2D1::RectF(advLeft, y, boardLeft_ + boardSize_, y + chipH);
-            D2D1_ROUNDED_RECT advRounded = D2D1::RoundedRect(advRect, 5.0f, 5.0f);
-            if (chipBrush.Get())
-                renderTarget_->FillRoundedRectangle(&advRounded, chipBrush.Get());
-            if (chipOutlineBrush.Get())
-                renderTarget_->DrawRoundedRectangle(&advRounded, chipOutlineBrush.Get(), 0.9f);
-            renderTarget_->DrawTextW(advText.c_str(), static_cast<UINT32>(advText.size()), countFormat.Get(), advRect, badgeTextDarkBrush_.Get());
+            ComPtr<IDWriteTextFormat> advantageFormat;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                std::max(16.0f, std::min(22.0f, rowH * 0.86f)), L"en-us",
+                advantageFormat.GetAddressOf())))
+            {
+                advantageFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                advantageFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                advantageFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                const std::wstring text = L"+" + std::to_wstring(rowAdvantage);
+                const D2D1_RECT_F textRect = D2D1::RectF(
+                    right - advantageReserve, rowY - 1.0f, right, rowY + rowH + 1.0f);
+                renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                    advantageFormat.Get(), textRect, uiTextBrush_.Get());
+            }
         }
     }
 
@@ -8576,24 +9638,27 @@ private:
         if (boardSize_ <= 0.0f)
             return;
 
-        const PieceColor us = playerColor_;
-        const PieceColor opponent = Opponent(us);
-        const int opponentCapturedFromUs = CapturedMaterialValueForColor(us);
-        const int ourCapturedFromOpponent = CapturedMaterialValueForColor(opponent);
-        const int materialAdvantage = ourCapturedFromOpponent - opponentCapturedFromUs;
-
-        const float chipH = std::max(18.0f, std::min(24.0f, squareSize_ * 0.28f));
-        const float topY = std::max(272.0f, boardTop_ - chipH - 5.0f);
+        // playerColor_ is the lower side of the oriented board. The upper rail
+        // therefore belongs to the opposite side, and the +N follows whichever
+        // side is actually ahead after every move.
+        const Board& board = DisplayBoardForDrawing();
+        const PieceColor bottomSide = playerColor_;
+        const PieceColor topSide = Opponent(bottomSide);
+        const int topAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, topSide));
+        const int bottomAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, bottomSide));
+        const float rowH = MaterialRailHeight();
+        const float topY = std::max(statusStripBottom_ + 10.0f, boardTop_ - rowH - 7.0f);
         const float bottomY = boardTop_ + boardSize_ + 5.0f;
 
-        DrawCapturedMaterialRow(us, topY, true, materialAdvantage);
-        DrawCapturedMaterialRow(opponent, bottomY, false, materialAdvantage);
+        // Each side's rail shows the opposing pieces that side has captured.
+        DrawCapturedMaterialRow(bottomSide, topY, topAdvantage);
+        DrawCapturedMaterialRow(topSide, bottomY, bottomAdvantage);
     }
 
     void DrawEvalBar()
     {
-        D2D1_RECT_F bar = D2D1::RectF(evalBarLeft_, evalBarTop_, evalBarLeft_ + evalBarWidth_, evalBarTop_ + evalBarHeight_);
-        renderTarget_->FillRectangle(bar, evalBlackBrush_.Get());
+        const D2D1_RECT_F bar = D2D1::RectF(
+            evalBarLeft_, evalBarTop_, evalBarLeft_ + evalBarWidth_, evalBarTop_ + evalBarHeight_);
 
         bool displayEvalValid = evalValid_;
         int displayWhiteCp = evalWhiteCp_;
@@ -8608,7 +9673,6 @@ private:
             displayHasMate = false;
             displayWhiteMate = 0;
             displayEvalText.clear();
-
             if (viewedPly_ > 0 && viewedPly_ <= static_cast<int>(history_.size()))
             {
                 const MoveRecord& record = history_[static_cast<size_t>(viewedPly_ - 1)];
@@ -8622,82 +9686,80 @@ private:
                     if (record.evalDepth > 0)
                     {
                         const int shownDepth = FocusedRunningTargetDepthForRecord(viewedPly_ - 1, record);
-                        displayEvalText += L" d";
-                        displayEvalText += std::to_wstring(shownDepth > 0 ? shownDepth : record.evalDepth);
+                        displayEvalText += L" d" + std::to_wstring(shownDepth > 0 ? shownDepth : record.evalDepth);
                     }
                 }
             }
         }
 
+        if (displayEvalValid && displayHasMate)
+        {
+            std::wstring depthSuffix;
+            const size_t depthPos = displayEvalText.find(L" d");
+            if (depthPos != std::wstring::npos)
+                depthSuffix = displayEvalText.substr(depthPos);
+            displayEvalText = FormatMateEvaluationText(displayWhiteMate, displayWhiteCp) + depthSuffix;
+        }
+
+        ComPtr<ID2D1SolidColorBrush> frameBrush;
+        ComPtr<ID2D1SolidColorBrush> topTextBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x101418, 1.0f), frameBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xC8D0D6, 1.0f), topTextBrush.GetAddressOf());
+
+        const D2D1_ROUNDED_RECT outer = D2D1::RoundedRect(bar, 7.0f, 7.0f);
+        renderTarget_->FillRoundedRectangle(&outer, frameBrush.Get());
+
         float whiteFraction = 0.5f;
         if (displayEvalValid)
         {
-            const int cp = displayHasMate ? (displayWhiteMate >= 0 ? 6000 : -6000) : ClampInt(displayWhiteCp, -3000, 3000);
+            const int cp = displayHasMate
+                ? MateScoreCpForDisplay(true, displayWhiteMate, displayWhiteCp, 6000)
+                : ClampInt(displayWhiteCp, -3000, 3000);
             whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
             whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
         }
 
-        const float whiteHeight = evalBarHeight_ * whiteFraction;
-        D2D1_RECT_F whiteRect = D2D1::RectF(bar.left, bar.bottom - whiteHeight, bar.right, bar.bottom);
-        renderTarget_->FillRectangle(whiteRect, evalWhiteBrush_.Get());
-        renderTarget_->DrawRectangle(bar, outlineBrush_.Get(), 1.0f);
+        const D2D1_RECT_F inner = D2D1::RectF(bar.left + 3.0f, bar.top + 3.0f, bar.right - 3.0f, bar.bottom - 3.0f);
+        renderTarget_->FillRectangle(inner, evalBlackBrush_.Get());
+        const float whiteHeight = (inner.bottom - inner.top) * whiteFraction;
+        renderTarget_->FillRectangle(D2D1::RectF(inner.left, inner.bottom - whiteHeight, inner.right, inner.bottom), evalWhiteBrush_.Get());
+        renderTarget_->DrawRoundedRectangle(&outer, evalFrameBrush_.Get(), 1.0f);
 
-        ComPtr<IDWriteTextFormat> small;
+        ComPtr<IDWriteTextFormat> scaleFormat;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI",
-            nullptr,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.0f,
-            L"en-us",
-            small.GetAddressOf()
-        )))
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 9.0f, L"en-us", scaleFormat.GetAddressOf())))
         {
-            small->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            small->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            D2D1_RECT_F topLabel = D2D1::RectF(bar.left - 14.0f, bar.top - 20.0f, bar.right + 14.0f, bar.top - 2.0f);
-            D2D1_RECT_F bottomLabel = D2D1::RectF(bar.left - 14.0f, bar.bottom + 2.0f, bar.right + 14.0f, bar.bottom + 20.0f);
-            renderTarget_->DrawTextW(L"B", 1, small.Get(), topLabel, uiTextBrush_.Get());
-            renderTarget_->DrawTextW(L"W", 1, small.Get(), bottomLabel, uiTextBrush_.Get());
+            scaleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            scaleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(L"+4.8", 4, scaleFormat.Get(),
+                D2D1::RectF(bar.left - 8.0f, bar.top - 18.0f, bar.right + 8.0f, bar.top - 1.0f), topTextBrush.Get());
+            renderTarget_->DrawTextW(L"-4.8", 4, scaleFormat.Get(),
+                D2D1::RectF(bar.left - 8.0f, bar.bottom + 1.0f, bar.right + 8.0f, bar.bottom + 18.0f), topTextBrush.Get());
         }
 
         if (!displayEvalText.empty())
         {
             ComPtr<IDWriteTextFormat> evalFormat;
             if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
-                L"Segoe UI",
-                nullptr,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                12.0f,
-                L"en-us",
-                evalFormat.GetAddressOf()
-            )))
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 10.5f, L"en-us", evalFormat.GetAddressOf())))
             {
                 evalFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
                 evalFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                evalFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
                 const float centerY = bar.top + evalBarHeight_ * 0.5f;
-                D2D1_RECT_F labelRect = D2D1::RectF(
-                    bar.left - 48.0f,
-                    centerY - 16.0f,
-                    bar.right + 48.0f,
-                    centerY + 16.0f
-                );
-
-                D2D1_ROUNDED_RECT labelBack = D2D1::RoundedRect(labelRect, 6.0f, 6.0f);
-                renderTarget_->FillRoundedRectangle(&labelBack, evalLabelBackgroundBrush_.Get());
-                renderTarget_->DrawRoundedRectangle(&labelBack, outlineBrush_.Get(), 1.0f);
-
-                renderTarget_->DrawTextW(
-                    displayEvalText.c_str(),
-                    static_cast<UINT32>(displayEvalText.size()),
-                    evalFormat.Get(),
-                    labelRect,
-                    evalLabelTextBrush_.Get()
-                );
+                const D2D1_RECT_F labelRect = D2D1::RectF(
+                    bar.left - 39.0f,
+                    centerY - 14.0f,
+                    bar.right + 5.0f,
+                    centerY + 14.0f);
+                const D2D1_ROUNDED_RECT label = D2D1::RoundedRect(labelRect, 6.0f, 6.0f);
+                renderTarget_->FillRoundedRectangle(&label, evalLabelBackgroundBrush_.Get());
+                renderTarget_->DrawRoundedRectangle(&label, evalFrameBrush_.Get(), 1.0f);
+                renderTarget_->DrawTextW(displayEvalText.c_str(), static_cast<UINT32>(displayEvalText.size()),
+                    evalFormat.Get(), labelRect, evalLabelTextBrush_.Get());
             }
         }
     }
@@ -8757,8 +9819,8 @@ private:
 
         ComPtr<ID2D1SolidColorBrush> whyFillBrush;
         ComPtr<ID2D1SolidColorBrush> whyTextBrush;
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 0.96f), whyFillBrush.GetAddressOf());
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x111111, 0.96f), whyTextBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x183234, 0.98f), whyFillBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xEAF7F6, 0.98f), whyTextBrush.GetAddressOf());
 
         const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(panel, 7.0f, 7.0f);
         renderTarget_->FillRoundedRectangle(&rounded, whyFillBrush.Get());
@@ -8779,7 +9841,7 @@ private:
 
         ComPtr<IDWriteTextFormat> whyFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Consolas",
+            L"Segoe UI",
             nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
@@ -8885,7 +9947,9 @@ private:
 
         std::vector<std::wstring> lines;
         std::vector<std::string> pvs;
-        std::wstring title = variationActive_ ? L"What-if line - click moves to branch" : L"Lines - click a move to view that position";
+        std::wstring title = variationActive_
+            ? L"What-if principal variation — click a move to walk the branch"
+            : L"Principal variations — click a move to walk the line";
 
         if (IsViewingHistory())
         {
@@ -8899,7 +9963,7 @@ private:
             lines = record.topLineTexts;
             pvs = record.topLinePvs;
             std::wostringstream titleOut;
-            titleOut << L"Saved lines before move " << viewedPly_;
+            titleOut << L"Saved principal variations before ply " << viewedPly_;
             if (record.topLinesDepth > 0)
             {
                 const int shownDepth = FocusedRunningTargetDepthForRecord(viewedPly_ - 1, record);
@@ -8924,12 +9988,19 @@ private:
             analysisLinesPanelTop_ + analysisLinesPanelHeight_
         );
 
-        renderTarget_->FillRectangle(panel, debugPanelBrush_.Get());
-        renderTarget_->DrawRectangle(panel, outlineBrush_.Get(), 1.0f);
+        ComPtr<ID2D1SolidColorBrush> panelBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        ComPtr<ID2D1SolidColorBrush> rowBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x111519, 0.98f), panelBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x343B41, 1.0f), borderBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x1B2025, 0.82f), rowBrush.GetAddressOf());
+        const D2D1_ROUNDED_RECT panelRounded = D2D1::RoundedRect(panel, 10.0f, 10.0f);
+        renderTarget_->FillRoundedRectangle(&panelRounded, panelBrush.Get());
+        renderTarget_->DrawRoundedRectangle(&panelRounded, borderBrush.Get(), 1.0f);
 
         ComPtr<IDWriteTextFormat> titleFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Consolas",
+            L"Segoe UI",
             nullptr,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             DWRITE_FONT_STYLE_NORMAL,
@@ -8970,7 +10041,6 @@ private:
         const float lineHeight = 19.0f;
         const int maxVisible = std::max(1, static_cast<int>((panel.bottom - panel.top - 32.0f) / lineHeight));
         const int drawCount = std::min(requestedLines, maxVisible);
-        const float charW = 6.7f;
 
         for (int i = 0; i < drawCount; ++i)
         {
@@ -8991,8 +10061,14 @@ private:
                 line = line.substr(0, 167) + L"...";
 
             const float y = panel.top + 29.0f + static_cast<float>(i) * lineHeight;
-            D2D1_RECT_F lineRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 18.0f);
-            renderTarget_->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), lineFormat.Get(), lineRect, debugTextBrush_.Get());
+            D2D1_RECT_F lineRect = D2D1::RectF(panel.left + 8.0f, y - 1.0f, panel.right - 8.0f, y + 18.0f);
+            if ((i & 1) != 0)
+            {
+                const D2D1_ROUNDED_RECT lineRounded = D2D1::RoundedRect(lineRect, 4.0f, 4.0f);
+                renderTarget_->FillRoundedRectangle(&lineRounded, rowBrush.Get());
+            }
+            D2D1_RECT_F textRect = D2D1::RectF(lineRect.left + 3.0f, y, lineRect.right - 3.0f, y + 18.0f);
+            renderTarget_->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), lineFormat.Get(), textRect, debugTextBrush_.Get());
 
             if (pv.empty())
                 continue;
@@ -9344,83 +10420,594 @@ private:
         }
         else
         {
-            const std::wstring waiting = L"Accuracy/Elo: run full move evaluation";
+            const std::wstring waiting = L"Accuracy/Elo: enable Indepth analysis";
             D2D1_RECT_F waitRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
             renderTarget_->DrawTextW(waiting.c_str(), static_cast<UINT32>(waiting.size()), lineFormat.Get(), waitRect, debugTextBrush_.Get());
             y += 21.0f;
         }
     }
 
-    void DrawDebugLog()
+    int DashboardActivePly() const
     {
-        D2D1_RECT_F panel = D2D1::RectF(logPanelLeft_, logPanelTop_, logPanelLeft_ + logPanelWidth_, logPanelTop_ + logPanelHeight_);
-        renderTarget_->FillRectangle(panel, debugPanelBrush_.Get());
-        renderTarget_->DrawRectangle(panel, outlineBrush_.Get(), 1.0f);
+        if (variationActive_ && variationReturnWasHistory_)
+            return ClampInt(variationReturnViewedPly_, 0, static_cast<int>(history_.size()));
+        if (IsViewingHistory())
+            return ClampInt(viewedPly_, 0, static_cast<int>(history_.size()));
+        return static_cast<int>(history_.size());
+    }
+
+    std::wstring DashboardEvaluationText() const
+    {
+        if (IsViewingHistory())
+        {
+            if (viewedPly_ <= 0)
+                return L"0.00";
+            if (viewedPly_ <= static_cast<int>(history_.size()))
+            {
+                const MoveRecord& record = history_[static_cast<size_t>(viewedPly_ - 1)];
+                if (record.hasEval)
+                {
+                    if (record.evalHasMate)
+                        return FormatMateEvaluationText(record.evalWhiteMate, record.evalWhiteCp);
+
+                    std::wstring text = record.evalText;
+                    if (text.empty())
+                    {
+                        wchar_t buffer[32]{};
+                        swprintf_s(buffer, L"%+.2f", static_cast<double>(record.evalWhiteCp) / 100.0);
+                        text = buffer;
+                    }
+                    return text;
+                }
+                return L"--";
+            }
+        }
+        if (evalValid_ && evalHasMate_)
+            return FormatMateEvaluationText(evalWhiteMate_, evalWhiteCp_);
+        return evalText_.empty() ? L"0.00" : evalText_;
+    }
+
+    static D2D1_COLOR_F DashboardQualityColor(MoveQualityKind kind)
+    {
+        switch (kind)
+        {
+        case MoveQualityKind::Brilliant: return D2D1::ColorF(0x35C2B5, 1.0f);
+        case MoveQualityKind::Great: return D2D1::ColorF(0x5C9DED, 1.0f);
+        case MoveQualityKind::Best: return D2D1::ColorF(0x55B855, 1.0f);
+        case MoveQualityKind::Excellent: return D2D1::ColorF(0x7ABF45, 1.0f);
+        case MoveQualityKind::Good: return D2D1::ColorF(0xA4B94A, 1.0f);
+        case MoveQualityKind::ByTheBook: return D2D1::ColorF(0xB79B75, 1.0f);
+        case MoveQualityKind::Inaccuracy: return D2D1::ColorF(0xF1C232, 1.0f);
+        case MoveQualityKind::Mistake: return D2D1::ColorF(0xE69138, 1.0f);
+        case MoveQualityKind::Blunder: return D2D1::ColorF(0xE04B4B, 1.0f);
+        case MoveQualityKind::AnalysisUnavailable: return D2D1::ColorF(0x858B91, 1.0f);
+        default: return D2D1::ColorF(0xA8B1B8, 1.0f);
+        }
+    }
+
+    void DrawDashboardEvaluationGraph(
+        const D2D1_RECT_F& card,
+        IDWriteTextFormat* titleFormat,
+        IDWriteTextFormat* smallFormat,
+        ID2D1SolidColorBrush* cardBrush,
+        ID2D1SolidColorBrush* borderBrush,
+        ID2D1SolidColorBrush* mutedBrush,
+        ID2D1SolidColorBrush* accentBrush)
+    {
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(card, 10.0f, 10.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, cardBrush);
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush, 1.0f);
+
+        const std::wstring title = L"Evaluation graph";
+        const std::wstring value = DashboardEvaluationText();
+        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+            D2D1::RectF(card.left + 12.0f, card.top + 7.0f, card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
+
+        ComPtr<IDWriteTextFormat> valueFormat;
+        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"en-us", valueFormat.GetAddressOf())))
+        {
+            valueFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            valueFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            renderTarget_->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), valueFormat.Get(),
+                D2D1::RectF(card.right - 104.0f, card.top + 4.0f, card.right - 12.0f, card.top + 31.0f), accentBrush);
+        }
+
+        const D2D1_RECT_F graph = D2D1::RectF(card.left + 38.0f, card.top + 36.0f, card.right - 12.0f, card.bottom - 13.0f);
+        if (graph.right <= graph.left || graph.bottom <= graph.top)
+            return;
+
+        ComPtr<ID2D1SolidColorBrush> gridBrush;
+        ComPtr<ID2D1SolidColorBrush> lineBrush;
+        ComPtr<ID2D1SolidColorBrush> pointBrush;
+        ComPtr<ID2D1SolidColorBrush> cursorBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x394047, 0.72f), gridBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xECF0F1, 0.94f), lineBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x55B855, 1.0f), pointBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 0.82f), cursorBrush.GetAddressOf());
+
+        const float centerY = (graph.top + graph.bottom) * 0.5f;
+        renderTarget_->DrawLine(D2D1::Point2F(graph.left, centerY), D2D1::Point2F(graph.right, centerY), gridBrush.Get(), 1.2f);
+        renderTarget_->DrawLine(D2D1::Point2F(graph.left, graph.top + (graph.bottom - graph.top) * 0.25f),
+            D2D1::Point2F(graph.right, graph.top + (graph.bottom - graph.top) * 0.25f), gridBrush.Get(), 0.7f);
+        renderTarget_->DrawLine(D2D1::Point2F(graph.left, graph.top + (graph.bottom - graph.top) * 0.75f),
+            D2D1::Point2F(graph.right, graph.top + (graph.bottom - graph.top) * 0.75f), gridBrush.Get(), 0.7f);
+
+        const std::wstring plus = L"+8";
+        const std::wstring zero = L"0";
+        const std::wstring minus = L"-8";
+        renderTarget_->DrawTextW(plus.c_str(), 2, smallFormat,
+            D2D1::RectF(card.left + 8.0f, graph.top - 5.0f, graph.left - 4.0f, graph.top + 14.0f), mutedBrush);
+        renderTarget_->DrawTextW(zero.c_str(), 1, smallFormat,
+            D2D1::RectF(card.left + 8.0f, centerY - 9.0f, graph.left - 4.0f, centerY + 10.0f), mutedBrush);
+        renderTarget_->DrawTextW(minus.c_str(), 2, smallFormat,
+            D2D1::RectF(card.left + 8.0f, graph.bottom - 14.0f, graph.left - 4.0f, graph.bottom + 5.0f), mutedBrush);
+
+        const int pointCount = std::max(2, static_cast<int>(history_.size()) + 1);
+        std::vector<D2D1_POINT_2F> points;
+        points.reserve(static_cast<size_t>(pointCount));
+        int carriedCp = 0;
+        for (int i = 0; i < pointCount; ++i)
+        {
+            MoveQualityKind kind = MoveQualityKind::None;
+            if (i > 0 && i <= static_cast<int>(history_.size()))
+            {
+                const MoveRecord& record = history_[static_cast<size_t>(i - 1)];
+                if (record.hasEval)
+                {
+                    if (record.evalHasMate)
+                        carriedCp = MateScoreCpForDisplay(true, record.evalWhiteMate, record.evalWhiteCp, 1600);
+                    else
+                        carriedCp = record.evalWhiteCp;
+                }
+                kind = record.qualityKind;
+            }
+
+            const float t = pointCount <= 1 ? 0.0f : static_cast<float>(i) / static_cast<float>(pointCount - 1);
+            const float x = graph.left + (graph.right - graph.left) * t;
+            const double normalized = std::tanh(static_cast<double>(ClampInt(carriedCp, -2000, 2000)) / 500.0);
+            const float y = centerY - static_cast<float>(normalized) * (graph.bottom - graph.top) * 0.44f;
+            points.push_back(D2D1::Point2F(x, y));
+
+            if (i > 0)
+            {
+                pointBrush->SetColor(DashboardQualityColor(kind));
+                renderTarget_->FillEllipse(D2D1::Ellipse(points.back(), 3.5f, 3.5f), pointBrush.Get());
+            }
+        }
+
+        for (size_t i = 1; i < points.size(); ++i)
+            renderTarget_->DrawLine(points[i - 1], points[i], lineBrush.Get(), 1.7f);
+
+        const int activePly = ClampInt(DashboardActivePly(), 0, std::max(0, pointCount - 1));
+        const float cursorT = pointCount <= 1 ? 0.0f : static_cast<float>(activePly) / static_cast<float>(pointCount - 1);
+        const float cursorX = graph.left + (graph.right - graph.left) * cursorT;
+        renderTarget_->DrawLine(D2D1::Point2F(cursorX, graph.top), D2D1::Point2F(cursorX, graph.bottom), cursorBrush.Get(), 1.8f);
+        if (activePly >= 0 && activePly < static_cast<int>(points.size()))
+            renderTarget_->DrawEllipse(D2D1::Ellipse(points[static_cast<size_t>(activePly)], 5.5f, 5.5f), accentBrush, 2.0f);
+    }
+
+    void DrawDashboardQualityCard(
+        const D2D1_RECT_F& card,
+        IDWriteTextFormat* titleFormat,
+        IDWriteTextFormat* rowFormat,
+        IDWriteTextFormat* smallFormat,
+        ID2D1SolidColorBrush* cardBrush,
+        ID2D1SolidColorBrush* borderBrush,
+        ID2D1SolidColorBrush* mutedBrush)
+    {
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(card, 10.0f, 10.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, cardBrush);
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush, 1.0f);
+
+        const std::wstring title = L"Move quality & accuracy";
+        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+            D2D1::RectF(card.left + 12.0f, card.top + 7.0f, card.right - 68.0f, card.top + 32.0f), uiTextBrush_.Get());
+
+        ComPtr<IDWriteTextFormat> arrowFormat;
+        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI Symbol", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-us", arrowFormat.GetAddressOf())))
+        {
+            arrowFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            arrowFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        const D2D1_RECT_F backRect = D2D1::RectF(card.right - 62.0f, card.top + 6.0f, card.right - 36.0f, card.top + 31.0f);
+        const D2D1_RECT_F nextRect = D2D1::RectF(card.right - 32.0f, card.top + 6.0f, card.right - 6.0f, card.top + 31.0f);
+        const D2D1_ROUNDED_RECT backRounded = D2D1::RoundedRect(backRect, 5.0f, 5.0f);
+        const D2D1_ROUNDED_RECT nextRounded = D2D1::RoundedRect(nextRect, 5.0f, 5.0f);
+        renderTarget_->FillRoundedRectangle(&backRounded, borderBrush);
+        renderTarget_->FillRoundedRectangle(&nextRounded, borderBrush);
+        const wchar_t* backText = L"<";
+        const wchar_t* nextText = L">";
+        renderTarget_->DrawTextW(backText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, backRect, uiTextBrush_.Get());
+        renderTarget_->DrawTextW(nextText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, nextRect, uiTextBrush_.Get());
+        qualityNavHits_.push_back(QualityNavHit{ backRect, selectedMoveQualityKind_, -1 });
+        qualityNavHits_.push_back(QualityNavHit{ nextRect, selectedMoveQualityKind_, 1 });
+
+        struct QualityRow
+        {
+            MoveQualityKind kind;
+            const wchar_t* label;
+        };
+        static const QualityRow rows[] = {
+            { MoveQualityKind::Brilliant, L"Brilliant" },
+            { MoveQualityKind::Great, L"Perfect" },
+            { MoveQualityKind::Best, L"Best" },
+            { MoveQualityKind::Excellent, L"Excellent" },
+            { MoveQualityKind::Good, L"Okay" },
+            { MoveQualityKind::ByTheBook, L"Opening" },
+            { MoveQualityKind::Inaccuracy, L"Inaccuracy" },
+            { MoveQualityKind::Mistake, L"Mistake" },
+            { MoveQualityKind::Blunder, L"Blunder" }
+        };
+
+        const float rowsTop = card.top + 36.0f;
+        const float available = std::max(1.0f, card.bottom - rowsTop - 50.0f);
+        const float rowH = std::max(17.0f, std::min(28.0f, available / static_cast<float>(_countof(rows))));
+
+        ComPtr<ID2D1SolidColorBrush> selectedBrush;
+        ComPtr<ID2D1SolidColorBrush> rowHoverBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x2A4749, 0.82f), selectedBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x252B30, 0.88f), rowHoverBrush.GetAddressOf());
+
+        for (int i = 0; i < static_cast<int>(_countof(rows)); ++i)
+        {
+            const QualityRow& item = rows[i];
+            const float top = rowsTop + static_cast<float>(i) * rowH;
+            const D2D1_RECT_F rowRect = D2D1::RectF(card.left + 7.0f, top, card.right - 7.0f, top + rowH - 1.0f);
+            if (selectedMoveQualityKind_ == item.kind)
+            {
+                const D2D1_ROUNDED_RECT selectedRow = D2D1::RoundedRect(rowRect, 5.0f, 5.0f);
+                renderTarget_->FillRoundedRectangle(&selectedRow, selectedBrush.Get());
+            }
+            else if ((i & 1) != 0)
+            {
+                const D2D1_ROUNDED_RECT alternateRow = D2D1::RoundedRect(rowRect, 4.0f, 4.0f);
+                renderTarget_->FillRoundedRectangle(&alternateRow, rowHoverBrush.Get());
+            }
+
+            const float iconSize = std::max(14.0f, std::min(20.0f, rowH - 4.0f));
+            const D2D1_RECT_F iconRect = D2D1::RectF(rowRect.left + 5.0f, rowRect.top + (rowH - iconSize) * 0.5f,
+                rowRect.left + 5.0f + iconSize, rowRect.top + (rowH - iconSize) * 0.5f + iconSize);
+            if (ID2D1Bitmap* icon = QualityIconForMoveQuality(item.kind, false))
+                renderTarget_->DrawBitmap(icon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+
+            renderTarget_->DrawTextW(item.label, static_cast<UINT32>(wcslen(item.label)), rowFormat,
+                D2D1::RectF(iconRect.right + 7.0f, rowRect.top, rowRect.right - 68.0f, rowRect.bottom), uiTextBrush_.Get());
+
+            const int index = QualityStatsIndex(item.kind);
+            const int whiteCount = index >= 0 ? whiteQualityCounts_[index] : 0;
+            const int blackCount = index >= 0 ? blackQualityCounts_[index] : 0;
+            const std::wstring countText = std::to_wstring(whiteCount) + L" / " + std::to_wstring(blackCount);
+
+            ComPtr<IDWriteTextFormat> countFormat;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-us", countFormat.GetAddressOf())))
+            {
+                countFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+                countFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                renderTarget_->DrawTextW(countText.c_str(), static_cast<UINT32>(countText.size()), countFormat.Get(),
+                    D2D1::RectF(rowRect.right - 74.0f, rowRect.top, rowRect.right - 5.0f, rowRect.bottom), mutedBrush);
+            }
+
+            qualityStatHits_.push_back(QualityStatHit{ rowRect, item.kind, PieceColor::None });
+        }
+
+        const float footerTop = card.bottom - 43.0f;
+        if (gameAccuracyReady_ || HasAnyAccuracyLossData())
+        {
+            wchar_t accuracyBuffer[160]{};
+            swprintf_s(accuracyBuffer, L"Accuracy   White %.1f%%   Black %.1f%%", whiteAccuracyPercent_, blackAccuracyPercent_);
+            const std::wstring accuracyLine = accuracyBuffer;
+            renderTarget_->DrawTextW(accuracyLine.c_str(), static_cast<UINT32>(accuracyLine.size()), smallFormat,
+                D2D1::RectF(card.left + 12.0f, footerTop, card.right - 12.0f, footerTop + 18.0f), uiTextBrush_.Get());
+
+            const std::wstring eloLine = L"Estimated Elo   W " + std::to_wstring(whiteEstimatedElo_)
+                + L"   B " + std::to_wstring(blackEstimatedElo_) + L"   •   Chesskit win-chance model";
+            renderTarget_->DrawTextW(eloLine.c_str(), static_cast<UINT32>(eloLine.size()), smallFormat,
+                D2D1::RectF(card.left + 12.0f, footerTop + 17.0f, card.right - 12.0f, card.bottom - 5.0f), mutedBrush);
+        }
+        else
+        {
+            const std::wstring footer = L"Accuracy appears as Indepth analysis evaluates moves";
+            renderTarget_->DrawTextW(footer.c_str(), static_cast<UINT32>(footer.size()), smallFormat,
+                D2D1::RectF(card.left + 12.0f, footerTop + 8.0f, card.right - 12.0f, card.bottom - 5.0f), mutedBrush);
+        }
+    }
+
+    std::wstring DashboardMoveAnalysisMetadata() const
+    {
+        std::wstring engineName = pgnAnalysisEngineName_;
+        int depth = pgnDepthPassDepth_;
+        int target = pgnDepthPassTarget_ > 0 ? pgnDepthPassTarget_ : 60;
+        int moveDone = pgnDepthPassDone_;
+        int moveTotal = pgnDepthPassTotal_;
+
+        const int activePly = DashboardActivePly();
+        if (!pgnDepthPassActive_ && activePly > 0 && activePly <= static_cast<int>(history_.size()))
+        {
+            const MoveRecord& record = history_[static_cast<size_t>(activePly - 1)];
+            if (!record.analysisEngineName.empty())
+                engineName = record.analysisEngineName;
+            depth = record.evalDepth;
+            target = record.analysisTargetDepth > 0 ? record.analysisTargetDepth : 60;
+            moveDone = activePly;
+            moveTotal = static_cast<int>(history_.size());
+        }
+        else if (!pgnDepthPassActive_)
+        {
+            moveDone = activePly;
+            moveTotal = static_cast<int>(history_.size());
+        }
+
+        if (engineName.empty())
+            engineName = SelectedAnalysisEngineDisplayName();
+        if (engineName.empty())
+            engineName = L"Analysis engine";
+
+        std::wostringstream out;
+        out << engineName << L"  •  depth ";
+        if (depth > 0)
+            out << depth;
+        else
+            out << L"--";
+        out << L"/" << std::max(1, target);
+        if (moveTotal > 0)
+            out << L"  •  moves " << ClampInt(moveDone, 0, moveTotal) << L"/" << moveTotal;
+        return out.str();
+    }
+
+    ComPtr<IDWriteTextFormat> CreateFittedDashboardTextFormat(
+        const std::wstring& text,
+        float maxWidth,
+        float maxHeight,
+        float maximumSize,
+        float minimumSize,
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL) const
+    {
+        ComPtr<IDWriteTextFormat> chosen;
+        if (!dwriteFactory_)
+            return chosen;
+
+        maximumSize = std::max(minimumSize, maximumSize);
+        for (float size = maximumSize; size >= minimumSize; size -= 0.5f)
+        {
+            ComPtr<IDWriteTextFormat> candidate;
+            if (FAILED(dwriteFactory_->CreateTextFormat(
+                L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", candidate.GetAddressOf())))
+            {
+                continue;
+            }
+            candidate->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            candidate->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
+            ComPtr<IDWriteTextLayout> layout;
+            if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), candidate.Get(),
+                std::max(1.0f, maxWidth), std::max(1.0f, maxHeight), layout.GetAddressOf())))
+            {
+                DWRITE_TEXT_METRICS metrics{};
+                if (SUCCEEDED(layout->GetMetrics(&metrics)) &&
+                    metrics.widthIncludingTrailingWhitespace <= maxWidth + 0.5f &&
+                    metrics.height <= maxHeight + 0.5f)
+                {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            chosen = candidate;
+        }
+        return chosen;
+    }
+
+    void DrawDashboardMoveListCard(
+        const D2D1_RECT_F& card,
+        IDWriteTextFormat* titleFormat,
+        IDWriteTextFormat* rowFormat,
+        IDWriteTextFormat* smallFormat,
+        ID2D1SolidColorBrush* cardBrush,
+        ID2D1SolidColorBrush* borderBrush,
+        ID2D1SolidColorBrush* mutedBrush,
+        ID2D1SolidColorBrush* accentBrush)
+    {
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(card, 10.0f, 10.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, cardBrush);
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush, 1.0f);
+
+        const std::wstring title = L"Moves";
+        const float titleRight = std::min(card.right - 12.0f, card.left + 71.0f);
+        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+            D2D1::RectF(card.left + 12.0f, card.top + 7.0f, titleRight, card.top + 32.0f), uiTextBrush_.Get());
+
+        const int activePly = DashboardActivePly();
+        const std::wstring metadata = DashboardMoveAnalysisMetadata();
+        const D2D1_RECT_F metadataRect = D2D1::RectF(
+            titleRight + 4.0f, card.top + 6.0f, card.right - 12.0f, card.top + 31.0f);
+        ComPtr<IDWriteTextFormat> metadataFormat = CreateFittedDashboardTextFormat(
+            metadata, metadataRect.right - metadataRect.left, metadataRect.bottom - metadataRect.top, 10.5f, 6.5f);
+        if (metadataFormat)
+        {
+            metadataFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            renderTarget_->DrawTextW(metadata.c_str(), static_cast<UINT32>(metadata.size()), metadataFormat.Get(),
+                metadataRect, mutedBrush);
+        }
+
+        if (history_.empty())
+        {
+            const std::wstring empty = L"Moves and quality markers appear here as the game is played or a PGN is loaded.";
+            ComPtr<IDWriteTextFormat> wrapFormat;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", wrapFormat.GetAddressOf())))
+            {
+                wrapFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                renderTarget_->DrawTextW(empty.c_str(), static_cast<UINT32>(empty.size()), wrapFormat.Get(),
+                    D2D1::RectF(card.left + 12.0f, card.top + 42.0f, card.right - 12.0f, card.bottom - 12.0f), mutedBrush);
+            }
+            return;
+        }
+
+        const float headerBottom = card.top + 36.0f;
+        const float listHeight = std::max(1.0f, card.bottom - headerBottom - 8.0f);
+        const float rowH = 30.0f;
+        const int maxRows = std::max(1, static_cast<int>(listHeight / rowH));
+        const int fullMoveCount = (static_cast<int>(history_.size()) + 1) / 2;
+        const int activeFullMove = activePly <= 0 ? 1 : (activePly + 1) / 2;
+        int startMove = std::max(1, activeFullMove - maxRows / 2);
+        startMove = std::min(startMove, std::max(1, fullMoveCount - maxRows + 1));
+        const int endMove = std::min(fullMoveCount, startMove + maxRows - 1);
+
+        const float numberW = 36.0f;
+        const float columnGap = 5.0f;
+        const float contentW = card.right - card.left - 18.0f - numberW;
+        const float moveW = (contentW - columnGap) * 0.5f;
+        const float whiteLeft = card.left + 8.0f + numberW;
+        const float blackLeft = whiteLeft + moveW + columnGap;
+
+        ComPtr<ID2D1SolidColorBrush> alternateBrush;
+        ComPtr<ID2D1SolidColorBrush> activeBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x242A2F, 0.86f), alternateBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x305A5C, 0.94f), activeBrush.GetAddressOf());
+
+        for (int moveNumber = startMove; moveNumber <= endMove; ++moveNumber)
+        {
+            const int row = moveNumber - startMove;
+            const float top = headerBottom + static_cast<float>(row) * rowH;
+            const D2D1_RECT_F rowRect = D2D1::RectF(card.left + 7.0f, top, card.right - 7.0f, top + rowH - 2.0f);
+            if ((moveNumber & 1) == 0)
+            {
+                const D2D1_ROUNDED_RECT alternateRow = D2D1::RoundedRect(rowRect, 4.0f, 4.0f);
+                renderTarget_->FillRoundedRectangle(&alternateRow, alternateBrush.Get());
+            }
+
+            const std::wstring number = std::to_wstring(moveNumber) + L".";
+            renderTarget_->DrawTextW(number.c_str(), static_cast<UINT32>(number.size()), smallFormat,
+                D2D1::RectF(rowRect.left + 4.0f, rowRect.top, whiteLeft - 4.0f, rowRect.bottom), mutedBrush);
+
+            for (int side = 0; side < 2; ++side)
+            {
+                const int historyIndex = (moveNumber - 1) * 2 + side;
+                if (historyIndex < 0 || historyIndex >= static_cast<int>(history_.size()))
+                    continue;
+
+                const MoveRecord& record = history_[static_cast<size_t>(historyIndex)];
+                const int ply = historyIndex + 1;
+                const float cellLeft = side == 0 ? whiteLeft : blackLeft;
+                const D2D1_RECT_F cell = D2D1::RectF(cellLeft, rowRect.top + 1.0f, cellLeft + moveW, rowRect.bottom - 1.0f);
+                if (activePly == ply)
+                {
+                    const D2D1_ROUNDED_RECT activeCell = D2D1::RoundedRect(cell, 5.0f, 5.0f);
+                    renderTarget_->FillRoundedRectangle(&activeCell, activeBrush.Get());
+                    renderTarget_->DrawRoundedRectangle(&activeCell, accentBrush, 1.0f);
+                }
+
+                const float iconSize = 17.0f;
+                const D2D1_RECT_F iconRect = D2D1::RectF(cell.left + 5.0f, cell.top + (cell.bottom - cell.top - iconSize) * 0.5f,
+                    cell.left + 5.0f + iconSize, cell.top + (cell.bottom - cell.top - iconSize) * 0.5f + iconSize);
+                if (record.hasQualityMarker)
+                {
+                    if (ID2D1Bitmap* icon = QualityIconForMoveQuality(record.qualityKind, record.engineTopMove))
+                        renderTarget_->DrawBitmap(icon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+
+                std::wstring san = record.san.empty() ? Utf8ToWide(record.uci) : Utf8ToWide(record.san);
+                if (san.size() > 13)
+                    san = san.substr(0, 12) + L"…";
+                const float textLeft = record.hasQualityMarker ? iconRect.right + 5.0f : cell.left + 7.0f;
+                renderTarget_->DrawTextW(san.c_str(), static_cast<UINT32>(san.size()), rowFormat,
+                    D2D1::RectF(textLeft, cell.top, cell.right - 5.0f, cell.bottom), uiTextBrush_.Get());
+
+                moveListHits_.push_back(MoveListHit{ cell, ply });
+            }
+        }
+
+        if (fullMoveCount > maxRows)
+        {
+            const float trackTop = headerBottom + 3.0f;
+            const float trackBottom = card.bottom - 10.0f;
+            const D2D1_RECT_F track = D2D1::RectF(card.right - 5.0f, trackTop, card.right - 2.0f, trackBottom);
+            renderTarget_->FillRectangle(track, borderBrush);
+            const float fraction = static_cast<float>(maxRows) / static_cast<float>(fullMoveCount);
+            const float thumbH = std::max(18.0f, (trackBottom - trackTop) * fraction);
+            const float maxStart = static_cast<float>(std::max(1, fullMoveCount - maxRows + 1));
+            const float t = maxStart <= 1.0f ? 0.0f : static_cast<float>(startMove - 1) / (maxStart - 1.0f);
+            const float thumbTop = trackTop + (trackBottom - trackTop - thumbH) * t;
+            const D2D1_RECT_F thumbRect = D2D1::RectF(track.left - 1.0f, thumbTop, track.right + 1.0f, thumbTop + thumbH);
+            const D2D1_ROUNDED_RECT thumbRounded = D2D1::RoundedRect(thumbRect, 2.0f, 2.0f);
+            renderTarget_->FillRoundedRectangle(&thumbRounded, accentBrush);
+        }
+    }
+
+    void DrawAnalysisDashboard()
+    {
+        qualityStatHits_.clear();
+        qualityNavHits_.clear();
+        moveListHits_.clear();
+
+        const D2D1_RECT_F panel = D2D1::RectF(
+            logPanelLeft_, logPanelTop_, logPanelLeft_ + logPanelWidth_, logPanelTop_ + logPanelHeight_);
+
+        ComPtr<ID2D1SolidColorBrush> panelBrush;
+        ComPtr<ID2D1SolidColorBrush> cardBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        ComPtr<ID2D1SolidColorBrush> mutedBrush;
+        ComPtr<ID2D1SolidColorBrush> accentBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x111519, 0.98f), panelBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x1B2025, 0.98f), cardBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x343B41, 1.0f), borderBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xA6AFB7, 1.0f), mutedBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 1.0f), accentBrush.GetAddressOf());
+
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(panel, 12.0f, 12.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, panelBrush.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 1.0f);
 
         ComPtr<IDWriteTextFormat> titleFormat;
+        ComPtr<IDWriteTextFormat> rowFormat;
+        ComPtr<IDWriteTextFormat> smallFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Consolas",
-            nullptr,
-            DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            13.0f,
-            L"en-us",
-            titleFormat.GetAddressOf()
-        )))
-        {
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"en-us", titleFormat.GetAddressOf())))
             return;
-        }
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI Symbol", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", rowFormat.GetAddressOf())))
+            return;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 9.5f, L"en-us", smallFormat.GetAddressOf())))
+            return;
 
         titleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        titleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        rowFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        rowFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        rowFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        smallFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        smallFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        smallFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-        float yCursor = panel.top + 8.0f;
-        DrawMoveQualityStats(panel, yCursor);
+        const float inset = 9.0f;
+        const float gap = 9.0f;
+        const float innerW = panel.right - panel.left - inset * 2.0f;
+        const float innerH = panel.bottom - panel.top - inset * 2.0f;
+        const float graphH = std::max(112.0f, std::min(182.0f, innerH * 0.38f));
+        const D2D1_RECT_F graphCard = D2D1::RectF(panel.left + inset, panel.top + inset, panel.right - inset, panel.top + inset + graphH);
+        DrawDashboardEvaluationGraph(graphCard, titleFormat.Get(), smallFormat.Get(), cardBrush.Get(), borderBrush.Get(), mutedBrush.Get(), accentBrush.Get());
 
-        const std::wstring title = L"Stockfish UCI debug log  (>> app, << engine)";
-        D2D1_RECT_F titleRect = D2D1::RectF(panel.left + 10.0f, yCursor, panel.right - 10.0f, yCursor + 22.0f);
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
-
-        ComPtr<IDWriteTextFormat> lineFormat;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Consolas",
-            nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            11.0f,
-            L"en-us",
-            lineFormat.GetAddressOf()
-        )))
-        {
-            return;
-        }
-
-        lineFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        lineFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        lineFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-        float logStartY = yCursor + 26.0f;
-
-        const std::vector<std::string> lines = g_debugLog.Snapshot();
-        const float lineHeight = 15.0f;
-        const int maxVisible = std::max(1, static_cast<int>((panel.bottom - logStartY - 8.0f) / lineHeight));
-        const int start = std::max(0, static_cast<int>(lines.size()) - maxVisible);
-
-        float y = logStartY;
-        for (int i = start; i < static_cast<int>(lines.size()); ++i)
-        {
-            std::string clipped = lines[i];
-            const size_t maxChars = static_cast<size_t>(std::max(24.0f, (panel.right - panel.left - 20.0f) / 6.7f));
-            if (clipped.size() > maxChars)
-                clipped = clipped.substr(0, maxChars > 3 ? maxChars - 3 : maxChars) + "...";
-
-            std::wstring wide(clipped.begin(), clipped.end());
-            D2D1_RECT_F lineRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + lineHeight + 2.0f);
-            renderTarget_->DrawTextW(wide.c_str(), static_cast<UINT32>(wide.size()), lineFormat.Get(), lineRect, debugTextBrush_.Get());
-            y += lineHeight;
-        }
+        const float lowerTop = graphCard.bottom + gap;
+        const float lowerBottom = panel.bottom - inset;
+        const float qualityW = std::max(180.0f, innerW * 0.41f);
+        const D2D1_RECT_F qualityCard = D2D1::RectF(panel.left + inset, lowerTop, panel.left + inset + qualityW, lowerBottom);
+        const D2D1_RECT_F movesCard = D2D1::RectF(qualityCard.right + gap, lowerTop, panel.right - inset, lowerBottom);
+        DrawDashboardQualityCard(qualityCard, titleFormat.Get(), rowFormat.Get(), smallFormat.Get(), cardBrush.Get(), borderBrush.Get(), mutedBrush.Get());
+        DrawDashboardMoveListCard(movesCard, titleFormat.Get(), rowFormat.Get(), smallFormat.Get(), cardBrush.Get(), borderBrush.Get(), mutedBrush.Get(), accentBrush.Get());
     }
 
     void DrawBoard()
@@ -10983,6 +12570,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         boardEditedPosition_ = true;
         engineThinking_ = false;
         analysisThinking_ = false;
@@ -10998,6 +12590,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         initialBoard_ = board_;
         viewedBoard_ = board_;
         viewedPly_ = -1;
@@ -11327,6 +12924,10 @@ private:
         fullmoveNumber_ = 1;
         ++pgnMoveAnalysisToken_;
         gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        timedOutColor_ = PieceColor::None;
+        gameResultText_.clear();
         ClearOptionalDrawState();
         boardEditedPosition_ = false;
         engineThinking_ = false;
@@ -11337,6 +12938,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         lastMoveQualityText_.clear();
         lastMoveFromSquare_ = {};
         lastMoveToSquare_ = {};
@@ -11433,6 +13039,8 @@ private:
         int materialBefore = 0;
         if (recordHistory)
         {
+            StartGameClockIfNeeded();
+            UpdateGameClockFromTick();
             sanPrefix = BuildSanPrefix(move);
             uci = MoveToUci(move);
             beforeFen = BuildFen();
@@ -11476,6 +13084,9 @@ private:
             record.afterFen = BuildFen();
             record.materialBefore = materialBefore;
             record.materialAfter = MaterialScoreFor(mover);
+            record.hasClockSnapshot = IsClockEnabled();
+            record.whiteClockAfterMs = std::max(0, whiteClockMs_);
+            record.blackClockAfterMs = std::max(0, blackClockMs_);
             history_.push_back(record);
             const int newHistoryIndex = static_cast<int>(history_.size()) - 1;
             if (IsMoveByBookIndex(newHistoryIndex))
@@ -11580,6 +13191,13 @@ private:
             return;
         }
 
+        if (gameEndedOnTime_)
+        {
+            gameOver_ = true;
+            statusText_ = gameResultText_.empty() ? L"Game ended on time" : gameResultText_;
+            return;
+        }
+
         if (!DrawsEnabled())
             ClearOptionalDrawState();
         else if (RepetitionDrawModeApplies() && !drawByRepetition_)
@@ -11588,7 +13206,9 @@ private:
         if (drawByRepetition_)
         {
             gameOver_ = true;
-            statusText_ = L"Draw by threefold repetition";
+            gameWinner_ = PieceColor::None;
+            gameResultText_ = L"Draw by threefold repetition";
+            statusText_ = gameResultText_;
             if (repetitionDrawCount_ >= 3)
             {
                 statusText_ += L" (";
@@ -11604,19 +13224,26 @@ private:
         if (!hasMoves && inCheck)
         {
             gameOver_ = true;
-            statusText_ = L"Checkmate: ";
-            statusText_ += currentTurn_ == PieceColor::White ? L"Black wins" : L"White wins";
+            gameWinner_ = Opponent(currentTurn_);
+            gameResultText_ = gameWinner_ == PieceColor::White
+                ? L"White won by checkmate"
+                : L"Black won by checkmate";
+            statusText_ = gameResultText_;
             return;
         }
 
         if (!hasMoves && !inCheck)
         {
             gameOver_ = true;
-            statusText_ = L"Stalemate: draw";
+            gameWinner_ = PieceColor::None;
+            gameResultText_ = L"Draw by stalemate";
+            statusText_ = gameResultText_;
             return;
         }
 
         gameOver_ = false;
+        gameWinner_ = PieceColor::None;
+        gameResultText_.clear();
 
         if (engineThinking_)
         {
@@ -12387,6 +14014,10 @@ private:
         const bool hadTerminalState = gameOver_ || drawByRepetition_ || repetitionDrawCount_ != 0;
         ClearOptionalDrawState();
         gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        timedOutColor_ = PieceColor::None;
+        gameResultText_.clear();
 
         if (hadTerminalState)
         {
@@ -12643,11 +14274,7 @@ private:
         if (!result.ok)
             return L"...";
         if (result.hasMate)
-        {
-            std::wstring out = result.whiteMate >= 0 ? L"W M" : L"B M";
-            out += std::to_wstring(std::abs(result.whiteMate));
-            return out;
-        }
+            return FormatMateEvaluationText(result.whiteMate, result.whiteScoreCp);
 
         const int cp = result.whiteScoreCp;
         std::wostringstream out;
@@ -12666,7 +14293,7 @@ private:
         out << line.multipv << L") ";
         if (line.hasMate)
         {
-            out << (line.whiteMate >= 0 ? L"W M" : L"B M") << std::abs(line.whiteMate);
+            out << FormatMateEvaluationText(line.whiteMate, line.whiteScoreCp);
         }
         else
         {
@@ -12701,7 +14328,7 @@ private:
         out << line.multipv << L") ";
         if (line.hasMate)
         {
-            out << (line.whiteMate >= 0 ? L"W M" : L"B M") << std::abs(line.whiteMate);
+            out << FormatMateEvaluationText(line.whiteMate, line.whiteScoreCp);
         }
         else
         {
@@ -12725,7 +14352,7 @@ private:
         if (!hasMate)
             return whiteScoreCp;
 
-        const int sign = whiteMate >= 0 ? 1 : -1;
+        const int sign = WhiteMateOutcomeSign(true, whiteMate, whiteScoreCp);
         const int distance = std::min(80, std::abs(whiteMate));
         return sign * (100000 - distance * 1000);
     }
@@ -12752,11 +14379,7 @@ private:
             return L"...";
 
         if (hasMate)
-        {
-            std::wstring out = whiteMate >= 0 ? L"W M" : L"B M";
-            out += std::to_wstring(std::abs(whiteMate));
-            return out;
-        }
+            return FormatMateEvaluationText(whiteMate, whiteScoreCp);
 
         std::wostringstream out;
         if (whiteScoreCp > 0)
@@ -12798,7 +14421,10 @@ private:
     static double ChesskitLineWinPercentage(bool hasMate, int whiteMate, int whiteScoreCp)
     {
         if (hasMate)
-            return whiteMate > 0 ? 100.0 : 0.0;
+        {
+            const int sign = WhiteMateOutcomeSign(true, whiteMate, whiteScoreCp);
+            return sign > 0 ? 100.0 : (sign < 0 ? 0.0 : 50.0);
+        }
         return ChesskitWinPercentageFromCp(whiteScoreCp);
     }
 
@@ -13423,10 +15049,12 @@ private:
         if (!captureAnalysis.ok || captureAnalysis.engineError || captureAnalysis.timedOut)
             return false;
 
+        const int mateWinnerSign = WhiteMateOutcomeSign(
+            captureAnalysis.hasMate, captureAnalysis.whiteMate, captureAnalysis.whiteScoreCp);
         const bool mateForMover =
             captureAnalysis.hasMate &&
-            ((mover == PieceColor::White && captureAnalysis.whiteMate > 0) ||
-                (mover == PieceColor::Black && captureAnalysis.whiteMate < 0));
+            ((mover == PieceColor::White && mateWinnerSign > 0) ||
+                (mover == PieceColor::Black && mateWinnerSign < 0));
 
         Board lineBoard{};
         PieceColor turn = PieceColor::White;
@@ -13954,10 +15582,12 @@ private:
             }
         }
 
+        const int mateWinnerSign = WhiteMateOutcomeSign(
+            afterAnalysis.hasMate, afterAnalysis.whiteMate, afterAnalysis.whiteScoreCp);
         const bool mateForMover =
             afterAnalysis.hasMate &&
-            ((mover == PieceColor::White && afterAnalysis.whiteMate > 0) ||
-                (mover == PieceColor::Black && afterAnalysis.whiteMate < 0));
+            ((mover == PieceColor::White && mateWinnerSign > 0) ||
+                (mover == PieceColor::Black && mateWinnerSign < 0));
 
         const int finalMaterial = ChesskitMaterialForMover(lineBoard, mover);
         const int materialGain = finalMaterial - materialBeforeInitialMove;
@@ -14160,10 +15790,11 @@ private:
         Square lineEnPassant = enPassant;
         ChesskitApplyUciMoveToBoard(lineBoard, pvMoves[0], lineEnPassant);
 
+        const int mateWinnerSign = WhiteMateOutcomeSign(after.hasMate, after.whiteMate, after.whiteScoreCp);
         const bool mateForMover =
             after.hasMate &&
-            ((mover == PieceColor::White && after.whiteMate > 0) ||
-                (mover == PieceColor::Black && after.whiteMate < 0));
+            ((mover == PieceColor::White && mateWinnerSign > 0) ||
+                (mover == PieceColor::Black && mateWinnerSign < 0));
 
         bool queenCapturedByMover = false;
         for (size_t i = 1; i < pvMoves.size(); ++i)
@@ -16148,6 +17779,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         fixedDepthLastPositionAnalysisKey_.clear();
 
         if (evaluateMovesCheck_)
@@ -16183,6 +17819,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
 
         if (evaluateMovesCheck_)
             SendMessageW(evaluateMovesCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
@@ -16259,7 +17900,7 @@ private:
         if (ShouldUseMoveReviewInsteadOfLivePositionAnalysis())
         {
             ++positionAnalysisToken_;
-            AddDebugLogLine("!! live position analysis redirected to PGN move-review analysis");
+            AddDebugLogLine("!! live position analysis redirected to Indepth analysis");
             AnalyzeAllUnanalyzedMoves();
             return;
         }
@@ -16735,6 +18376,17 @@ private:
 
         if (reply->isMoveAnalysis && !reply->qualityText.empty())
         {
+            if (reply->batchMoveAnalysis)
+            {
+                pgnDepthPassDepth_ = std::max(reply->requestedDepth, reply->pgnDepthPassDepth);
+                pgnDepthPassTarget_ = reply->pgnDepthPassTarget > 0 ? reply->pgnDepthPassTarget : reply->progressiveEndDepth;
+                pgnDepthPassDone_ = reply->pgnDepthPassDone;
+                pgnDepthPassTotal_ = reply->pgnDepthPassTotal;
+                pgnDepthPassActive_ = !reply->pgnFullAnalysisComplete;
+                if (!reply->analysisEngineName.empty())
+                    pgnAnalysisEngineName_ = reply->analysisEngineName;
+            }
+
             if (reply->pgnFirstPass)
             {
                 pgnFirstPassActive_ = true;
@@ -16787,6 +18439,17 @@ private:
                     record.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
                         ? 0
                         : AccuracySummaryLossCp(reply->qualityLossCp);
+                    record.hasAccuracyWinPercentage = reply->ok && storedKindIsReal;
+                    record.accuracyWinPercentageLoss = storedKind == MoveQualityKind::ByTheBook
+                        ? 0.0
+                        : std::max(0.0, reply->accuracyWinPercentageLoss);
+                    record.moveAccuracyPercent = storedKind == MoveQualityKind::ByTheBook
+                        ? 100.0
+                        : (reply->moveAccuracyPercent > 0.0
+                            ? reply->moveAccuracyPercent
+                            : MoveAccuracyFromWinPercentageLoss(record.accuracyWinPercentageLoss));
+                    if (!reply->analysisEngineName.empty())
+                        record.analysisEngineName = reply->analysisEngineName;
                     record.qualityText = storedQualityText;
                     record.brilliantWhyText = storedKind == MoveQualityKind::Brilliant ? reply->brilliantWhyText : L"";
                     if (reply->moveTo.valid())
@@ -16901,6 +18564,7 @@ private:
             if (reply->batchMoveAnalysis && reply->pgnFullAnalysisComplete)
             {
                 RecalculateGameAccuracySummary();
+                pgnDepthPassActive_ = false;
                 pgnFirstPassActive_ = reply->focusedMoveOnly;
                 pgnFirstPassDone_ = reply->focusedMoveOnly ? 1 : 0;
                 pgnFirstPassTotal_ = reply->focusedMoveOnly ? 1 : 0;
@@ -16941,7 +18605,7 @@ private:
                 if (reply->terminalPosition)
                 {
                     engineStatusText_ = reply->focusedMoveOnly
-                        ? L"Focused move analysis: terminal position, no legal moves; saved as complete."
+                        ? L"Focused Indepth analysis: terminal position, no legal moves; saved as complete."
                         : L"Full game analysis: terminal move saved as complete; continuing other moves...";
                 }
                 else
@@ -16953,20 +18617,22 @@ private:
                         const int maxDisplayDepth = reply->progressiveEndDepth > 0 ? reply->progressiveEndDepth : reply->pgnMoveNextDepth;
                         displayDepth = std::max(displayDepth, ClampInt(reply->pgnMoveNextDepth, 1, maxDisplayDepth));
                     }
-                    engineStatusText_ = reply->focusedMoveOnly ? L"Focused move analysis depth " : L"Full game analysis depth ";
+                    engineStatusText_ = reply->focusedMoveOnly ? L"Focused Indepth analysis depth " : L"Deep full-game Indepth analysis depth ";
                     engineStatusText_ += std::to_wstring(displayDepth);
                     engineStatusText_ += L"/";
                     engineStatusText_ += std::to_wstring(reply->progressiveEndDepth);
                     if (reply->focusedMoveOnly)
                         engineStatusText_ += L" (1/1 move)";
-                    else if (pgnFirstPassTotal_ > 0)
+                    else if (pgnDepthPassTotal_ > 0)
                     {
-                        engineStatusText_ += L" (first pass ";
-                        engineStatusText_ += std::to_wstring(pgnFirstPassDone_);
+                        engineStatusText_ += L" (moves ";
+                        engineStatusText_ += std::to_wstring(pgnDepthPassDone_);
                         engineStatusText_ += L"/";
-                        engineStatusText_ += std::to_wstring(pgnFirstPassTotal_);
+                        engineStatusText_ += std::to_wstring(pgnDepthPassTotal_);
                         engineStatusText_ += L")";
                     }
+                    if (!pgnAnalysisEngineName_.empty())
+                        engineStatusText_ += L" | " + pgnAnalysisEngineName_;
                     if (reply->progressiveComplete)
                         engineStatusText_ += L" complete.";
                     else
@@ -17412,7 +19078,7 @@ private:
         const int buttonH = 26;
         const int gap = 8;
         const int totalW = edgeButtonW * 2 + stepButtonW * 2 + gap * 3;
-        const int y = static_cast<int>(std::floor(boardTop_ + boardSize_ + 33.0f));
+        const int y = static_cast<int>(std::floor(boardTop_ + boardSize_ + MaterialRailHeight() + 9.0f));
         const int startX = static_cast<int>(std::floor(boardLeft_ + boardSize_ * 0.5f - totalW * 0.5f));
 
         int x = startX;
@@ -17711,11 +19377,12 @@ private:
             RestartPositionAnalysisForCurrentMode();
     }
 
-    static bool ChesskitMateIsForMover(bool hasMate, int whiteMate, PieceColor mover)
+    static bool ChesskitMateIsForMover(bool hasMate, int whiteMate, int whiteScoreCp, PieceColor mover)
     {
+        const int mateWinnerSign = WhiteMateOutcomeSign(hasMate, whiteMate, whiteScoreCp);
         return hasMate &&
-            ((mover == PieceColor::White && whiteMate > 0) ||
-                (mover == PieceColor::Black && whiteMate < 0));
+            ((mover == PieceColor::White && mateWinnerSign > 0) ||
+                (mover == PieceColor::Black && mateWinnerSign < 0));
     }
 
     static bool ChesskitQualityTooWeakForBrilliant(const MoveQualityResult& quality)
@@ -17880,8 +19547,8 @@ private:
         const int playedMoverScore = ChesskitScoreForMover(playedWhiteScore, mover);
         const int betterByCp = bestMoverScore - playedMoverScore;
 
-        const bool bestIsMateForMover = ChesskitMateIsForMover(bestHasMate, bestWhiteMate, mover);
-        const bool playedIsMateForMover = ChesskitMateIsForMover(after.hasMate, after.whiteMate, mover);
+        const bool bestIsMateForMover = ChesskitMateIsForMover(bestHasMate, bestWhiteMate, bestWhiteScore, mover);
+        const bool playedIsMateForMover = ChesskitMateIsForMover(after.hasMate, after.whiteMate, after.whiteScoreCp, mover);
 
         // Stockfish can report nearly equal lines a few centipawns apart. Do not
         // let noise block a sacrifice/trap brilliant, but reject it when the
@@ -18825,6 +20492,7 @@ private:
         InterruptMoveReviewAnalysisForViewChange("jump to move quality marker");
         viewedPly_ = historyIndex + 1;
         RefreshViewedBoard();
+        RehydrateViewedMoveAnalysisUiFromRecord("move-list / quality jump");
         UpdateMoveNavButtons();
         UpdateGameStatus();
 
@@ -18876,6 +20544,25 @@ private:
 
             if (history_[static_cast<size_t>(index)].qualityKind == selectedMoveQualityKind_)
                 return ViewMoveQualityHistoryIndex(index);
+        }
+
+        return false;
+    }
+
+    bool HandleMoveListClick(float x, float y)
+    {
+        for (const MoveListHit& hit : moveListHits_)
+        {
+            if (!PointInRect(x, y, hit.rect))
+                continue;
+
+            if (hit.ply <= 0)
+            {
+                JumpMoveHistoryToStart();
+                return true;
+            }
+
+            return ViewMoveQualityHistoryIndex(hit.ply - 1);
         }
 
         return false;
@@ -19027,15 +20714,39 @@ private:
         return ClampInt(lossCp, 0, 600);
     }
 
+    static double MoveAccuracyFromWinPercentageLoss(double winPercentageLoss)
+    {
+        if (!std::isfinite(winPercentageLoss) || winPercentageLoss <= 0.0)
+            return 100.0;
+
+        // Use Chesskit's Stockfish-eval -> win-percentage domain, then map the
+        // lost winning chances through the well-behaved exponential curve used
+        // by modern game-review tools.  Unlike raw ACPL, the same tactical swing
+        // is judged less harshly in already-decided positions.
+        const double loss = std::max(0.0, std::min(100.0, winPercentageLoss));
+        const double value = 103.1668100711649 * std::exp(-0.04354415386753951 * loss)
+            - 3.166924740191411;
+        return std::max(1.0, std::min(100.0, value));
+    }
+
     static double MoveAccuracyFromLossCp(int lossCp)
     {
         if (lossCp <= 0)
             return 100.0;
+        return MoveAccuracyFromWinPercentageLoss(ChesskitApproxWinPercentageLossFromCpLoss(lossCp));
+    }
 
-        // Smooth human-readable estimate: small eval losses stay high,
-        // major swings fall off quickly.
-        const double value = 100.0 * std::exp(-static_cast<double>(lossCp) / 240.0);
-        return std::max(0.0, std::min(100.0, value));
+    static double AggregateMoveAccuracy(double arithmeticSum, double reciprocalSum, int moveCount)
+    {
+        if (moveCount <= 0)
+            return 0.0;
+        const double arithmetic = arithmeticSum / static_cast<double>(moveCount);
+        const double harmonic = reciprocalSum > 0.0
+            ? static_cast<double>(moveCount) / reciprocalSum
+            : arithmetic;
+        // Blending arithmetic and harmonic means makes one serious miss matter
+        // without letting it erase an otherwise accurate game.
+        return std::max(0.0, std::min(100.0, (arithmetic + harmonic) * 0.5));
     }
 
     static int EstimateEloFromAverageLoss(double averageLossCp, int moveCount)
@@ -19091,6 +20802,8 @@ private:
     {
         double whiteAccuracySum = 0.0;
         double blackAccuracySum = 0.0;
+        double whiteAccuracyReciprocalSum = 0.0;
+        double blackAccuracyReciprocalSum = 0.0;
         int whiteCount = 0;
         int blackCount = 0;
         long long whiteLossSum = 0;
@@ -19102,17 +20815,21 @@ private:
                 continue;
 
             const int loss = AccuracySummaryLossCp(record.accuracyLossCp);
-            const double moveAccuracy = MoveAccuracyFromLossCp(loss);
+            const double moveAccuracy = record.hasAccuracyWinPercentage
+                ? MoveAccuracyFromWinPercentageLoss(record.accuracyWinPercentageLoss)
+                : MoveAccuracyFromLossCp(loss);
 
             if (record.mover == PieceColor::White)
             {
                 whiteAccuracySum += moveAccuracy;
+                whiteAccuracyReciprocalSum += 1.0 / std::max(1.0, moveAccuracy);
                 whiteLossSum += loss;
                 ++whiteCount;
             }
             else if (record.mover == PieceColor::Black)
             {
                 blackAccuracySum += moveAccuracy;
+                blackAccuracyReciprocalSum += 1.0 / std::max(1.0, moveAccuracy);
                 blackLossSum += loss;
                 ++blackCount;
             }
@@ -19124,8 +20841,8 @@ private:
             return;
         }
 
-        whiteAccuracyPercent_ = whiteCount > 0 ? whiteAccuracySum / static_cast<double>(whiteCount) : 0.0;
-        blackAccuracyPercent_ = blackCount > 0 ? blackAccuracySum / static_cast<double>(blackCount) : 0.0;
+        whiteAccuracyPercent_ = AggregateMoveAccuracy(whiteAccuracySum, whiteAccuracyReciprocalSum, whiteCount);
+        blackAccuracyPercent_ = AggregateMoveAccuracy(blackAccuracySum, blackAccuracyReciprocalSum, blackCount);
         whiteAverageLossCp_ = whiteCount > 0 ? static_cast<double>(whiteLossSum) / static_cast<double>(whiteCount) : 0.0;
         blackAverageLossCp_ = blackCount > 0 ? static_cast<double>(blackLossSum) / static_cast<double>(blackCount) : 0.0;
         whiteEstimatedElo_ = EstimateEloFromAverageLoss(whiteAverageLossCp_, whiteCount);
@@ -19160,6 +20877,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         if (!status.empty())
             engineStatusText_ = status;
     }
@@ -19211,7 +20933,7 @@ private:
             return;
         if (analysisJobCount_.load(std::memory_order_relaxed) > 0 && !pgnMoveAnalysisActive_)
         {
-            RequestAnalysisRestartDeferred(L"move-review analysis requested while previous analysis is stopping", false);
+            RequestAnalysisRestartDeferred(L"Indepth analysis requested while previous analysis is stopping", false);
             return;
         }
 
@@ -19230,7 +20952,7 @@ private:
 
         if (!fullContinuous && focusedIndex < 0)
         {
-            engineStatusText_ = L"Focused move analysis needs a move to focus.";
+            engineStatusText_ = L"Focused Indepth analysis needs a move to focus.";
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -19325,8 +21047,8 @@ private:
             AddDebugLogLine(debug.str());
 
             engineStatusText_ = fullContinuous
-                ? L"Full game analysis waiting for previous move-review worker to stop..."
-                : L"Focused move analysis waiting for previous move-review worker to stop...";
+                ? L"Full game Indepth analysis waiting for the previous worker to stop..."
+                : L"Focused Indepth analysis waiting for the previous worker to stop...";
             pgnFirstPassActive_ = true;
             pgnFirstPassDone_ = 0;
             pgnFirstPassTotal_ = fullContinuous ? static_cast<int>(snapshot.size()) : 1;
@@ -19498,19 +21220,26 @@ private:
         pgnFirstPassActive_ = true;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = validMoves;
+        pgnDepthPassActive_ = true;
+        pgnDepthPassDepth_ = minQueuedDepth;
+        pgnDepthPassTarget_ = maxDepth;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = validMoves;
+        pgnAnalysisEngineName_ = SelectedAnalysisEngineDisplayName();
 
         engineStatusText_ = fixedDepth
-            ? L"Fixed Depth move analysis: depth "
+            ? L"Fixed Depth Indepth analysis: depth "
             : (fullContinuous
                 ? L"Full game analysis resume: next depth "
-                : L"Focused move analysis resume: next depth ");
+                : L"Focused Indepth analysis resume: next depth ");
         engineStatusText_ += std::to_wstring(minQueuedDepth);
         engineStatusText_ += L" queued for ";
         engineStatusText_ += std::to_wstring(validMoves);
         engineStatusText_ += validMoves == 1 ? L" move." : L" moves.";
         InvalidateRect(hwnd_, nullptr, FALSE);
 
-        std::thread([this, token, snapshot, analysisEngine, baseSettings, fixedDepth, baseStartDepth, maxDepth, kProgressiveDepthStep, moveMultiPv, fullContinuous, focusedIndex, validMoves, totalSearches, workItems]() {
+        const std::wstring analysisEngineName = pgnAnalysisEngineName_;
+        std::thread([this, token, snapshot, analysisEngine, baseSettings, fixedDepth, baseStartDepth, maxDepth, kProgressiveDepthStep, moveMultiPv, fullContinuous, focusedIndex, validMoves, totalSearches, workItems, analysisEngineName]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
             struct PgnIdlePost
             {
@@ -19584,7 +21313,7 @@ private:
                 return result;
                 };
 
-            auto postMoveAnalysis = [&](int historyIndex, const MoveRecord& record, int depth, bool firstPass, int firstPassDone, int firstPassTotal, bool fullAnalysisComplete) -> bool {
+            auto postMoveAnalysis = [&](int historyIndex, const MoveRecord& record, int depth, bool firstPass, int firstPassDone, int firstPassTotal, int depthPassDone, int depthPassTotal, bool fullAnalysisComplete) -> bool {
                 if (cancelled())
                     return false;
                 if (record.beforeFen.empty() || record.afterFen.empty() || record.uci.empty())
@@ -19689,6 +21418,11 @@ private:
                 reply->pgnFirstPass = firstPass;
                 reply->pgnFirstPassDone = firstPassDone;
                 reply->pgnFirstPassTotal = firstPassTotal;
+                reply->pgnDepthPassDepth = savedDepthForThisReply;
+                reply->pgnDepthPassTarget = maxDepth;
+                reply->pgnDepthPassDone = depthPassDone;
+                reply->pgnDepthPassTotal = depthPassTotal;
+                reply->analysisEngineName = analysisEngineName;
                 reply->pgnFullAnalysisComplete = reply->pgnFullAnalysisComplete || fullAnalysisComplete;
                 reply->focusedMoveOnly = !fullContinuous;
 
@@ -19747,6 +21481,8 @@ private:
                     reply->brilliantWhyText = brilliantWhyText;
                     reply->engineTopMove = quality.engineTopMove;
                     reply->qualityLossCp = quality.lossCp;
+                    reply->accuracyWinPercentageLoss = quality.winPercentageLoss;
+                    reply->moveAccuracyPercent = MoveAccuracyFromWinPercentageLoss(quality.winPercentageLoss);
                     reply->qualityText = FormatMoveQualityText(quality);
                     reply->qualityText += ranAfterForQuality ? L" | before/after eval" : L" | reused single search";
                     if (usablePartialProgress)
@@ -19790,7 +21526,7 @@ private:
                 ++firstPassDone;
                 ++completedSearches;
                 const bool completeHere = completedSearches >= totalSearches;
-                if (!postMoveAnalysis(item.historyIndex, record, item.startDepth, true, firstPassDone, validMoves, completeHere))
+                if (!postMoveAnalysis(item.historyIndex, record, item.startDepth, true, firstPassDone, validMoves, firstPassDone, validMoves, completeHere))
                     return;
             }
 
@@ -19801,6 +21537,22 @@ private:
                     if (cancelled())
                         return;
 
+                    int depthPassTotal = 0;
+                    for (const MoveDepthWorkItem& item : workItems)
+                    {
+                        if (depth <= item.startDepth)
+                            continue;
+                        if (item.historyIndex < 0 || item.historyIndex >= static_cast<int>(snapshot.size()))
+                            continue;
+                        if (item.historyIndex < static_cast<int>(stopFurtherDepthForMove.size()) &&
+                            stopFurtherDepthForMove[static_cast<size_t>(item.historyIndex)])
+                            continue;
+                        ++depthPassTotal;
+                    }
+                    if (depthPassTotal <= 0)
+                        continue;
+
+                    int depthPassDone = 0;
                     for (const MoveDepthWorkItem& item : workItems)
                     {
                         if (depth <= item.startDepth)
@@ -19812,9 +21564,10 @@ private:
                             continue;
 
                         const MoveRecord& record = snapshot[static_cast<size_t>(item.historyIndex)];
+                        ++depthPassDone;
                         ++completedSearches;
                         const bool completeHere = completedSearches >= totalSearches;
-                        if (!postMoveAnalysis(item.historyIndex, record, depth, false, 0, validMoves, completeHere))
+                        if (!postMoveAnalysis(item.historyIndex, record, depth, false, 0, validMoves, depthPassDone, depthPassTotal, completeHere))
                             return;
                     }
                 }
@@ -19906,6 +21659,11 @@ private:
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
         engineThinking_ = false;
         boardEditDragging_ = false;
         boardEditDragFrom_ = {};
@@ -20372,6 +22130,8 @@ private:
     {
         if (!gameOver_)
             return "*";
+        if (gameEndedOnTime_)
+            return gameWinner_ == PieceColor::White ? "1-0" : (gameWinner_ == PieceColor::Black ? "0-1" : "*");
         if (drawByRepetition_)
             return "1/2-1/2";
 
@@ -20478,6 +22238,10 @@ private:
         initial.turn = initialTurn;
         initial.fen = startFen;
         initial.caption = IsNormalPgnStartFen(startFen) ? L"Start position" : L"[Custom] start position";
+        initial.turnStatusText = TurnStatusForColor(initial.turn);
+        initial.hasClockSnapshot = IsClockEnabled();
+        initial.whiteClockAfterMs = ClockInputMsNoWrite();
+        initial.blackClockAfterMs = ClockInputMsNoWrite();
         frames.push_back(initial);
 
         int fullmove = GifStartingFullmoveNumber(startFen);
@@ -20509,7 +22273,18 @@ private:
             frame.hasQualityMarker = record.hasQualityMarker;
             frame.hasAccuracyLoss = record.hasAccuracyLoss;
             frame.accuracyLossCp = AccuracySummaryLossCp(record.accuracyLossCp);
+            frame.hasAccuracyWinPercentage = record.hasAccuracyWinPercentage;
+            frame.accuracyWinPercentageLoss = record.accuracyWinPercentageLoss;
+            frame.moveAccuracyPercent = record.moveAccuracyPercent;
+            frame.analysisEngineName = record.analysisEngineName;
+            frame.analysisDepth = record.evalDepth;
+            frame.analysisTargetDepth = record.analysisTargetDepth > 0 ? record.analysisTargetDepth : 60;
+            frame.hasClockSnapshot = record.hasClockSnapshot;
+            frame.whiteClockAfterMs = record.whiteClockAfterMs;
+            frame.blackClockAfterMs = record.blackClockAfterMs;
+            frame.turnStatusText = TurnStatusForColor(record.turnAfter);
             frame.topLineTexts = record.topLineTexts;
+            frame.topLinePvs = record.topLinePvs;
             frame.brilliantWhyText = record.brilliantWhyText;
 
             std::wstring prefix;
@@ -20525,7 +22300,584 @@ private:
                 ++fullmove;
         }
 
+        if (!frames.empty())
+        {
+            GifExportFrame& finalFrame = frames.back();
+            finalFrame.finalGameFrame = gameOver_;
+            finalFrame.resultStatusText = CurrentGameResultDisplayText();
+            if (IsClockEnabled())
+            {
+                finalFrame.hasClockSnapshot = true;
+                finalFrame.whiteClockAfterMs = std::max(0, whiteClockMs_);
+                finalFrame.blackClockAfterMs = std::max(0, blackClockMs_);
+            }
+        }
         return frames;
+    }
+
+    static std::string ExportLowerAscii(std::string value)
+    {
+        std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+            });
+        return value;
+    }
+
+    static void AddUniqueBrilliantPathwayCandidate(
+        std::vector<BrilliantPathwayCandidate>& candidates,
+        std::vector<std::string> moves,
+        bool directTopEnginePv)
+    {
+        for (std::string& move : moves)
+            move = ExportLowerAscii(TrimAscii(move));
+        moves.erase(std::remove_if(moves.begin(), moves.end(), [](const std::string& move) {
+            return !IsUciMoveTokenText(move);
+            }), moves.end());
+        if (moves.empty())
+            return;
+
+        for (BrilliantPathwayCandidate& existing : candidates)
+        {
+            if (existing.moves == moves)
+            {
+                existing.directTopEnginePv = existing.directTopEnginePv || directTopEnginePv;
+                return;
+            }
+        }
+
+        BrilliantPathwayCandidate candidate;
+        candidate.moves = std::move(moves);
+        candidate.directTopEnginePv = directTopEnginePv;
+        candidate.sourceOrder = static_cast<int>(candidates.size());
+        candidates.push_back(std::move(candidate));
+    }
+
+    std::vector<BrilliantPathwayCandidate> BrilliantPathwayCandidates(const GifExportFrame& frame) const
+    {
+        std::vector<BrilliantPathwayCandidate> candidates;
+
+        const std::string why = WideToUtf8(frame.brilliantWhyText);
+        const std::string lowerWhy = ExportLowerAscii(why);
+        size_t search = 0;
+        while ((search = lowerWhy.find("line ", search)) != std::string::npos)
+        {
+            const size_t start = search + 5;
+            size_t end = why.size();
+            for (char delimiter : { ',', ';', '\n', '\r' })
+            {
+                const size_t found = why.find(delimiter, start);
+                if (found != std::string::npos)
+                    end = std::min(end, found);
+            }
+            AddUniqueBrilliantPathwayCandidate(
+                candidates,
+                ExtractUciMoveTokens(why.substr(start, end - start)),
+                false);
+            search = std::max(start, end);
+        }
+
+        // A verified Brilliant explanation can contain a compact engine line
+        // without the literal word "line". Legality validation safely trims it.
+        AddUniqueBrilliantPathwayCandidate(candidates, ExtractUciMoveTokens(why), false);
+
+        // Only the first usable MultiPV entry is the direct top-engine
+        // continuation. Lower MultiPV alternatives may still verify mate/material,
+        // but they cannot drive the positional-only four-ply simulation.
+        bool assignedDirectTopEnginePv = false;
+        for (const std::string& pv : frame.topLinePvs)
+        {
+            std::vector<std::string> moves = SplitUciPvMoves(pv);
+            for (std::string& move : moves)
+                move = ExportLowerAscii(move);
+            if (!moves.empty() && !frame.playedUci.empty() &&
+                moves.front() == ExportLowerAscii(frame.playedUci))
+            {
+                moves.erase(moves.begin());
+            }
+            if (moves.empty())
+                continue;
+
+            const bool directTopEnginePv = !assignedDirectTopEnginePv;
+            AddUniqueBrilliantPathwayCandidate(
+                candidates, std::move(moves), directTopEnginePv);
+            assignedDirectTopEnginePv = true;
+        }
+
+        return candidates;
+    }
+
+    std::vector<std::string> ValidateBrilliantPathwayMoves(
+        const GifExportFrame& frame,
+        const std::vector<std::string>& candidate) const
+    {
+        std::vector<std::string> valid;
+        if (candidate.empty() || frame.turn == PieceColor::None)
+            return valid;
+
+        Board board = frame.board;
+        PieceColor turn = frame.turn;
+        Square enPassant{};
+        Board parsedBoard{};
+        PieceColor parsedTurn = PieceColor::None;
+        if (!frame.fen.empty() && ChesskitParseFenBoard(frame.fen, parsedBoard, parsedTurn, enPassant))
+        {
+            board = parsedBoard;
+            turn = parsedTurn;
+        }
+
+        constexpr size_t kMaxPathwayMoves = 64;
+        for (std::string move : candidate)
+        {
+            move = ExportLowerAscii(TrimAscii(move));
+            if (!IsUciMoveTokenText(move))
+                break;
+
+            // A saved PV can still include the already-played Brilliant move.
+            if (valid.empty() && !frame.playedUci.empty() &&
+                move == ExportLowerAscii(frame.playedUci))
+            {
+                continue;
+            }
+
+            const std::vector<std::string> legalMoves = ChesskitLegalUciMovesFromBoard(board, turn, enPassant);
+            if (std::find(legalMoves.begin(), legalMoves.end(), move) == legalMoves.end())
+                break;
+
+            valid.push_back(move);
+            ChesskitApplyUciMoveToBoard(board, move, enPassant);
+            turn = Opponent(turn);
+            if (valid.size() >= kMaxPathwayMoves)
+                break;
+        }
+        return valid;
+    }
+
+    int BrilliantMaterialBeforeMove(const GifExportFrame& frame) const
+    {
+        int materialBeforeBrilliant = ChesskitMaterialForMover(frame.board, frame.mover);
+        Board beforeBoard{};
+        PieceColor beforeTurn = PieceColor::None;
+        Square beforeEnPassant{};
+        if (!frame.beforeFen.empty() &&
+            ChesskitParseFenBoard(frame.beforeFen, beforeBoard, beforeTurn, beforeEnPassant))
+        {
+            materialBeforeBrilliant = ChesskitMaterialForMover(beforeBoard, frame.mover);
+        }
+        return materialBeforeBrilliant;
+    }
+
+    BrilliantPathwayPlan EvaluateBrilliantPathwayCandidate(
+        const GifExportFrame& frame,
+        const BrilliantPathwayCandidate& candidate,
+        int materialBeforeBrilliant) const
+    {
+        BrilliantPathwayPlan plan;
+        std::vector<std::string> valid = ValidateBrilliantPathwayMoves(frame, candidate.moves);
+        if (valid.empty())
+            return plan;
+
+        Board board = frame.board;
+        PieceColor turn = frame.turn;
+        Square enPassant{};
+        Board parsedBoard{};
+        PieceColor parsedTurn = PieceColor::None;
+        if (!frame.fen.empty() && ChesskitParseFenBoard(frame.fen, parsedBoard, parsedTurn, enPassant))
+        {
+            board = parsedBoard;
+            turn = parsedTurn;
+        }
+
+        const int materialAfterBrilliant = ChesskitMaterialForMover(board, frame.mover);
+        int previousNetGain = materialAfterBrilliant - materialBeforeBrilliant;
+        int lastMaterialChangeIndex = -1;
+        int mateEnd = -1;
+        std::vector<int> netGains;
+        netGains.reserve(valid.size());
+
+        for (size_t i = 0; i < valid.size(); ++i)
+        {
+            ChesskitApplyUciMoveToBoard(board, valid[i], enPassant);
+            turn = Opponent(turn);
+
+            const int netGain = ChesskitMaterialForMover(board, frame.mover) - materialBeforeBrilliant;
+            netGains.push_back(netGain);
+            if (netGain != previousNetGain)
+            {
+                previousNetGain = netGain;
+                lastMaterialChangeIndex = static_cast<int>(i);
+            }
+
+            const std::vector<std::string> replies = ChesskitLegalUciMovesFromBoard(board, turn, enPassant);
+            if (replies.empty() && IsKingInCheck(board, turn))
+            {
+                mateEnd = static_cast<int>(i) + 1;
+                break;
+            }
+        }
+
+        plan.directTopEnginePv = candidate.directTopEnginePv;
+        plan.sourceOrder = candidate.sourceOrder;
+
+        if (mateEnd > 0)
+        {
+            plan.moves.assign(valid.begin(), valid.begin() + mateEnd);
+            plan.outcome = BrilliantPathwayOutcome::Checkmate;
+            plan.materialGainUnits = netGains.empty() ? 0 : netGains[static_cast<size_t>(mateEnd - 1)];
+            plan.rankScore = 3000000000000LL - static_cast<long long>(plan.moves.size()) * 1000LL - candidate.sourceOrder;
+            return plan;
+        }
+
+        // "Material fully won" means the continuation has resolved to a positive
+        // material balance and the line includes the final material-changing ply.
+        // Quiet PV moves after that conversion are intentionally omitted.
+        const int finalNetGain = netGains.empty() ? 0 : netGains.back();
+        if (finalNetGain > 0 && lastMaterialChangeIndex >= 0)
+        {
+            const int materialEnd = lastMaterialChangeIndex + 1;
+            plan.moves.assign(valid.begin(), valid.begin() + materialEnd);
+            plan.outcome = BrilliantPathwayOutcome::MaterialWin;
+            plan.materialGainUnits = finalNetGain;
+            plan.rankScore = 2000000000000LL +
+                static_cast<long long>(finalNetGain) * 1000000LL -
+                static_cast<long long>(plan.moves.size()) * 1000LL -
+                candidate.sourceOrder;
+            return plan;
+        }
+
+        // A non-material, non-mating Brilliant needs a direct top-engine PV
+        // and a real advantage for the mover. Show four individual continuation
+        // moves (four plies) and then return.
+        constexpr size_t kPositionalContinuationPlies = 4;
+        constexpr int kMinimumPositionalAdvantageCp = 50;
+        const int moverEvalCp = frame.mover == PieceColor::White
+            ? frame.evalWhiteCp
+            : -frame.evalWhiteCp;
+        const bool hasPositionalAdvantage =
+            frame.hasEval && !frame.evalHasMate &&
+            moverEvalCp >= kMinimumPositionalAdvantageCp;
+        if (candidate.directTopEnginePv && hasPositionalAdvantage &&
+            valid.size() >= kPositionalContinuationPlies)
+        {
+            plan.moves.assign(valid.begin(), valid.begin() + kPositionalContinuationPlies);
+            plan.outcome = BrilliantPathwayOutcome::PositionalAdvantage;
+            plan.rankScore = 1000000000000LL -
+                static_cast<long long>(candidate.sourceOrder) * 1000LL;
+            return plan;
+        }
+
+        return plan;
+    }
+
+    std::vector<BrilliantPathwayPlan> BuildBrilliantPathwayPlans(const GifExportFrame& frame) const
+    {
+        std::vector<BrilliantPathwayPlan> plans;
+        if (frame.qualityKind != MoveQualityKind::Brilliant ||
+            frame.historyIndex < 0 || frame.mover == PieceColor::None)
+        {
+            return plans;
+        }
+
+        const int materialBeforeBrilliant = BrilliantMaterialBeforeMove(frame);
+        const std::vector<BrilliantPathwayCandidate> candidates = BrilliantPathwayCandidates(frame);
+        for (const BrilliantPathwayCandidate& candidate : candidates)
+        {
+            BrilliantPathwayPlan plan = EvaluateBrilliantPathwayCandidate(
+                frame, candidate, materialBeforeBrilliant);
+            if (plan.moves.empty() || plan.outcome == BrilliantPathwayOutcome::None)
+                continue;
+
+            bool duplicate = false;
+            for (BrilliantPathwayPlan& existing : plans)
+            {
+                if (existing.moves == plan.moves && existing.outcome == plan.outcome)
+                {
+                    if (plan.rankScore > existing.rankScore)
+                        existing = std::move(plan);
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate)
+                plans.push_back(std::move(plan));
+        }
+
+        std::sort(plans.begin(), plans.end(), [](const BrilliantPathwayPlan& a, const BrilliantPathwayPlan& b) {
+            if (a.rankScore != b.rankScore)
+                return a.rankScore > b.rankScore;
+            if (a.moves.size() != b.moves.size())
+                return a.moves.size() < b.moves.size();
+            return a.sourceOrder < b.sourceOrder;
+            });
+        return plans;
+    }
+
+    static bool MainLineCompletesBrilliantPathwayPlan(
+        const std::vector<GifExportFrame>& frames,
+        size_t brilliantFrameIndex,
+        const BrilliantPathwayPlan& plan)
+    {
+        if (plan.moves.empty() || brilliantFrameIndex >= frames.size())
+            return false;
+
+        size_t cursor = brilliantFrameIndex + 1;
+        for (const std::string& plannedMove : plan.moves)
+        {
+            while (cursor < frames.size() &&
+                (frames[cursor].brilliantPathway || frames[cursor].isBrilliantPathwayReturn))
+            {
+                ++cursor;
+            }
+            if (cursor >= frames.size())
+                return false;
+
+            const std::string mainLineMove = ExportLowerAscii(TrimAscii(frames[cursor].playedUci));
+            if (mainLineMove != ExportLowerAscii(TrimAscii(plannedMove)))
+                return false;
+            ++cursor;
+        }
+        return true;
+    }
+
+    static std::wstring BrilliantPathwayOutcomeText(const BrilliantPathwayPlan& plan)
+    {
+        switch (plan.outcome)
+        {
+        case BrilliantPathwayOutcome::Checkmate:
+            return L"Checkmate";
+        case BrilliantPathwayOutcome::MaterialWin:
+            return plan.materialGainUnits > 0
+                ? (L"Material fully won (" + std::to_wstring(plan.materialGainUnits) + L" units)")
+                : L"Material fully won";
+        case BrilliantPathwayOutcome::PositionalAdvantage:
+            return L"Four top-engine moves into the positional advantage";
+        default:
+            return L"Best continuation";
+        }
+    }
+
+    void AppendBrilliantPathwayFrames(
+        std::vector<GifExportFrame>& destination,
+        const GifExportFrame& source,
+        const BrilliantPathwayPlan& plan) const
+    {
+        if (plan.moves.empty() || plan.outcome == BrilliantPathwayOutcome::None)
+            return;
+
+        Board board = source.board;
+        PieceColor turn = source.turn;
+        Square enPassant{};
+        Board parsedBoard{};
+        PieceColor parsedTurn = PieceColor::None;
+        if (!source.fen.empty() && ChesskitParseFenBoard(source.fen, parsedBoard, parsedTurn, enPassant))
+        {
+            board = parsedBoard;
+            turn = parsedTurn;
+        }
+
+        const std::wstring completeLine = Utf8ToWide([&]() {
+            std::ostringstream out;
+            for (size_t i = 0; i < plan.moves.size(); ++i)
+            {
+                if (i > 0)
+                    out << ' ';
+                out << plan.moves[i];
+            }
+            return out.str();
+            }());
+        const std::wstring outcomeText = BrilliantPathwayOutcomeText(plan);
+
+        GifExportFrame transition = source;
+        transition.brilliantPathway = true;
+        transition.isBrilliantPathwayReturn = false;
+        transition.finalGameFrame = false;
+        transition.resultStatusText.clear();
+        transition.turnStatusText = L"Best line simulation";
+        transition.brilliantPathwayFinal = false;
+        transition.brilliantPathwayStep = 0;
+        transition.brilliantPathwayStepCount = static_cast<int>(plan.moves.size());
+        transition.brilliantSimulationLineText = completeLine;
+        transition.qualityKind = MoveQualityKind::None;
+        transition.engineTopMove = false;
+        transition.hasQualityMarker = false;
+        transition.from = {};
+        transition.to = {};
+        transition.caption = L"Best line simulation — preview";
+        transition.topLineTexts = {
+            L"Best line: " + completeLine,
+            L"Goal: " + outcomeText
+        };
+        transition.topLinePvs = { WideToUtf8(completeLine) };
+        transition.hasSuggestedArrow = true;
+        transition.suggestedArrowFrom = UciToSquare(plan.moves.front(), 0);
+        transition.suggestedArrowTo = UciToSquare(plan.moves.front(), 2);
+        transition.holdMultiplier = 1.0;
+        destination.push_back(std::move(transition));
+
+        for (size_t i = 0; i < plan.moves.size(); ++i)
+        {
+            const std::string& move = plan.moves[i];
+            const Square from = UciToSquare(move, 0);
+            const Square to = UciToSquare(move, 2);
+            const PieceColor movingSide = turn;
+            const std::string beforeFen = ChesskitBuildFenFromBoard(board, turn, enPassant, 0, 1);
+
+            ChesskitApplyUciMoveToBoard(board, move, enPassant);
+            turn = Opponent(turn);
+
+            GifExportFrame pathway = source;
+            pathway.board = board;
+            pathway.turn = turn;
+            pathway.fen = ChesskitBuildFenFromBoard(board, turn, enPassant, 0, 1);
+            pathway.beforeFen = beforeFen;
+            pathway.from = from;
+            pathway.to = to;
+            pathway.mover = movingSide;
+            pathway.playedUci = move;
+            pathway.brilliantPathway = true;
+            pathway.isBrilliantPathwayReturn = false;
+            pathway.finalGameFrame = false;
+            pathway.resultStatusText.clear();
+            pathway.turnStatusText = TurnStatusForColor(pathway.turn);
+            pathway.brilliantPathwayStep = static_cast<int>(i) + 1;
+            pathway.brilliantPathwayStepCount = static_cast<int>(plan.moves.size());
+            pathway.brilliantPathwayFinal = i + 1 == plan.moves.size();
+            pathway.brilliantSimulationLineText = completeLine;
+            pathway.qualityKind = MoveQualityKind::None;
+            pathway.engineTopMove = false;
+            pathway.hasQualityMarker = false;
+            pathway.hasSuggestedArrow = i + 1 < plan.moves.size();
+            pathway.suggestedArrowFrom = pathway.hasSuggestedArrow ? UciToSquare(plan.moves[i + 1], 0) : Square{};
+            pathway.suggestedArrowTo = pathway.hasSuggestedArrow ? UciToSquare(plan.moves[i + 1], 2) : Square{};
+            pathway.holdMultiplier = pathway.brilliantPathwayFinal ? 2.0 : 1.0;
+
+            std::wostringstream caption;
+            caption << L"Best line simulation " << (i + 1) << L"/" << plan.moves.size()
+                << L" — " << Utf8ToWide(move);
+            if (pathway.brilliantPathwayFinal)
+            {
+                switch (plan.outcome)
+                {
+                case BrilliantPathwayOutcome::Checkmate:
+                    caption << L" — checkmate";
+                    pathway.turnStatusText = L"Checkmate in best line";
+                    break;
+                case BrilliantPathwayOutcome::MaterialWin:
+                    caption << L" — material fully won";
+                    if (plan.materialGainUnits > 0)
+                        caption << L" (+" << plan.materialGainUnits << L")";
+                    pathway.turnStatusText = L"Material fully won in best line";
+                    break;
+                case BrilliantPathwayOutcome::PositionalAdvantage:
+                    caption << L" — positional advantage";
+                    pathway.turnStatusText = L"Best-line positional advantage";
+                    break;
+                default:
+                    break;
+                }
+            }
+            pathway.caption = caption.str();
+            pathway.topLineTexts = {
+                L"Best line: " + completeLine,
+                pathway.brilliantPathwayFinal
+                    ? (L"Outcome: " + outcomeText)
+                    : (L"Next: " + Utf8ToWide(plan.moves[i + 1]))
+            };
+            pathway.topLinePvs = { WideToUtf8(completeLine) };
+            destination.push_back(std::move(pathway));
+        }
+    }
+
+    BrilliantPathwayInsertStats InsertBrilliantPathwayFrames(std::vector<GifExportFrame>& frames) const
+    {
+        BrilliantPathwayInsertStats stats;
+        if (frames.empty())
+            return stats;
+
+        std::vector<GifExportFrame> expanded;
+        expanded.reserve(frames.size() * 2u);
+        for (size_t frameIndex = 0; frameIndex < frames.size(); ++frameIndex)
+        {
+            const GifExportFrame& frame = frames[frameIndex];
+            expanded.push_back(frame);
+            if (frame.brilliantPathway || frame.qualityKind != MoveQualityKind::Brilliant)
+                continue;
+
+            ++stats.brilliantMoves;
+            const std::vector<BrilliantPathwayPlan> plans = BuildBrilliantPathwayPlans(frame);
+            if (plans.empty())
+            {
+                ++stats.missingVerifiedContinuation;
+                continue;
+            }
+
+            const BrilliantPathwayPlan& selectedPlan = plans.front();
+            if (MainLineCompletesBrilliantPathwayPlan(
+                frames, frameIndex, selectedPlan))
+            {
+                ++stats.skippedBecauseMainLineCompleted;
+                continue;
+            }
+
+            const size_t beforePathwayCount = expanded.size();
+            AppendBrilliantPathwayFrames(expanded, frame, selectedPlan);
+            if (expanded.size() > beforePathwayCount)
+            {
+                ++stats.simulationsAdded;
+                GifExportFrame returnFrame = frame;
+                returnFrame.brilliantPathway = false;
+                returnFrame.isBrilliantPathwayReturn = true;
+                returnFrame.brilliantPathwayFinal = false;
+                returnFrame.brilliantPathwayStep = 0;
+                returnFrame.brilliantPathwayStepCount = 0;
+                returnFrame.brilliantSimulationLineText.clear();
+                returnFrame.holdMultiplier = 0.55;
+                returnFrame.caption = L"Return to game — " + frame.caption;
+                returnFrame.turnStatusText = TurnStatusForColor(returnFrame.turn);
+                expanded.push_back(std::move(returnFrame));
+            }
+        }
+        frames.swap(expanded);
+        return stats;
+    }
+
+    static int ExportStartFrameForPly(const std::vector<GifExportFrame>& frames, int ply)
+    {
+        if (frames.empty())
+            return 0;
+        ply = std::max(0, ply);
+        const int wantedHistoryIndex = ply - 1;
+        for (int i = 0; i < static_cast<int>(frames.size()); ++i)
+        {
+            const GifExportFrame& frame = frames[static_cast<size_t>(i)];
+            if (frame.brilliantPathway)
+                continue;
+            if ((ply == 0 && frame.historyIndex < 0) ||
+                (ply > 0 && frame.historyIndex == wantedHistoryIndex))
+            {
+                return i;
+            }
+        }
+        return ClampInt(ply, 0, static_cast<int>(frames.size()) - 1);
+    }
+
+    static int ExportEndFrameForPly(const std::vector<GifExportFrame>& frames, int ply)
+    {
+        if (frames.empty())
+            return 0;
+        ply = std::max(0, ply);
+        if (ply == 0)
+            return ExportStartFrameForPly(frames, 0);
+
+        const int wantedHistoryIndex = ply - 1;
+        int found = -1;
+        for (int i = 0; i < static_cast<int>(frames.size()); ++i)
+        {
+            if (frames[static_cast<size_t>(i)].historyIndex == wantedHistoryIndex)
+                found = i; // includes any pathway attached to the chosen move
+        }
+        return found >= 0
+            ? found
+            : ClampInt(ply, 0, static_cast<int>(frames.size()) - 1);
     }
 
     EngineSettings GifExportAnalysisSettings()
@@ -20577,18 +22929,53 @@ private:
                 frame.suggestedArrowTo = to;
             }
         }
+
+        if (frame.topLineTexts.empty())
+        {
+            for (const StockfishAnalysisLine& line : result.lines)
+            {
+                if (!line.pv.empty())
+                {
+                    frame.topLineTexts.push_back(FormatAnalysisLineText(line));
+                    frame.topLinePvs.push_back(line.pv);
+                }
+            }
+        }
+        else if (frame.topLinePvs.empty())
+        {
+            for (const StockfishAnalysisLine& line : result.lines)
+            {
+                if (!line.pv.empty())
+                    frame.topLinePvs.push_back(line.pv);
+            }
+        }
         return true;
     }
 
-    bool EnsureGifFrameEvaluationData(std::vector<GifExportFrame>& frames)
+    bool EnsureExportFrameEvaluationData(
+        std::vector<GifExportFrame>& frames,
+        bool evaluatePositions,
+        bool ensureLines,
+        bool ensureArrows)
     {
-        if (!gifExportEvaluatePosition_ || frames.empty())
+        if (!evaluatePositions || frames.empty())
             return true;
 
         bool needsAnyAnalysis = false;
         for (const GifExportFrame& frame : frames)
         {
-            if ((!frame.hasEval || !frame.hasQualityMarker) && !frame.fen.empty())
+            if (frame.fen.empty())
+                continue;
+
+            const bool canInventQuality =
+                frame.historyIndex >= 0 &&
+                !frame.beforeFen.empty() &&
+                !frame.playedUci.empty() &&
+                frame.mover != PieceColor::None;
+            const bool missingDecorations =
+                (ensureLines && (frame.topLineTexts.empty() || frame.topLinePvs.empty())) ||
+                (ensureArrows && !frame.hasSuggestedArrow);
+            if (!frame.hasEval || (canInventQuality && !frame.hasQualityMarker) || missingDecorations)
             {
                 needsAnyAnalysis = true;
                 break;
@@ -20632,9 +23019,15 @@ private:
                 continue;
 
             bool anyFilled = false;
-            if (!frame.hasEval)
+            const bool missingDecorations =
+                (ensureLines && (frame.topLineTexts.empty() || frame.topLinePvs.empty())) ||
+                (ensureArrows && !frame.hasSuggestedArrow);
+            if (!frame.hasEval || missingDecorations)
             {
-                const StockfishAnalysisResult& analyzed = analyzeCached(frame.fen, 1);
+                const int currentPositionMultiPv = ensureLines
+                    ? std::max(1, moveMultiPv)
+                    : 1;
+                const StockfishAnalysisResult& analyzed = analyzeCached(frame.fen, currentPositionMultiPv);
                 anyFilled = PopulateGifFrameFromAnalysisResult(frame, analyzed) || anyFilled;
             }
 
@@ -20667,10 +23060,24 @@ private:
                     frame.qualityKind = storedKind;
                     frame.engineTopMove = storedTopMove;
                     frame.hasQualityMarker = realKind;
+                    if (storedKind == MoveQualityKind::Brilliant)
+                    {
+                        if (!brilliantWhyText.empty())
+                            frame.brilliantWhyText = brilliantWhyText;
+                        else if (!captureTrapNote.empty())
+                            frame.brilliantWhyText = captureTrapNote;
+                    }
                     frame.hasAccuracyLoss = realKind;
                     frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
                         ? 0
                         : AccuracySummaryLossCp(quality.lossCp);
+                    frame.hasAccuracyWinPercentage = realKind;
+                    frame.accuracyWinPercentageLoss = storedKind == MoveQualityKind::ByTheBook
+                        ? 0.0
+                        : std::max(0.0, quality.winPercentageLoss);
+                    frame.moveAccuracyPercent = storedKind == MoveQualityKind::ByTheBook
+                        ? 100.0
+                        : MoveAccuracyFromWinPercentageLoss(frame.accuracyWinPercentageLoss);
                     anyFilled = anyFilled || realKind;
                 }
                 else if (before.ok && !before.engineError && !before.timedOut && !before.abandoned)
@@ -20691,6 +23098,13 @@ private:
                     frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
                         ? 0
                         : AccuracySummaryLossCp(quality.lossCp);
+                    frame.hasAccuracyWinPercentage = realKind;
+                    frame.accuracyWinPercentageLoss = storedKind == MoveQualityKind::ByTheBook
+                        ? 0.0
+                        : std::max(0.0, quality.winPercentageLoss);
+                    frame.moveAccuracyPercent = storedKind == MoveQualityKind::ByTheBook
+                        ? 100.0
+                        : MoveAccuracyFromWinPercentageLoss(frame.accuracyWinPercentageLoss);
                     anyFilled = anyFilled || realKind;
                 }
             }
@@ -20706,6 +23120,8 @@ private:
     {
         double whiteAccuracySum = 0.0;
         double blackAccuracySum = 0.0;
+        double whiteAccuracyReciprocalSum = 0.0;
+        double blackAccuracyReciprocalSum = 0.0;
         long long whiteLossSum = 0;
         long long blackLossSum = 0;
         int whiteCount = 0;
@@ -20716,16 +23132,25 @@ private:
             if (frame.historyIndex >= 0 && frame.hasAccuracyLoss)
             {
                 const int loss = AccuracySummaryLossCp(frame.accuracyLossCp);
-                const double moveAccuracy = MoveAccuracyFromLossCp(loss);
+                double moveAccuracy = 0.0;
+                if (frame.moveAccuracyPercent > 0.0 && std::isfinite(frame.moveAccuracyPercent))
+                    moveAccuracy = std::max(1.0, std::min(100.0, frame.moveAccuracyPercent));
+                else if (frame.hasAccuracyWinPercentage)
+                    moveAccuracy = MoveAccuracyFromWinPercentageLoss(frame.accuracyWinPercentageLoss);
+                else
+                    moveAccuracy = MoveAccuracyFromLossCp(loss);
+
                 if (frame.mover == PieceColor::White)
                 {
                     whiteAccuracySum += moveAccuracy;
+                    whiteAccuracyReciprocalSum += 1.0 / std::max(1.0, moveAccuracy);
                     whiteLossSum += loss;
                     ++whiteCount;
                 }
                 else if (frame.mover == PieceColor::Black)
                 {
                     blackAccuracySum += moveAccuracy;
+                    blackAccuracyReciprocalSum += 1.0 / std::max(1.0, moveAccuracy);
                     blackLossSum += loss;
                     ++blackCount;
                 }
@@ -20734,12 +23159,10 @@ private:
             frame.whiteAccuracyMoveCount = whiteCount;
             frame.blackAccuracyMoveCount = blackCount;
             frame.hasAccuracySummary = whiteCount > 0 || blackCount > 0;
-            frame.whiteAccuracyPercent = whiteCount > 0
-                ? whiteAccuracySum / static_cast<double>(whiteCount)
-                : 0.0;
-            frame.blackAccuracyPercent = blackCount > 0
-                ? blackAccuracySum / static_cast<double>(blackCount)
-                : 0.0;
+            frame.whiteAccuracyPercent = AggregateMoveAccuracy(
+                whiteAccuracySum, whiteAccuracyReciprocalSum, whiteCount);
+            frame.blackAccuracyPercent = AggregateMoveAccuracy(
+                blackAccuracySum, blackAccuracyReciprocalSum, blackCount);
 
             const double whiteAverageLoss = whiteCount > 0
                 ? static_cast<double>(whiteLossSum) / static_cast<double>(whiteCount)
@@ -20907,9 +23330,9 @@ private:
         GifDrawSpriteRect(dc, sprite, squareRect, std::max(2, squareW / 10));
     }
 
-    void GifDrawPiece(HDC dc, const Piece& piece, const RECT& squareRect, HFONT pieceFont) const
+    void ExportDrawPiece(HDC dc, const Piece& piece, const RECT& squareRect, HFONT pieceFont, bool useAssetPieces) const
     {
-        if (gifExportUseAssetPieces_)
+        if (useAssetPieces)
         {
             const GifPieceSprite* sprite = GifSpriteForPiece(piece);
             if (sprite && sprite->valid())
@@ -20941,6 +23364,119 @@ private:
         GifDrawCenteredText(dc, glyph, squareRect, pieceFont, fill, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
+    void GifDrawPiece(HDC dc, const Piece& piece, const RECT& squareRect, HFONT pieceFont) const
+    {
+        ExportDrawPiece(dc, piece, squareRect, pieceFont, gifExportUseAssetPieces_);
+    }
+
+    static std::wstring ExportFrameTurnOrResultText(const GifExportFrame& frame)
+    {
+        if (frame.finalGameFrame && !frame.resultStatusText.empty())
+            return frame.resultStatusText;
+        return frame.turnStatusText;
+    }
+
+    static std::wstring ExportFrameClockText(const GifExportFrame& frame)
+    {
+        if (!frame.hasClockSnapshot)
+            return L"";
+        return L"W " + FormatClockMilliseconds(frame.whiteClockAfterMs) +
+            L"   B " + FormatClockMilliseconds(frame.blackClockAfterMs);
+    }
+
+    static std::wstring ExportFrameAnalysisText(const GifExportFrame& frame)
+    {
+        if (frame.analysisEngineName.empty() && frame.analysisDepth <= 0)
+            return L"";
+
+        std::wostringstream out;
+        if (!frame.analysisEngineName.empty())
+            out << frame.analysisEngineName;
+        else
+            out << L"Analysis";
+        out << L"  depth ";
+        if (frame.analysisDepth > 0)
+            out << frame.analysisDepth;
+        else
+            out << L"--";
+        out << L"/" << std::max(1, frame.analysisTargetDepth > 0 ? frame.analysisTargetDepth : 60);
+        return out.str();
+    }
+
+    void ExportDrawCapturedMaterialRow(
+        HDC dc,
+        const Board& board,
+        PieceColor capturedColor,
+        int rowAdvantage,
+        const RECT& rowRect,
+        HFONT countFont,
+        HFONT pieceFont,
+        HFONT advantageFont,
+        bool useAssetPieces) const
+    {
+        (void)countFont; // retained in the signature for the shared GIF/MP4 call sites
+        if (!dc || capturedColor == PieceColor::None ||
+            rowRect.right <= rowRect.left || rowRect.bottom <= rowRect.top)
+        {
+            return;
+        }
+
+        const int rowH = std::max(1, static_cast<int>(rowRect.bottom - rowRect.top));
+        const int advantageWidth = rowAdvantage > 0 ? std::max(50, rowH * 2) : 0;
+        const int availableWidth = std::max(1,
+            static_cast<int>(rowRect.right - rowRect.left) - advantageWidth -
+            (advantageWidth > 0 ? 6 : 0));
+
+        const PieceType types[] = {
+            PieceType::Queen, PieceType::Rook, PieceType::Bishop,
+            PieceType::Knight, PieceType::Pawn
+        };
+        int capturedCount = 0;
+        for (PieceType type : types)
+            capturedCount += CapturedPieceCountOnBoard(board, capturedColor, type);
+
+        int iconSize = std::max(12, rowH - 1);
+        double advance = iconSize * 0.76;
+        if (capturedCount > 0 && advance * capturedCount > availableWidth)
+        {
+            advance = std::max(7.0,
+                static_cast<double>(availableWidth) / static_cast<double>(capturedCount));
+            iconSize = std::max(10,
+                std::min(iconSize, static_cast<int>(std::floor(advance / 0.76))));
+        }
+
+        double x = static_cast<double>(rowRect.left);
+        for (PieceType type : types)
+        {
+            const int count = CapturedPieceCountOnBoard(board, capturedColor, type);
+            for (int i = 0; i < count; ++i)
+            {
+                if (x + iconSize > rowRect.left + availableWidth + 1)
+                    break;
+                const int left = static_cast<int>(std::lround(x));
+                const int top = rowRect.top + std::max(0, (rowH - iconSize) / 2);
+                const RECT iconRect{ left, top, left + iconSize, top + iconSize };
+                ExportDrawPiece(dc, Piece{ type, capturedColor }, iconRect,
+                    pieceFont, useAssetPieces);
+                x += advance;
+            }
+        }
+
+        if (rowAdvantage > 0 && advantageFont)
+        {
+            const std::wstring advantage = L"+" + std::to_wstring(rowAdvantage);
+            RECT advantageRect{
+                rowRect.right - advantageWidth,
+                rowRect.top - 1,
+                rowRect.right,
+                rowRect.bottom + 1
+            };
+            GifDrawCenteredText(dc, advantage, advantageRect, advantageFont,
+                RGB(255, 255, 255),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
     void GifDrawEvalBar(HDC dc, const GifExportFrame& frame, const RECT& barRect) const
     {
         GifFillRect(dc, barRect.left, barRect.top, barRect.right, barRect.bottom, RGB(25, 25, 25));
@@ -20948,7 +23484,9 @@ private:
         float whiteFraction = 0.5f;
         if (frame.hasEval)
         {
-            const int cp = frame.evalHasMate ? (frame.evalWhiteMate >= 0 ? 6000 : -6000) : ClampInt(frame.evalWhiteCp, -3000, 3000);
+            const int cp = frame.evalHasMate
+                ? MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, 6000)
+                : ClampInt(frame.evalWhiteCp, -3000, 3000);
             whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
             whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
         }
@@ -20970,18 +23508,15 @@ private:
 
         if (frame.hasEval)
         {
-            std::wstring evalText = frame.evalText;
+            std::wstring evalText = frame.evalHasMate
+                ? FormatMateEvaluationText(frame.evalWhiteMate, frame.evalWhiteCp)
+                : frame.evalText;
             if (evalText.empty())
             {
-                if (frame.evalHasMate)
-                    evalText = L"M" + std::to_wstring(std::abs(frame.evalWhiteMate));
-                else
-                {
-                    std::wostringstream oss;
-                    oss.setf(std::ios::fixed);
-                    oss << std::setprecision(2) << (static_cast<double>(frame.evalWhiteCp) / 100.0);
-                    evalText = oss.str();
-                }
+                std::wostringstream oss;
+                oss.setf(std::ios::fixed);
+                oss << std::setprecision(2) << (static_cast<double>(frame.evalWhiteCp) / 100.0);
+                evalText = oss.str();
             }
             if (frame.evalDepth > 0 && evalText.find(L" d") == std::wstring::npos)
                 evalText += L" d" + std::to_wstring(frame.evalDepth);
@@ -21103,18 +23638,103 @@ private:
         SelectObject(dc, previousFont);
     }
 
+    static std::wstring ExportTrimWide(std::wstring text)
+    {
+        while (!text.empty() && std::iswspace(text.front()))
+            text.erase(text.begin());
+        while (!text.empty() && std::iswspace(text.back()))
+            text.pop_back();
+        return text;
+    }
+
+    static std::wstring ExportJoinUciMoves(const std::vector<std::string>& moves, size_t maxMoves = 12)
+    {
+        std::wstring joined;
+        const size_t count = std::min(maxMoves, moves.size());
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (!joined.empty())
+                joined += L" ";
+            joined += Utf8ToWide(moves[i]);
+        }
+        if (moves.size() > count)
+            joined += L" ...";
+        return joined;
+    }
+
+    std::wstring BrilliantWhyExportText(const GifExportFrame& frame) const
+    {
+        std::wstring why = ExportTrimWide(StripLeadingSeparatorForUi(frame.brilliantWhyText));
+        std::wstring lowerWhy = why;
+        std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+            });
+
+        if (lowerWhy.rfind(L"why?", 0) == 0)
+        {
+            why = ExportTrimWide(why.substr(4));
+            lowerWhy = why;
+            std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
+                return static_cast<wchar_t>(std::towlower(ch));
+                });
+        }
+
+        std::wstring reason = why;
+        std::wstring lineText = ExportTrimWide(frame.brilliantSimulationLineText);
+        const size_t lineKeyword = lowerWhy.find(L"line ");
+        if (lineKeyword != std::wstring::npos)
+        {
+            reason = why.substr(0, lineKeyword);
+            while (!reason.empty() &&
+                (std::iswspace(reason.back()) || reason.back() == L'|' || reason.back() == L',' ||
+                    reason.back() == L';' || reason.back() == L'-' || reason.back() == L':'))
+            {
+                reason.pop_back();
+            }
+            reason = ExportTrimWide(reason);
+
+            if (lineText.empty())
+            {
+                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(
+                    WideToUtf8(why.substr(lineKeyword + 5)));
+                lineText = ExportJoinUciMoves(whyMoves);
+            }
+        }
+
+        if (lineText.empty() && !frame.topLinePvs.empty())
+        {
+            std::vector<std::string> moves = SplitUciPvMoves(frame.topLinePvs.front());
+            if (!moves.empty() && !frame.playedUci.empty() &&
+                ExportLowerAscii(moves.front()) == ExportLowerAscii(frame.playedUci))
+            {
+                moves.erase(moves.begin());
+            }
+            lineText = ExportJoinUciMoves(moves);
+        }
+
+        reason = ExportTrimWide(reason);
+        if (reason.empty())
+            reason = L"Best continuation";
+
+        std::wstring text = L"Why? " + reason;
+        if (!lineText.empty())
+            text += L" | " + lineText;
+        return text;
+    }
+
     void GifDrawBrilliantWhyBox(HDC dc, const GifExportFrame& frame, const RECT& rect, HFONT font) const
     {
         if (!dc || !font)
             return;
 
-        std::wstring why = StripLeadingSeparatorForUi(frame.brilliantWhyText);
-        if (why.empty())
+        const std::wstring text = BrilliantWhyExportText(frame);
+        if (text.empty())
             return;
-        std::wstring text = L"Why? " + why;
 
-        HBRUSH fill = CreateSolidBrush(RGB(255, 255, 255));
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(40, 40, 40));
+        // Match the live GUI's dark teal Brilliant explanation card rather than
+        // the old generic white export box.
+        HBRUSH fill = CreateSolidBrush(RGB(24, 50, 52));
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(56, 91, 92));
         HGDIOBJ oldBrush = SelectObject(dc, fill);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 10, 10);
@@ -21123,17 +23743,27 @@ private:
         DeleteObject(fill);
         DeleteObject(pen);
 
-        const int boxH = rect.bottom - rect.top;
+        const int boxH = std::max(1, static_cast<int>(rect.bottom - rect.top));
         const int iconSize = std::max(11, boxH - 8);
-        const int iconLeft = rect.left + 6;
+        const int iconLeft = rect.left + 7;
         const int iconTop = rect.top + (boxH - iconSize) / 2;
         RECT iconRect{ iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize };
         if (qualityBrilliantGifSprite_.valid())
+        {
             GifDrawSpriteRect(dc, qualityBrilliantGifSprite_, iconRect, 0);
+        }
+        else
+        {
+            HBRUSH iconFill = CreateSolidBrush(RGB(72, 205, 199));
+            HGDIOBJ previous = SelectObject(dc, iconFill);
+            Ellipse(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom);
+            SelectObject(dc, previous);
+            DeleteObject(iconFill);
+        }
 
-        RECT textRect{ rect.left + 6 + iconSize + 6, rect.top + 1, rect.right - 6, rect.bottom - 1 };
+        RECT textRect{ rect.left + 7 + iconSize + 7, rect.top + 1, rect.right - 7, rect.bottom - 1 };
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(18, 18, 18));
+        SetTextColor(dc, RGB(234, 247, 246));
         HFONT previousFont = static_cast<HFONT>(SelectObject(dc, font));
         DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -21178,20 +23808,31 @@ private:
 
         const int margin = 24;
         const int headerHeight = gifExportShowEloAccuracy_ ? 62 : 52;
-        const int lineCount = gifExportShowLines_ ? std::min(3, static_cast<int>(frame.topLineTexts.size())) : 0;
-        const bool showBrilliantWhy = gifExportShowLines_ && frame.qualityKind == MoveQualityKind::Brilliant && !frame.brilliantWhyText.empty();
-        const int extraLinesHeight = gifExportShowLines_ ? (lineCount * 18 + (showBrilliantWhy ? 24 : 0) + ((lineCount > 0 && showBrilliantWhy) ? 4 : 0)) : 0;
-        const int footerHeight = 58 + extraLinesHeight;
+        const int materialRowHeight = ClampInt(static_cast<int>(height / 30u), 18, 26);
+        const int materialGap = 5;
+        const int topMaterialReserve = materialRowHeight + materialGap;
+        const int bottomMaterialReserve = materialRowHeight + materialGap + 2;
+        const bool showExportLinesForFrame = gifExportShowLines_ || frame.brilliantPathway ||
+            frame.qualityKind == MoveQualityKind::Brilliant;
+        const int lineCount = showExportLinesForFrame ? std::min(3, static_cast<int>(frame.topLineTexts.size())) : 0;
+        const bool showBrilliantWhy = showExportLinesForFrame &&
+            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
+        const int extraLinesHeight = showExportLinesForFrame
+            ? (lineCount * 18 + (showBrilliantWhy ? 24 : 0) + ((lineCount > 0 && showBrilliantWhy) ? 4 : 0))
+            : 0;
+        const int footerBaseHeight = frame.hasClockSnapshot ? 76 : 58;
+        const int footerHeight = footerBaseHeight + extraLinesHeight + bottomMaterialReserve;
         const int evalReserve = gifExportEvaluatePosition_ ? 56 : 0;
         const int boardSize = std::min<int>(
             static_cast<int>(width) - margin * 2 - evalReserve,
-            static_cast<int>(height) - headerHeight - footerHeight - margin);
+            static_cast<int>(height) - headerHeight - topMaterialReserve - footerHeight - margin);
         const int squareSize = std::max(1, boardSize / 8);
         const int exactBoardSize = squareSize * 8;
         const int boardAreaLeft = margin + evalReserve;
         const int boardAreaWidth = static_cast<int>(width) - margin - boardAreaLeft;
         const int boardLeft = boardAreaLeft + std::max(0, (boardAreaWidth - exactBoardSize) / 2);
-        const int boardTop = headerHeight;
+        const int boardTop = headerHeight + topMaterialReserve;
         RECT evalBarRect{ boardLeft - 34, boardTop + 8, boardLeft - 18, boardTop + exactBoardSize - 8 };
 
         GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(30, 30, 30));
@@ -21206,6 +23847,15 @@ private:
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         HFONT linesFont = CreateFontW(-12, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_MODERN, L"Consolas");
+        HFONT materialCountFont = CreateFontW(-std::max(10, materialRowHeight / 2), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialAdvantageFont = CreateFontW(-std::max(15, materialRowHeight * 3 / 4), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialPieceFont = CreateFontW(-std::max(15, materialRowHeight - 4), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
         HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.80), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
@@ -21215,7 +23865,10 @@ private:
         RECT headerRect = gifExportShowEloAccuracy_
             ? RECT{ margin, 3, static_cast<int>(width) - margin, 32 }
         : RECT{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
-        GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, headerRect, headerFont, RGB(245, 245, 245),
+        const std::wstring gifHeaderText = frame.brilliantPathway
+            ? (L"BEST LINE SIMULATION  |  " + whiteName + L"  vs  " + blackName)
+            : (whiteName + L"  vs  " + blackName);
+        GifDrawCenteredText(dc, gifHeaderText, headerRect, headerFont, RGB(245, 245, 245),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         if (gifExportShowEloAccuracy_)
@@ -21239,6 +23892,23 @@ private:
         if (gifExportEvaluatePosition_)
             GifDrawEvalBar(dc, frame, evalBarRect);
 
+        const PieceColor bottomSide = playerColor_;
+        const PieceColor topSide = Opponent(bottomSide);
+        const int topSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, topSide));
+        const int bottomSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+        const RECT topMaterialRect{
+            boardLeft,
+            boardTop - materialGap - materialRowHeight,
+            boardLeft + exactBoardSize,
+            boardTop - materialGap
+        };
+        ExportDrawCapturedMaterialRow(
+            dc, frame.board, bottomSide, topSideAdvantage,
+            topMaterialRect, materialCountFont, materialPieceFont,
+            materialAdvantageFont, gifExportUseAssetPieces_);
+
         Square checkedKing{};
         if (IsKingInCheck(frame.board, frame.turn))
             checkedKing = FindKing(frame.board, frame.turn);
@@ -21252,11 +23922,17 @@ private:
                 const Square square{ boardRow, boardCol };
                 const bool light = ((boardRow + boardCol) % 2) == 0;
 
-                COLORREF squareColor = light ? RGB(238, 238, 210) : RGB(118, 150, 86);
+                COLORREF squareColor = frame.brilliantPathway
+                    ? (light ? RGB(211, 213, 215) : RGB(112, 116, 120))
+                    : (light ? RGB(238, 238, 210) : RGB(118, 150, 86));
                 if ((frame.from.valid() && square == frame.from) || (frame.to.valid() && square == frame.to))
-                    squareColor = light ? RGB(246, 246, 105) : RGB(186, 202, 68);
+                {
+                    squareColor = frame.brilliantPathway
+                        ? (light ? RGB(177, 181, 185) : RGB(76, 81, 86))
+                        : (light ? RGB(246, 246, 105) : RGB(186, 202, 68));
+                }
                 if (checkedKing.valid() && square == checkedKing)
-                    squareColor = RGB(225, 78, 69);
+                    squareColor = frame.brilliantPathway ? RGB(152, 94, 94) : RGB(225, 78, 69);
 
                 const int left = boardLeft + displayCol * squareSize;
                 const int top = boardTop + displayRow * squareSize;
@@ -21267,21 +23943,27 @@ private:
                 {
                     const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
                     RECT coordRect{ left + squareSize - 18, top + squareSize - 18, left + squareSize - 2, top + squareSize - 1 };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(95, 99, 103) : RGB(224, 226, 228))
+                        : (light ? RGB(118, 150, 86) : RGB(238, 238, 210));
                     GifDrawCenteredText(dc, fileText, coordRect, smallFont,
-                        light ? RGB(118, 150, 86) : RGB(238, 238, 210), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
 
                 if (displayCol == 0)
                 {
                     const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
                     RECT coordRect{ left + 2, top + 1, left + 18, top + 19 };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(95, 99, 103) : RGB(224, 226, 228))
+                        : (light ? RGB(118, 150, 86) : RGB(238, 238, 210));
                     GifDrawCenteredText(dc, rankText, coordRect, smallFont,
-                        light ? RGB(118, 150, 86) : RGB(238, 238, 210), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 }
             }
         }
 
-        if (gifExportEvaluatePosition_ && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
+        if ((gifExportEvaluatePosition_ || frame.brilliantPathway) && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
             GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo, boardLeft, boardTop, squareSize);
 
         for (int displayRow = 0; displayRow < 8; ++displayRow)
@@ -21306,8 +23988,21 @@ private:
         RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + exactBoardSize + 1, boardTop + exactBoardSize + 1 };
         FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
 
-        int footerCursorY = boardTop + exactBoardSize + 8;
-        if (gifExportShowLines_)
+        const RECT bottomMaterialRect{
+            boardLeft,
+            boardTop + exactBoardSize + materialGap,
+            boardLeft + exactBoardSize,
+            boardTop + exactBoardSize + materialGap + materialRowHeight
+        };
+        ExportDrawCapturedMaterialRow(
+            dc, frame.board, topSide, bottomSideAdvantage,
+            bottomMaterialRect, materialCountFont, materialPieceFont,
+            materialAdvantageFont, gifExportUseAssetPieces_);
+
+        // Principal variation line 1 and the optional lines 2/3 now begin below
+        // the captured-material shelf instead of competing with it.
+        int footerCursorY = bottomMaterialRect.bottom + materialGap;
+        if (showExportLinesForFrame)
         {
             const int linesLeft = boardLeft;
             const int linesRight = boardLeft + exactBoardSize;
@@ -21332,19 +24027,47 @@ private:
         }
 
         std::wstring footer = frame.caption;
-        if (frameIndex + 1 == frameCount)
-        {
-            const std::wstring result = Utf8ToWide(CurrentPgnResult());
-            if (!result.empty() && result != L"*")
-                footer += L"   Result: " + result;
-        }
-        RECT footerRect{ margin, footerCursorY, static_cast<int>(width) - 100, static_cast<int>(height) - 4 };
+        const std::wstring turnOrResult = ExportFrameTurnOrResultText(frame);
+        if (!turnOrResult.empty())
+            footer += L"   •   " + turnOrResult;
+
+        const int infoLineHeight = frame.hasClockSnapshot ? 22 : 0;
+        const int footerBottom = static_cast<int>(height) - 4;
+        const int captionBottom = std::max(footerCursorY + 22, footerBottom - infoLineHeight);
+        RECT footerRect{ margin, footerCursorY, static_cast<int>(width) - 100, captionBottom };
         GifDrawCenteredText(dc, footer, footerRect, footerFont, RGB(245, 245, 245),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        RECT counterRect{ static_cast<int>(width) - 96, footerCursorY,
-            static_cast<int>(width) - margin, static_cast<int>(height) - 4 };
-        GifDrawCenteredText(dc, std::to_wstring(frameIndex + 1) + L"/" + std::to_wstring(frameCount), counterRect,
+        if (frame.hasClockSnapshot)
+        {
+            std::wstring info = ExportFrameClockText(frame);
+            const std::wstring analysis = ExportFrameAnalysisText(frame);
+            if (!analysis.empty())
+                info += L"   •   " + analysis;
+            RECT infoRect{ margin, captionBottom - 1, static_cast<int>(width) - margin, footerBottom };
+            GifDrawCenteredText(dc, info, infoRect, smallFont, RGB(205, 210, 214),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        else
+        {
+            const std::wstring analysis = ExportFrameAnalysisText(frame);
+            if (!analysis.empty())
+            {
+                RECT analysisRect{ margin, std::max(footerCursorY, footerBottom - 21),
+                    static_cast<int>(width) - margin, footerBottom };
+                GifDrawCenteredText(dc, analysis, analysisRect, smallFont, RGB(205, 210, 214),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+
+        RECT counterRect{ static_cast<int>(width) - 128, footerCursorY,
+            static_cast<int>(width) - margin, captionBottom };
+        const std::wstring gifCounterText = frame.brilliantPathway
+            ? (frame.brilliantPathwayStep > 0
+                ? (L"Line " + std::to_wstring(frame.brilliantPathwayStep) + L"/" + std::to_wstring(frame.brilliantPathwayStepCount))
+                : L"Best line preview")
+            : (std::to_wstring(frameIndex + 1) + L"/" + std::to_wstring(frameCount));
+        GifDrawCenteredText(dc, gifCounterText, counterRect,
             smallFont, RGB(185, 185, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         GdiFlush();
@@ -21356,6 +24079,12 @@ private:
 
         if (pieceFont)
             DeleteObject(pieceFont);
+        if (materialPieceFont)
+            DeleteObject(materialPieceFont);
+        if (materialAdvantageFont)
+            DeleteObject(materialAdvantageFont);
+        if (materialCountFont)
+            DeleteObject(materialCountFont);
         if (linesFont)
             DeleteObject(linesFont);
         if (accuracyFont)
@@ -21370,6 +24099,2084 @@ private:
         DeleteDC(dc);
         DeleteObject(bitmap);
         return true;
+    }
+
+    static void Mp4DrawPanel(HDC dc, const RECT& rect, COLORREF fillColor, COLORREF borderColor, int radius = 12)
+    {
+        HBRUSH fill = CreateSolidBrush(fillColor);
+        HPEN border = CreatePen(PS_SOLID, 1, borderColor);
+        HGDIOBJ oldBrush = fill ? SelectObject(dc, fill) : nullptr;
+        HGDIOBJ oldPen = border ? SelectObject(dc, border) : nullptr;
+        RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        if (oldBrush)
+            SelectObject(dc, oldBrush);
+        if (oldPen)
+            SelectObject(dc, oldPen);
+        if (fill)
+            DeleteObject(fill);
+        if (border)
+            DeleteObject(border);
+    }
+
+    static int Mp4FrameScoreCp(const GifExportFrame& frame)
+    {
+        if (!frame.hasEval)
+            return 0;
+        if (frame.evalHasMate)
+            return MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, 5000);
+        return ClampInt(frame.evalWhiteCp, -5000, 5000);
+    }
+
+    static std::wstring Mp4FrameEvalText(const GifExportFrame& frame)
+    {
+        if (!frame.hasEval)
+            return L"0.00";
+        if (frame.evalHasMate)
+            return FormatMateEvaluationText(frame.evalWhiteMate, frame.evalWhiteCp);
+        if (!frame.evalText.empty())
+            return frame.evalText;
+        std::wostringstream out;
+        out.setf(std::ios::fixed);
+        out << std::setprecision(2) << static_cast<double>(frame.evalWhiteCp) / 100.0;
+        return out.str();
+    }
+
+    void Mp4DrawEvalBar(HDC dc, const GifExportFrame& frame, const RECT& barRect, int fontPx) const
+    {
+        GifFillRect(dc, barRect.left, barRect.top, barRect.right, barRect.bottom, RGB(18, 20, 22));
+
+        float whiteFraction = 0.5f;
+        if (frame.hasEval)
+        {
+            const int cp = frame.evalHasMate
+                ? MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, 6000)
+                : ClampInt(frame.evalWhiteCp, -3000, 3000);
+            whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
+            whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
+        }
+
+        const int barHeight = std::max(1, static_cast<int>(barRect.bottom - barRect.top));
+        const int whiteHeight = static_cast<int>(barHeight * whiteFraction + 0.5f);
+        GifFillRect(dc, barRect.left, barRect.bottom - whiteHeight, barRect.right, barRect.bottom, RGB(238, 239, 241));
+        FrameRect(dc, const_cast<RECT*>(&barRect), static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+
+        HFONT evalFont = CreateFontW(-std::max(12, fontPx), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        const std::wstring evalText = Mp4FrameEvalText(frame);
+        const int labelW = std::max(58, static_cast<int>(barRect.right - barRect.left) + 42);
+        const int centerY = (barRect.top + barRect.bottom) / 2;
+        RECT labelRect{ (barRect.left + barRect.right - labelW) / 2, centerY - 18,
+            (barRect.left + barRect.right + labelW) / 2, centerY + 18 };
+        Mp4DrawPanel(dc, labelRect, RGB(10, 12, 14), RGB(86, 92, 98), 8);
+        GifDrawCenteredText(dc, evalText, labelRect, evalFont, RGB(248, 249, 250),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (evalFont)
+            DeleteObject(evalFont);
+    }
+
+    void Mp4DrawEvaluationGraph(
+        HDC dc,
+        const std::vector<GifExportFrame>& frames,
+        int activeFrameIndex,
+        const RECT& panel,
+        HFONT titleFont,
+        HFONT textFont) const
+    {
+        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
+        RECT titleRect{ panel.left + 14, panel.top + 8, panel.right - 14, panel.top + 34 };
+        GifDrawCenteredText(dc, L"Evaluation graph", titleRect, titleFont, RGB(245, 247, 249),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        RECT graph{ panel.left + 14, panel.top + 38, panel.right - 14, panel.bottom - 14 };
+        GifFillRect(dc, graph.left, graph.top, graph.right, graph.bottom, RGB(22, 25, 28));
+        RECT plot{ graph.left + 38, graph.top + 5, graph.right - 5, graph.bottom - 5 };
+        if (plot.right <= plot.left || plot.bottom <= plot.top)
+            return;
+
+        HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(64, 69, 74));
+        HGDIOBJ oldPen = SelectObject(dc, gridPen);
+        const int midY = (plot.top + plot.bottom) / 2;
+        MoveToEx(dc, plot.left, midY, nullptr);
+        LineTo(dc, plot.right, midY);
+        for (int i = 1; i < 4; ++i)
+        {
+            const int x = plot.left + (plot.right - plot.left) * i / 4;
+            MoveToEx(dc, x, plot.top, nullptr);
+            LineTo(dc, x, plot.bottom);
+        }
+        SelectObject(dc, oldPen);
+        DeleteObject(gridPen);
+
+        RECT plusRect{ graph.left + 2, plot.top - 3, plot.left - 4, plot.top + 18 };
+        RECT zeroRect{ graph.left + 2, midY - 10, plot.left - 4, midY + 11 };
+        RECT minusRect{ graph.left + 2, plot.bottom - 18, plot.left - 4, plot.bottom + 3 };
+        GifDrawCenteredText(dc, L"+8", plusRect, textFont, RGB(154, 161, 168), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        GifDrawCenteredText(dc, L"0", zeroRect, textFont, RGB(154, 161, 168), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        GifDrawCenteredText(dc, L"-8", minusRect, textFont, RGB(154, 161, 168), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        if (frames.empty())
+            return;
+
+        std::vector<const GifExportFrame*> graphFrames;
+        graphFrames.reserve(frames.size());
+        for (const GifExportFrame& frame : frames)
+        {
+            // Gray-board pathway frames are an explanatory branch, not extra
+            // plies in the real game. Keep the graph's x-axis on game positions
+            // while the cursor remains parked on the source brilliant move.
+            if (!frame.brilliantPathway)
+                graphFrames.push_back(&frame);
+        }
+        if (graphFrames.empty())
+            return;
+
+        activeFrameIndex = ClampInt(activeFrameIndex, 0, static_cast<int>(frames.size()) - 1);
+        const int activeHistoryIndex = frames[static_cast<size_t>(activeFrameIndex)].historyIndex;
+        int activeGraphIndex = 0;
+        for (int i = 0; i < static_cast<int>(graphFrames.size()); ++i)
+        {
+            if (graphFrames[static_cast<size_t>(i)]->historyIndex <= activeHistoryIndex)
+                activeGraphIndex = i;
+            if (graphFrames[static_cast<size_t>(i)]->historyIndex == activeHistoryIndex)
+            {
+                activeGraphIndex = i;
+                break;
+            }
+        }
+
+        std::vector<POINT> points(graphFrames.size());
+        int carriedCp = 0;
+        for (size_t i = 0; i < graphFrames.size(); ++i)
+        {
+            const GifExportFrame& graphFrame = *graphFrames[i];
+            if (graphFrame.hasEval)
+                carriedCp = Mp4FrameScoreCp(graphFrame);
+            const double normalized = std::tanh(static_cast<double>(carriedCp) / 420.0);
+            const int x = graphFrames.size() <= 1
+                ? (plot.left + plot.right) / 2
+                : plot.left + static_cast<int>((plot.right - plot.left - 1) * i / (graphFrames.size() - 1));
+            const int y = midY - static_cast<int>(normalized * (plot.bottom - plot.top) * 0.45);
+            points[i] = POINT{ x, ClampInt(y, plot.top + 2, plot.bottom - 2) };
+        }
+
+        HPEN linePen = CreatePen(PS_SOLID, 3, RGB(234, 237, 240));
+        oldPen = SelectObject(dc, linePen);
+        MoveToEx(dc, points.front().x, points.front().y, nullptr);
+        for (size_t i = 1; i < points.size(); ++i)
+            LineTo(dc, points[i].x, points[i].y);
+        SelectObject(dc, oldPen);
+        DeleteObject(linePen);
+
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        HGDIOBJ oldDotPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        for (size_t i = 1; i < graphFrames.size(); ++i)
+        {
+            const GifExportFrame& frame = *graphFrames[i];
+            COLORREF color = frame.hasQualityMarker
+                ? GifColorRefFromBadgeColor(frame.qualityKind, frame.engineTopMove)
+                : RGB(116, 190, 150);
+            SetDCBrushColor(dc, color);
+            const int radius = static_cast<int>(i) == activeGraphIndex ? 6 : 4;
+            Ellipse(dc, points[i].x - radius, points[i].y - radius, points[i].x + radius + 1, points[i].y + radius + 1);
+        }
+        SelectObject(dc, oldDotPen);
+        SelectObject(dc, oldBrush);
+
+        HPEN cursorPen = CreatePen(PS_SOLID, 2, RGB(63, 205, 199));
+        oldPen = SelectObject(dc, cursorPen);
+        MoveToEx(dc, points[static_cast<size_t>(activeGraphIndex)].x, plot.top, nullptr);
+        LineTo(dc, points[static_cast<size_t>(activeGraphIndex)].x, plot.bottom);
+        SelectObject(dc, oldPen);
+        DeleteObject(cursorPen);
+
+        const std::wstring label = Mp4FrameEvalText(frames[static_cast<size_t>(activeFrameIndex)]);
+        RECT labelRect{ plot.left + 8, plot.top + 8, plot.left + 82, plot.top + 34 };
+        Mp4DrawPanel(dc, labelRect, RGB(238, 240, 242), RGB(96, 101, 106), 7);
+        GifDrawCenteredText(dc, label, labelRect, textFont, RGB(22, 25, 28),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    void Mp4DrawQualitySummary(
+        HDC dc,
+        const std::vector<GifExportFrame>& frames,
+        const RECT& panel,
+        HFONT titleFont,
+        HFONT textFont) const
+    {
+        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
+        RECT titleRect{ panel.left + 12, panel.top + 7, panel.right - 12, panel.top + 32 };
+        GifDrawCenteredText(dc, L"Move quality summary", titleRect, titleFont, RGB(245, 247, 249),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        int whiteCounts[kMoveQualityCount]{};
+        int blackCounts[kMoveQualityCount]{};
+        for (const GifExportFrame& frame : frames)
+        {
+            if (frame.historyIndex < 0 || !frame.hasQualityMarker)
+                continue;
+            const int index = QualityStatsIndex(frame.qualityKind);
+            if (index < 0 || index >= kMoveQualityCount)
+                continue;
+            if (frame.mover == PieceColor::White)
+                ++whiteCounts[index];
+            else if (frame.mover == PieceColor::Black)
+                ++blackCounts[index];
+        }
+
+        static const MoveQualityKind kinds[] = {
+            MoveQualityKind::Brilliant,
+            MoveQualityKind::Great,
+            MoveQualityKind::Best,
+            MoveQualityKind::Excellent,
+            MoveQualityKind::Good,
+            MoveQualityKind::ByTheBook,
+            MoveQualityKind::Inaccuracy,
+            MoveQualityKind::Mistake,
+            MoveQualityKind::Blunder
+        };
+
+        const int headerY = panel.top + 35;
+        RECT whiteHeader{ panel.right - 70, headerY, panel.right - 42, headerY + 20 };
+        RECT blackHeader{ panel.right - 38, headerY, panel.right - 10, headerY + 20 };
+        GifDrawCenteredText(dc, L"W", whiteHeader, textFont, RGB(220, 223, 226), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        GifDrawCenteredText(dc, L"B", blackHeader, textFont, RGB(220, 223, 226), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        const int availableH = std::max(1, static_cast<int>(panel.bottom - (headerY + 22) - 8));
+        const int rowH = std::max(20, availableH / static_cast<int>(_countof(kinds)));
+        for (int row = 0; row < static_cast<int>(_countof(kinds)); ++row)
+        {
+            const MoveQualityKind kind = kinds[row];
+            const int index = QualityStatsIndex(kind);
+            const int y = headerY + 22 + row * rowH;
+            RECT iconRect{ panel.left + 10, y + 2, panel.left + 10 + std::min(20, rowH - 4), y + 2 + std::min(20, rowH - 4) };
+            const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(kind, false);
+            if (sprite && sprite->valid())
+                GifDrawSpriteRect(dc, *sprite, iconRect, 0);
+            else
+            {
+                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+                HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(dc, GifColorRefFromBadgeColor(kind, false));
+                Ellipse(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+            }
+
+            RECT labelRect{ iconRect.right + 7, y, panel.right - 76, y + rowH };
+            GifDrawCenteredText(dc, MoveQualityKindText(kind), labelRect, textFont, RGB(231, 234, 237),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT whiteRect{ panel.right - 70, y, panel.right - 42, y + rowH };
+            RECT blackRect{ panel.right - 38, y, panel.right - 10, y + rowH };
+            GifDrawCenteredText(dc, std::to_wstring(index >= 0 ? whiteCounts[index] : 0), whiteRect, textFont,
+                RGB(231, 234, 237), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            GifDrawCenteredText(dc, std::to_wstring(index >= 0 ? blackCounts[index] : 0), blackRect, textFont,
+                RGB(231, 234, 237), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+
+    void Mp4DrawMoveList(
+        HDC dc,
+        const std::vector<GifExportFrame>& frames,
+        int activePly,
+        const RECT& panel,
+        HFONT titleFont,
+        HFONT textFont) const
+    {
+        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
+        RECT titleRect{ panel.left + 12, panel.top + 7, panel.right - 12, panel.top + 32 };
+        GifDrawCenteredText(dc, L"Moves / active position", titleRect, titleFont, RGB(245, 247, 249),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        if (history_.empty())
+        {
+            RECT emptyRect{ panel.left + 12, panel.top + 38, panel.right - 12, panel.bottom - 12 };
+            GifDrawCenteredText(dc, L"No moves loaded", emptyRect, textFont, RGB(170, 175, 180),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return;
+        }
+
+        const int listTop = panel.top + 36;
+        const int rowH = std::max(28, static_cast<int>(std::round((panel.bottom - listTop - 10) / 9.0)));
+        const int visibleRows = std::max(1, static_cast<int>((panel.bottom - listTop - 8) / rowH));
+        const int fullmoveCount = (static_cast<int>(history_.size()) + 1) / 2;
+        const int activeFullmove = activePly <= 0 ? 1 : (activePly + 1) / 2;
+        int firstFullmove = activeFullmove - visibleRows / 2;
+        firstFullmove = ClampInt(firstFullmove, 1, std::max(1, fullmoveCount - visibleRows + 1));
+
+        const int numberW = 42;
+        const int cellW = std::max(1, static_cast<int>((panel.right - panel.left - numberW - 20) / 2));
+        for (int row = 0; row < visibleRows; ++row)
+        {
+            const int fullmove = firstFullmove + row;
+            if (fullmove > fullmoveCount)
+                break;
+            const int y = listTop + row * rowH;
+            if (row & 1)
+                GifFillRect(dc, panel.left + 7, y, panel.right - 7, y + rowH, RGB(35, 39, 43));
+
+            RECT numberRect{ panel.left + 10, y, panel.left + 10 + numberW - 4, y + rowH };
+            GifDrawCenteredText(dc, std::to_wstring(fullmove) + L".", numberRect, textFont, RGB(160, 166, 172),
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+            for (int side = 0; side < 2; ++side)
+            {
+                const int historyIndex = (fullmove - 1) * 2 + side;
+                if (historyIndex >= static_cast<int>(history_.size()))
+                    continue;
+                const MoveRecord& record = history_[static_cast<size_t>(historyIndex)];
+                const int cellLeft = panel.left + 10 + numberW + side * cellW;
+                RECT cell{ cellLeft, y + 2, cellLeft + cellW - 4, y + rowH - 2 };
+                const bool active = activePly == historyIndex + 1;
+                if (active)
+                    Mp4DrawPanel(dc, cell, RGB(37, 93, 94), RGB(72, 205, 199), 7);
+
+                int textLeft = cell.left + 6;
+                const GifExportFrame* exportFrame = nullptr;
+                for (const GifExportFrame& candidate : frames)
+                {
+                    if (!candidate.brilliantPathway && candidate.historyIndex == historyIndex)
+                    {
+                        exportFrame = &candidate;
+                        break;
+                    }
+                }
+                const bool hasQualityMarker = exportFrame
+                    ? exportFrame->hasQualityMarker
+                    : record.hasQualityMarker;
+                const MoveQualityKind qualityKind = exportFrame
+                    ? exportFrame->qualityKind
+                    : record.qualityKind;
+                const bool engineTopMove = exportFrame
+                    ? exportFrame->engineTopMove
+                    : record.engineTopMove;
+                if (hasQualityMarker)
+                {
+                    const int iconSize = std::min(20, rowH - 8);
+                    RECT iconRect{ cell.left + 5, y + (rowH - iconSize) / 2,
+                        cell.left + 5 + iconSize, y + (rowH - iconSize) / 2 + iconSize };
+                    const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(qualityKind, engineTopMove);
+                    if (sprite && sprite->valid())
+                        GifDrawSpriteRect(dc, *sprite, iconRect, 0);
+                    textLeft = iconRect.right + 5;
+                }
+
+                std::wstring moveText = Utf8ToWide(record.san.empty() ? record.uci : record.san);
+                RECT moveRect{ textLeft, cell.top, cell.right - 4, cell.bottom };
+                GifDrawCenteredText(dc, moveText, moveRect, textFont, RGB(239, 241, 243),
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+        }
+    }
+
+    void Mp4DrawPrincipalVariation(HDC dc, const GifExportFrame& frame, const RECT& panel, HFONT titleFont, HFONT textFont) const
+    {
+        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
+        RECT titleRect{ panel.left + 12, panel.top + 7, panel.right - 12, panel.top + 31 };
+        const wchar_t* panelTitle = frame.brilliantPathway
+            ? L"Best line simulation"
+            : L"Principal variations / notes";
+        GifDrawCenteredText(dc, panelTitle, titleRect, titleFont, RGB(245, 247, 249),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        int y = panel.top + 34;
+        if ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty()))
+        {
+            RECT whyRect{ panel.left + 10, y, panel.right - 10, y + 32 };
+            GifDrawBrilliantWhyBox(dc, frame, whyRect, textFont);
+            y += 38;
+        }
+
+        const int rowH = 25;
+        const int maxRows = std::max(0, static_cast<int>((panel.bottom - y - 8) / rowH));
+        for (int i = 0; i < maxRows; ++i)
+        {
+            std::wstring text = i < static_cast<int>(frame.topLineTexts.size())
+                ? frame.topLineTexts[static_cast<size_t>(i)]
+                : (i == 0 ? L"No saved principal variation for this move" : L"");
+            if (text.empty())
+                break;
+            RECT rowRect{ panel.left + 12, y + i * rowH, panel.right - 12, y + (i + 1) * rowH };
+            GifDrawCenteredText(dc, text, rowRect, textFont,
+                i < static_cast<int>(frame.topLineTexts.size()) ? RGB(213, 236, 218) : RGB(155, 161, 167),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+    bool RenderMp4ShortsFramePixels(
+        const std::vector<GifExportFrame>& allFrames,
+        int frameIndex,
+        UINT width,
+        UINT height,
+        std::vector<BYTE>& pixels) const
+    {
+        pixels.clear();
+        if (allFrames.empty() || frameIndex < 0 ||
+            frameIndex >= static_cast<int>(allFrames.size()) ||
+            width < 720 || height < 1280)
+        {
+            return false;
+        }
+
+        const GifExportFrame& frame = allFrames[static_cast<size_t>(frameIndex)];
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height);
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        void* bitmapBits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bitmapBits, nullptr, 0);
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!bitmap || !dc || !bitmapBits)
+        {
+            if (dc)
+                DeleteDC(dc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return false;
+        }
+
+        HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetStretchBltMode(dc, HALFTONE);
+
+        const int margin = std::max(28, static_cast<int>(width / 30));
+        const int gap = std::max(14, margin / 2);
+        const int headerH = std::max(112, static_cast<int>(height * 0.064));
+        const int footerH = std::max(88, static_cast<int>(height * 0.050));
+        const int materialRowH = ClampInt(static_cast<int>(height * 0.019), 30, 40);
+        const int materialGap = std::max(7, materialRowH / 5);
+        const int evalReserve = mp4ExportShowEvalBar_ ? std::max(54, static_cast<int>(width * 0.055)) : 0;
+        const int boardAreaW = std::max(1, static_cast<int>(width) - margin * 2 - evalReserve);
+        const int boardBase = std::min(boardAreaW, static_cast<int>(height * 0.38));
+        int boardSize = boardBase * ClampInt(mp4ExportBoardScalePercent_, 60, 120) / 100;
+        boardSize = std::min(boardSize, std::min(boardAreaW, static_cast<int>(height * 0.44)));
+        int squareSize = std::max(1, boardSize / 8);
+        boardSize = squareSize * 8;
+        const int boardAreaLeft = margin + evalReserve;
+        const int boardLeft = boardAreaLeft + std::max(0, (boardAreaW - boardSize) / 2);
+        const int boardModuleTop = headerH + margin;
+        const int boardTop = boardModuleTop + materialRowH + materialGap;
+        const int boardModuleBottom = boardTop + boardSize + materialGap + materialRowH;
+
+        GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(17, 20, 23));
+        GifFillRect(dc, 0, 0, static_cast<int>(width), headerH, RGB(24, 28, 32));
+
+        const int titlePx = std::max(24, static_cast<int>(height * 0.018));
+        const int textPx = std::max(17, static_cast<int>(height * 0.012));
+        const int smallPx = std::max(14, static_cast<int>(height * 0.0095));
+        HFONT titleFont = CreateFontW(-titlePx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT textFont = CreateFontW(-textPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT smallFont = CreateFontW(-smallPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialCountFont = CreateFontW(-std::max(13, materialRowH / 2), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialAdvantageFont = CreateFontW(-std::max(20, materialRowH * 3 / 4), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialPieceFont = CreateFontW(-std::max(20, materialRowH - 4), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+        HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.82), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+
+        const wchar_t* brandText = frame.brilliantPathway
+            ? L"Best line simulation"
+            : L"DirectX Chess  •  Shorts analysis";
+        RECT brandRect{ margin, 4, static_cast<int>(width) - margin, headerH / 2 };
+        GifDrawCenteredText(dc, brandText, brandRect, titleFont, RGB(241, 244, 247),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        std::wstring headerLine = whiteName + L"  vs  " + blackName;
+        const std::wstring state = ExportFrameTurnOrResultText(frame);
+        if (!state.empty())
+            headerLine += L"   •   " + state;
+        RECT playersRect{ margin, headerH / 2 - 4, static_cast<int>(width) - margin, headerH - 4 };
+        GifDrawCenteredText(dc, headerLine, playersRect, textFont, RGB(224, 229, 233),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT boardCard{
+            boardLeft - 12,
+            boardTop - materialGap - materialRowH - 10,
+            boardLeft + boardSize + 12,
+            boardTop + boardSize + materialGap + materialRowH + 10
+        };
+        Mp4DrawPanel(dc, boardCard, RGB(27, 31, 35), RGB(67, 73, 79), 14);
+
+        const PieceColor bottomSide = playerColor_;
+        const PieceColor topSide = Opponent(bottomSide);
+        const int topSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, topSide));
+        const int bottomSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+        RECT topMaterialRect{ boardLeft, boardTop - materialGap - materialRowH,
+            boardLeft + boardSize, boardTop - materialGap };
+        ExportDrawCapturedMaterialRow(dc, frame.board, bottomSide, topSideAdvantage,
+            topMaterialRect, materialCountFont, materialPieceFont, materialAdvantageFont,
+            mp4ExportUseAssetPieces_);
+
+        Square checkedKing{};
+        if (IsKingInCheck(frame.board, frame.turn))
+            checkedKing = FindKing(frame.board, frame.turn);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Square square{ boardRow, boardCol };
+                const bool light = ((boardRow + boardCol) % 2) == 0;
+                COLORREF squareColor = frame.brilliantPathway
+                    ? (light ? RGB(207, 210, 213) : RGB(103, 108, 113))
+                    : (light ? RGB(240, 217, 181) : RGB(181, 136, 99));
+                if ((frame.from.valid() && square == frame.from) ||
+                    (frame.to.valid() && square == frame.to))
+                {
+                    squareColor = frame.brilliantPathway
+                        ? (light ? RGB(171, 176, 181) : RGB(69, 75, 81))
+                        : (light ? RGB(240, 202, 109) : RGB(202, 151, 73));
+                }
+                if (checkedKing.valid() && square == checkedKing)
+                    squareColor = frame.brilliantPathway ? RGB(148, 91, 91) : RGB(205, 92, 84);
+
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
+
+                if (displayRow == 7)
+                {
+                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
+                    RECT coordRect{ left + squareSize - std::max(18, squareSize / 4),
+                        top + squareSize - std::max(18, squareSize / 4),
+                        left + squareSize - 2, top + squareSize - 1 };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
+                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
+                    GifDrawCenteredText(dc, fileText, coordRect, smallFont, coordColor,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                if (displayCol == 0)
+                {
+                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
+                    RECT coordRect{ left + 2, top + 1,
+                        left + std::max(18, squareSize / 4), top + std::max(18, squareSize / 4) };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
+                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
+                    GifDrawCenteredText(dc, rankText, coordRect, smallFont, coordColor,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+        }
+
+        if ((mp4ExportShowArrows_ || frame.brilliantPathway) && frame.hasSuggestedArrow &&
+            frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
+        {
+            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo,
+                boardLeft, boardTop, squareSize);
+        }
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Piece& piece = frame.board[boardRow][boardCol];
+                if (piece.type == PieceType::None)
+                    continue;
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                ExportDrawPiece(dc, piece, squareRect, pieceFont, mp4ExportUseAssetPieces_);
+            }
+        }
+
+        if (frame.hasQualityMarker && frame.to.valid())
+        {
+            const int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
+            const int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
+            const int badgeSize = std::max(24, squareSize / 3);
+            RECT badgeRect{
+                boardLeft + (displayCol + 1) * squareSize - badgeSize - 5,
+                boardTop + displayRow * squareSize + 5,
+                boardLeft + (displayCol + 1) * squareSize - 5,
+                boardTop + displayRow * squareSize + 5 + badgeSize
+            };
+            const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(frame.qualityKind, frame.engineTopMove);
+            if (sprite && sprite->valid())
+                GifDrawSpriteRect(dc, *sprite, badgeRect, 0);
+        }
+
+        RECT boardBorder{ boardLeft - 1, boardTop - 1,
+            boardLeft + boardSize + 1, boardTop + boardSize + 1 };
+        FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+        RECT bottomMaterialRect{ boardLeft, boardTop + boardSize + materialGap,
+            boardLeft + boardSize, boardTop + boardSize + materialGap + materialRowH };
+        ExportDrawCapturedMaterialRow(dc, frame.board, topSide, bottomSideAdvantage,
+            bottomMaterialRect, materialCountFont, materialPieceFont, materialAdvantageFont,
+            mp4ExportUseAssetPieces_);
+
+        if (mp4ExportShowEvalBar_)
+        {
+            const int barW = std::max(20, squareSize / 4);
+            RECT evalRect{ boardLeft - std::max(48, squareSize / 2), boardTop + 8,
+                boardLeft - std::max(48, squareSize / 2) + barW, boardTop + boardSize - 8 };
+            Mp4DrawEvalBar(dc, frame, evalRect, smallPx);
+        }
+
+        const int panelTop = boardModuleBottom + gap + 10;
+        const int panelBottom = static_cast<int>(height) - footerH - margin;
+        const bool showGraph = mp4ExportShowEvalGraph_;
+        const bool showMiddle = mp4ExportShowQualitySummary_ || mp4ExportShowMoveList_;
+        const bool forceBrilliantNotes =
+            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
+        const bool showLines = mp4ExportShowLines_ || forceBrilliantNotes;
+        int sectionCount = (showGraph ? 1 : 0) + (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
+        const int availablePanelH = std::max(1, panelBottom - panelTop - std::max(0, sectionCount - 1) * gap);
+        int graphH = showGraph ? ClampInt(static_cast<int>(availablePanelH * 0.25), 150, 225) : 0;
+        int linesH = showLines ? ClampInt(static_cast<int>(availablePanelH * 0.20), 130, 190) : 0;
+        int middleH = showMiddle ? std::max(170, availablePanelH - graphH - linesH) : 0;
+        if (!showMiddle)
+        {
+            const int unassigned = availablePanelH - graphH - linesH;
+            if (showGraph)
+                graphH += std::max(0, unassigned / (showLines ? 2 : 1));
+            if (showLines)
+                linesH += std::max(0, unassigned - (showGraph ? unassigned / 2 : 0));
+        }
+
+        int cursorY = panelTop;
+        if (showGraph)
+        {
+            RECT graphRect{ margin, cursorY, static_cast<int>(width) - margin,
+                std::min(panelBottom, cursorY + graphH) };
+            Mp4DrawEvaluationGraph(dc, allFrames, frameIndex, graphRect, textFont, smallFont);
+            cursorY = graphRect.bottom + gap;
+        }
+
+        const int activePly = frame.historyIndex >= 0 ? frame.historyIndex + 1 : 0;
+        if (showMiddle)
+        {
+            const int middleBottom = std::min(panelBottom, cursorY + middleH);
+            if (mp4ExportShowQualitySummary_ && mp4ExportShowMoveList_)
+            {
+                const int qualityW = std::max(300, static_cast<int>((width - margin * 2) * 0.38));
+                RECT qualityRect{ margin, cursorY, margin + qualityW, middleBottom };
+                RECT moveRect{ qualityRect.right + gap, cursorY,
+                    static_cast<int>(width) - margin, middleBottom };
+                Mp4DrawQualitySummary(dc, allFrames, qualityRect, textFont, smallFont);
+                Mp4DrawMoveList(dc, allFrames, activePly, moveRect, textFont, smallFont);
+            }
+            else if (mp4ExportShowQualitySummary_)
+            {
+                RECT qualityRect{ margin, cursorY, static_cast<int>(width) - margin, middleBottom };
+                Mp4DrawQualitySummary(dc, allFrames, qualityRect, textFont, smallFont);
+            }
+            else
+            {
+                RECT moveRect{ margin, cursorY, static_cast<int>(width) - margin, middleBottom };
+                Mp4DrawMoveList(dc, allFrames, activePly, moveRect, textFont, smallFont);
+            }
+            cursorY = middleBottom + gap;
+        }
+
+        if (showLines && cursorY < panelBottom)
+        {
+            RECT linesRect{ margin, cursorY, static_cast<int>(width) - margin, panelBottom };
+            Mp4DrawPrincipalVariation(dc, frame, linesRect, textFont, smallFont);
+        }
+
+        RECT footer{ margin, static_cast<int>(height) - footerH,
+            static_cast<int>(width) - margin, static_cast<int>(height) };
+        std::wstring footerText = frame.caption;
+        const std::wstring turnOrResult = ExportFrameTurnOrResultText(frame);
+        if (!turnOrResult.empty())
+            footerText += L"   •   " + turnOrResult;
+        RECT footerCaption{ footer.left, footer.top, footer.right, footer.top + footerH / 2 + 4 };
+        GifDrawCenteredText(dc, footerText, footerCaption, textFont, RGB(237, 240, 243),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        std::wstring footerInfo = ExportFrameClockText(frame);
+        const std::wstring analysis = ExportFrameAnalysisText(frame);
+        if (!analysis.empty())
+        {
+            if (!footerInfo.empty())
+                footerInfo += L"   •   ";
+            footerInfo += analysis;
+        }
+        if (mp4ExportShowEloAccuracy_ && frame.hasAccuracySummary)
+        {
+            if (!footerInfo.empty())
+                footerInfo += L"   •   ";
+            footerInfo += L"Accuracy W " + FormatPopupDouble(frame.whiteAccuracyPercent) +
+                L"%  B " + FormatPopupDouble(frame.blackAccuracyPercent) + L"%";
+        }
+        RECT footerInfoRect{ footer.left, footerCaption.bottom - 2, footer.right, footer.bottom };
+        GifDrawCenteredText(dc, footerInfo, footerInfoRect, smallFont, RGB(180, 188, 194),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT counter{ static_cast<int>(width) - 210, footer.top,
+            static_cast<int>(width) - margin, footerCaption.bottom };
+        const std::wstring counterText = frame.brilliantPathway
+            ? (frame.brilliantPathwayStep > 0
+                ? (L"Line " + std::to_wstring(frame.brilliantPathwayStep) + L" / " +
+                    std::to_wstring(frame.brilliantPathwayStepCount))
+                : L"Best line preview")
+            : (std::to_wstring(activePly) + L" / " + std::to_wstring(history_.size()));
+        GifDrawCenteredText(dc, counterText, counter, smallFont, RGB(162, 170, 176),
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        GdiFlush();
+        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        pixels.resize(byteCount);
+        memcpy(pixels.data(), bitmapBits, byteCount);
+        for (size_t i = 3; i < pixels.size(); i += 4)
+            pixels[i] = 255;
+
+        if (pieceFont)
+            DeleteObject(pieceFont);
+        if (materialPieceFont)
+            DeleteObject(materialPieceFont);
+        if (materialAdvantageFont)
+            DeleteObject(materialAdvantageFont);
+        if (materialCountFont)
+            DeleteObject(materialCountFont);
+        if (smallFont)
+            DeleteObject(smallFont);
+        if (textFont)
+            DeleteObject(textFont);
+        if (titleFont)
+            DeleteObject(titleFont);
+        SelectObject(dc, previousBitmap);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+        return true;
+    }
+
+    bool RenderMp4FramePixels(
+        const std::vector<GifExportFrame>& allFrames,
+        int frameIndex,
+        UINT width,
+        UINT height,
+        std::vector<BYTE>& pixels) const
+    {
+        pixels.clear();
+        if (mp4ExportYoutubeShorts_ || height > width)
+            return RenderMp4ShortsFramePixels(allFrames, frameIndex, width, height, pixels);
+        if (allFrames.empty() || frameIndex < 0 || frameIndex >= static_cast<int>(allFrames.size()) || width < 1280 || height < 720)
+            return false;
+
+        const GifExportFrame& frame = allFrames[static_cast<size_t>(frameIndex)];
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height); // top-down, matching positive MF stride
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+
+        void* bitmapBits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(nullptr, &bitmapInfo, DIB_RGB_COLORS, &bitmapBits, nullptr, 0);
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!bitmap || !dc || !bitmapBits)
+        {
+            if (dc)
+                DeleteDC(dc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return false;
+        }
+
+        HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetStretchBltMode(dc, HALFTONE);
+
+        const int margin = std::max(18, static_cast<int>(width / 80));
+        const int headerH = std::max(66, static_cast<int>(height * 0.072));
+        const int footerH = std::max(58, static_cast<int>(height * 0.060));
+        const int panelGap = std::max(10, margin / 2);
+        const int materialRowH = ClampInt(static_cast<int>(height * 0.030), 25, 38);
+        const int materialGap = std::max(6, materialRowH / 5);
+        const int materialReserve = (materialRowH + materialGap) * 2;
+        const bool forceBrilliantNotes =
+            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
+        const bool showLinesPanel = mp4ExportShowLines_ || forceBrilliantNotes;
+        const bool showRightPanel = mp4ExportShowEvalGraph_ || mp4ExportShowMoveList_ ||
+            mp4ExportShowQualitySummary_ || showLinesPanel;
+        const int rightPanelW = showRightPanel
+            ? ClampInt(static_cast<int>(width * 0.39), 500, static_cast<int>(width * 0.48))
+            : 0;
+        const int leftAreaRight = showRightPanel ? static_cast<int>(width) - margin - rightPanelW - panelGap : static_cast<int>(width) - margin;
+        const int evalReserve = mp4ExportShowEvalBar_ ? std::max(48, static_cast<int>(width * 0.032)) : 0;
+        const int boardAreaW = std::max(1, leftAreaRight - margin - evalReserve);
+        const int boardAreaH = std::max(1, static_cast<int>(height) - headerH - footerH - margin * 2);
+        const int boardShelfH = std::max(1, boardAreaH - materialReserve);
+        int boardSize = std::min(boardAreaW, boardShelfH);
+        boardSize = boardSize * ClampInt(mp4ExportBoardScalePercent_, 60, 120) / 100;
+        boardSize = std::min(boardSize, std::min(boardAreaW, boardShelfH));
+        int squareSize = std::max(1, boardSize / 8);
+        boardSize = squareSize * 8;
+        const int boardAreaLeft = margin + evalReserve;
+        const int boardLeft = boardAreaLeft + std::max(0, (boardAreaW - boardSize) / 2);
+        const int boardModuleH = boardSize + materialReserve;
+        const int boardModuleTop = headerH + margin + std::max(0, (boardAreaH - boardModuleH) / 2);
+        const int boardTop = boardModuleTop + materialRowH + materialGap;
+
+        GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(17, 20, 23));
+        RECT topBar{ 0, 0, static_cast<int>(width), headerH };
+        GifFillRect(dc, topBar.left, topBar.top, topBar.right, topBar.bottom, RGB(24, 28, 32));
+
+        const int titlePx = std::max(18, static_cast<int>(height * 0.025));
+        const int textPx = std::max(13, static_cast<int>(height * 0.016));
+        const int smallPx = std::max(11, static_cast<int>(height * 0.013));
+        HFONT titleFont = CreateFontW(-titlePx, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT textFont = CreateFontW(-textPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT smallFont = CreateFontW(-smallPx, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialCountFont = CreateFontW(-std::max(12, materialRowH / 2), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialAdvantageFont = CreateFontW(-std::max(18, materialRowH * 3 / 4), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+            DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HFONT materialPieceFont = CreateFontW(-std::max(18, materialRowH - 4), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+        HFONT pieceFont = CreateFontW(-static_cast<int>(squareSize * 0.82), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+            DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+
+        RECT brandRect{ margin, 8, std::min(static_cast<int>(width) / 3, margin + 420), headerH - 8 };
+        const wchar_t* brandText = frame.brilliantPathway
+            ? L"DirectX Chess  |  Best line simulation"
+            : L"DirectX Chess  |  MP4 Analysis";
+        GifDrawCenteredText(dc, brandText, brandRect, titleFont, RGB(240, 244, 246),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        RECT playersRect{ static_cast<int>(width) / 3, 5, static_cast<int>(width) - margin, headerH / 2 + 6 };
+        GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, playersRect, titleFont, RGB(245, 247, 249),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        std::wstring subHeader = frame.caption;
+        const int activePly = frame.historyIndex >= 0 ? frame.historyIndex + 1 : 0;
+        const std::wstring opening = OpeningTextThroughPly(activePly);
+        if (!opening.empty())
+            subHeader += L"   |   " + opening;
+        if (mp4ExportShowEloAccuracy_ && frame.hasAccuracySummary)
+        {
+            subHeader += L"   |   W " + FormatPopupDouble(frame.whiteAccuracyPercent) + L"% Elo~" + std::to_wstring(frame.whiteEstimatedElo);
+            subHeader += L"   B " + FormatPopupDouble(frame.blackAccuracyPercent) + L"% Elo~" + std::to_wstring(frame.blackEstimatedElo);
+        }
+        RECT subRect{ static_cast<int>(width) / 3, headerH / 2, static_cast<int>(width) - margin, headerH - 4 };
+        GifDrawCenteredText(dc, subHeader, subRect, smallFont, RGB(176, 184, 190),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        RECT boardCard{
+            boardLeft - 10,
+            boardTop - materialGap - materialRowH - 8,
+            boardLeft + boardSize + 10,
+            boardTop + boardSize + materialGap + materialRowH + 8
+        };
+        Mp4DrawPanel(dc, boardCard, RGB(27, 31, 35), RGB(67, 73, 79), 12);
+
+        const PieceColor bottomSide = playerColor_;
+        const PieceColor topSide = Opponent(bottomSide);
+        const int topSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, topSide));
+        const int bottomSideAdvantage = std::max(0,
+            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+        const RECT topMaterialRect{
+            boardLeft,
+            boardTop - materialGap - materialRowH,
+            boardLeft + boardSize,
+            boardTop - materialGap
+        };
+        ExportDrawCapturedMaterialRow(
+            dc, frame.board, bottomSide, topSideAdvantage,
+            topMaterialRect, materialCountFont, materialPieceFont,
+            materialAdvantageFont, mp4ExportUseAssetPieces_);
+
+        Square checkedKing{};
+        if (IsKingInCheck(frame.board, frame.turn))
+            checkedKing = FindKing(frame.board, frame.turn);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Square square{ boardRow, boardCol };
+                const bool light = ((boardRow + boardCol) % 2) == 0;
+                COLORREF squareColor = frame.brilliantPathway
+                    ? (light ? RGB(207, 210, 213) : RGB(103, 108, 113))
+                    : (light ? RGB(240, 217, 181) : RGB(181, 136, 99));
+                if ((frame.from.valid() && square == frame.from) || (frame.to.valid() && square == frame.to))
+                {
+                    squareColor = frame.brilliantPathway
+                        ? (light ? RGB(171, 176, 181) : RGB(69, 75, 81))
+                        : (light ? RGB(240, 202, 109) : RGB(202, 151, 73));
+                }
+                if (checkedKing.valid() && square == checkedKing)
+                    squareColor = frame.brilliantPathway ? RGB(148, 91, 91) : RGB(205, 92, 84);
+
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
+
+                if (displayRow == 7)
+                {
+                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
+                    RECT coordRect{ left + squareSize - std::max(18, squareSize / 4), top + squareSize - std::max(18, squareSize / 4),
+                        left + squareSize - 2, top + squareSize - 1 };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
+                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
+                    GifDrawCenteredText(dc, fileText, coordRect, smallFont,
+                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                if (displayCol == 0)
+                {
+                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
+                    RECT coordRect{ left + 2, top + 1, left + std::max(18, squareSize / 4), top + std::max(18, squareSize / 4) };
+                    const COLORREF coordColor = frame.brilliantPathway
+                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
+                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
+                    GifDrawCenteredText(dc, rankText, coordRect, smallFont,
+                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+        }
+
+        if ((mp4ExportShowArrows_ || frame.brilliantPathway) && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
+            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo, boardLeft, boardTop, squareSize);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Piece& piece = frame.board[boardRow][boardCol];
+                if (piece.type == PieceType::None)
+                    continue;
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                ExportDrawPiece(dc, piece, squareRect, pieceFont, mp4ExportUseAssetPieces_);
+            }
+        }
+
+        if (frame.hasQualityMarker && frame.to.valid())
+        {
+            int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
+            int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
+            const int badgeSize = std::max(22, squareSize / 3);
+            RECT badgeRect{ boardLeft + (displayCol + 1) * squareSize - badgeSize - 5,
+                boardTop + displayRow * squareSize + 5,
+                boardLeft + (displayCol + 1) * squareSize - 5,
+                boardTop + displayRow * squareSize + 5 + badgeSize };
+            const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(frame.qualityKind, frame.engineTopMove);
+            if (sprite && sprite->valid())
+                GifDrawSpriteRect(dc, *sprite, badgeRect, 0);
+            else
+            {
+                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+                HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(dc, GifColorRefFromBadgeColor(frame.qualityKind, frame.engineTopMove));
+                Ellipse(dc, badgeRect.left, badgeRect.top, badgeRect.right, badgeRect.bottom);
+                SelectObject(dc, oldPen);
+                SelectObject(dc, oldBrush);
+            }
+        }
+
+        RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + boardSize + 1, boardTop + boardSize + 1 };
+        FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+
+        const RECT bottomMaterialRect{
+            boardLeft,
+            boardTop + boardSize + materialGap,
+            boardLeft + boardSize,
+            boardTop + boardSize + materialGap + materialRowH
+        };
+        ExportDrawCapturedMaterialRow(
+            dc, frame.board, topSide, bottomSideAdvantage,
+            bottomMaterialRect, materialCountFont, materialPieceFont,
+            materialAdvantageFont, mp4ExportUseAssetPieces_);
+
+        if (mp4ExportShowEvalBar_)
+        {
+            const int barW = std::max(18, squareSize / 4);
+            RECT evalRect{ boardLeft - std::max(44, squareSize / 2), boardTop + 8,
+                boardLeft - std::max(44, squareSize / 2) + barW, boardTop + boardSize - 8 };
+            Mp4DrawEvalBar(dc, frame, evalRect, smallPx);
+        }
+
+        if (showRightPanel)
+        {
+            const int panelLeft = static_cast<int>(width) - margin - rightPanelW;
+            const int panelTop = headerH + margin;
+            const int panelBottom = static_cast<int>(height) - footerH - margin;
+            int cursorY = panelTop;
+
+            if (mp4ExportShowEvalGraph_)
+            {
+                const int graphH = std::max(170, static_cast<int>((panelBottom - panelTop) * 0.28));
+                RECT graphRect{ panelLeft, cursorY, static_cast<int>(width) - margin, std::min(panelBottom, cursorY + graphH) };
+                Mp4DrawEvaluationGraph(dc, allFrames, frameIndex, graphRect, textFont, smallFont);
+                cursorY = graphRect.bottom + panelGap;
+            }
+
+            const int linesReserve = showLinesPanel ? std::max(120, static_cast<int>((panelBottom - panelTop) * 0.22)) + panelGap : 0;
+            const int middleBottom = std::max(cursorY, panelBottom - linesReserve);
+            const bool showQuality = mp4ExportShowQualitySummary_;
+            const bool showMoves = mp4ExportShowMoveList_;
+            if (showQuality || showMoves)
+            {
+                if (showQuality && showMoves)
+                {
+                    const int qualityW = std::max(210, static_cast<int>(rightPanelW * 0.39));
+                    RECT qualityRect{ panelLeft, cursorY, panelLeft + qualityW, middleBottom };
+                    RECT moveRect{ qualityRect.right + panelGap, cursorY, static_cast<int>(width) - margin, middleBottom };
+                    Mp4DrawQualitySummary(dc, allFrames, qualityRect, textFont, smallFont);
+                    Mp4DrawMoveList(dc, allFrames, activePly, moveRect, textFont, smallFont);
+                }
+                else if (showQuality)
+                {
+                    RECT qualityRect{ panelLeft, cursorY, static_cast<int>(width) - margin, middleBottom };
+                    Mp4DrawQualitySummary(dc, allFrames, qualityRect, textFont, smallFont);
+                }
+                else
+                {
+                    RECT moveRect{ panelLeft, cursorY, static_cast<int>(width) - margin, middleBottom };
+                    Mp4DrawMoveList(dc, allFrames, activePly, moveRect, textFont, smallFont);
+                }
+            }
+
+            if (showLinesPanel)
+            {
+                RECT linesRect{ panelLeft, panelBottom - linesReserve + panelGap,
+                    static_cast<int>(width) - margin, panelBottom };
+                Mp4DrawPrincipalVariation(dc, frame, linesRect, textFont, smallFont);
+            }
+        }
+
+        RECT footer{ margin, static_cast<int>(height) - footerH, static_cast<int>(width) - margin, static_cast<int>(height) };
+        std::wstring footerText = frame.caption;
+        const std::wstring turnOrResult = ExportFrameTurnOrResultText(frame);
+        if (!turnOrResult.empty())
+            footerText += L"   •   " + turnOrResult;
+        RECT footerCaption{ footer.left, footer.top, footer.right, footer.top + footerH / 2 + 5 };
+        GifDrawCenteredText(dc, footerText, footerCaption, textFont, RGB(235, 238, 241),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        std::wstring footerInfo = ExportFrameClockText(frame);
+        const std::wstring analysisInfo = ExportFrameAnalysisText(frame);
+        if (!analysisInfo.empty())
+        {
+            if (!footerInfo.empty())
+                footerInfo += L"   •   ";
+            footerInfo += analysisInfo;
+        }
+        if (!footerInfo.empty())
+        {
+            RECT footerInfoRect{ footer.left, footerCaption.bottom - 2, footer.right, footer.bottom };
+            GifDrawCenteredText(dc, footerInfo, footerInfoRect, smallFont, RGB(182, 190, 196),
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+
+        RECT counter{ static_cast<int>(width) - 190, static_cast<int>(height) - footerH,
+            static_cast<int>(width) - margin, static_cast<int>(height) - footerH / 2 + 5 };
+        const std::wstring counterText = frame.brilliantPathway
+            ? (frame.brilliantPathwayStep > 0
+                ? (L"Line " + std::to_wstring(frame.brilliantPathwayStep) + L" / " + std::to_wstring(frame.brilliantPathwayStepCount))
+                : L"Best line preview")
+            : (std::to_wstring(activePly) + L" / " + std::to_wstring(history_.size()));
+        GifDrawCenteredText(dc, counterText,
+            counter, smallFont, RGB(160, 168, 174), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+        GdiFlush();
+        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        pixels.resize(byteCount);
+        memcpy(pixels.data(), bitmapBits, byteCount);
+        for (size_t i = 3; i < pixels.size(); i += 4)
+            pixels[i] = 255;
+
+        if (pieceFont)
+            DeleteObject(pieceFont);
+        if (materialPieceFont)
+            DeleteObject(materialPieceFont);
+        if (materialAdvantageFont)
+            DeleteObject(materialAdvantageFont);
+        if (materialCountFont)
+            DeleteObject(materialCountFont);
+        if (smallFont)
+            DeleteObject(smallFont);
+        if (textFont)
+            DeleteObject(textFont);
+        if (titleFont)
+            DeleteObject(titleFont);
+        SelectObject(dc, previousBitmap);
+        DeleteDC(dc);
+        DeleteObject(bitmap);
+        return true;
+    }
+
+    int Mp4HoldMillisecondsForFrame(const std::vector<GifExportFrame>& frames, int frameIndex, int startFrame, int endFrame) const
+    {
+        int milliseconds = mp4ExportMoveDelayMs_;
+        if (frameIndex == startFrame)
+            milliseconds = mp4ExportStartDelayMs_;
+        if (frameIndex == endFrame && !frames[static_cast<size_t>(frameIndex)].brilliantPathway)
+            milliseconds = (startFrame == endFrame)
+            ? std::max(mp4ExportStartDelayMs_, mp4ExportFinalDelayMs_)
+            : mp4ExportFinalDelayMs_;
+
+        if (frameIndex >= 0 && frameIndex < static_cast<int>(frames.size()))
+        {
+            double multiplier = 1.0;
+            const GifExportFrame& frame = frames[static_cast<size_t>(frameIndex)];
+            if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Brilliant)
+                multiplier *= mp4ExportBrilliantPauseMultiplier_;
+            else if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Blunder)
+                multiplier *= mp4ExportBlunderPauseMultiplier_;
+            if (std::isfinite(frame.holdMultiplier) && frame.holdMultiplier > 0.0)
+                multiplier *= frame.holdMultiplier;
+            if (std::isfinite(multiplier) && multiplier > 0.0)
+                milliseconds = static_cast<int>(std::llround(milliseconds * multiplier));
+
+            if (frameIndex == endFrame && frame.brilliantPathway)
+                milliseconds = std::max(milliseconds, mp4ExportFinalDelayMs_);
+        }
+
+        const double speed = std::max(0.10, std::min(8.0, mp4ExportPlaybackSpeed_));
+        milliseconds = static_cast<int>(std::llround(milliseconds / speed));
+        return ClampInt(milliseconds, 10, 60000);
+    }
+
+    HRESULT CreateMp4FrameBuffer(
+        const std::vector<BYTE>& pixels,
+        UINT width,
+        UINT height,
+        ComPtr<IMFMediaBuffer>& buffer) const
+    {
+        buffer.Reset();
+        if (pixels.size() < static_cast<size_t>(width) * static_cast<size_t>(height) * 4u)
+            return E_INVALIDARG;
+
+        const DWORD stride = width * 4u;
+        const DWORD bufferBytes = stride * height;
+        HRESULT hr = MFCreateMemoryBuffer(bufferBytes, buffer.GetAddressOf());
+        BYTE* destination = nullptr;
+        if (SUCCEEDED(hr))
+            hr = buffer->Lock(&destination, nullptr, nullptr);
+        if (SUCCEEDED(hr))
+        {
+            hr = MFCopyImage(
+                destination,
+                static_cast<LONG>(stride),
+                pixels.data(),
+                static_cast<LONG>(stride),
+                stride,
+                height);
+            buffer->Unlock();
+        }
+        if (SUCCEEDED(hr))
+            hr = buffer->SetCurrentLength(bufferBytes);
+        if (FAILED(hr))
+            buffer.Reset();
+        return hr;
+    }
+
+    HRESULT WriteMp4Sample(
+        IMFSinkWriter* writer,
+        DWORD streamIndex,
+        IMFMediaBuffer* frameBuffer,
+        LONGLONG sampleTime,
+        LONGLONG sampleDuration) const
+    {
+        if (!writer || !frameBuffer)
+            return E_INVALIDARG;
+
+        ComPtr<IMFSample> sample;
+        HRESULT hr = MFCreateSample(sample.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = sample->AddBuffer(frameBuffer);
+        if (SUCCEEDED(hr))
+            hr = sample->SetSampleTime(sampleTime);
+        if (SUCCEEDED(hr))
+            hr = sample->SetSampleDuration(sampleDuration);
+        if (SUCCEEDED(hr))
+            hr = writer->WriteSample(streamIndex, sample.Get());
+        return hr;
+    }
+
+    bool LoadMp4PcmClip(const std::wstring& path, UINT targetSampleRate, Mp4PcmClip& clip) const
+    {
+        clip = Mp4PcmClip{};
+        clip.sampleRate = targetSampleRate;
+        if (path.empty() || targetSampleRate == 0)
+            return false;
+
+        std::ifstream file(path.c_str(), std::ios::binary);
+        if (!file)
+            return false;
+
+        std::vector<BYTE> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        if (bytes.size() < 44)
+            return false;
+
+        auto readU16 = [&](size_t offset) -> uint16_t {
+            if (offset + 2 > bytes.size())
+                return 0;
+            return static_cast<uint16_t>(bytes[offset]) |
+                static_cast<uint16_t>(static_cast<uint16_t>(bytes[offset + 1]) << 8);
+            };
+        auto readU32 = [&](size_t offset) -> uint32_t {
+            if (offset + 4 > bytes.size())
+                return 0;
+            return static_cast<uint32_t>(bytes[offset]) |
+                (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+                (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+                (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+            };
+        auto tagEquals = [&](size_t offset, const char* tag) -> bool {
+            return offset + 4 <= bytes.size() &&
+                bytes[offset + 0] == static_cast<BYTE>(tag[0]) &&
+                bytes[offset + 1] == static_cast<BYTE>(tag[1]) &&
+                bytes[offset + 2] == static_cast<BYTE>(tag[2]) &&
+                bytes[offset + 3] == static_cast<BYTE>(tag[3]);
+            };
+
+        if (!tagEquals(0, "RIFF") || !tagEquals(8, "WAVE"))
+            return false;
+
+        uint16_t formatTag = 0;
+        uint16_t channels = 0;
+        uint32_t sourceSampleRate = 0;
+        uint16_t blockAlign = 0;
+        uint16_t bitsPerSample = 0;
+        size_t fmtOffset = 0;
+        uint32_t fmtSize = 0;
+        size_t dataOffset = 0;
+        uint32_t dataSize = 0;
+
+        size_t offset = 12;
+        while (offset + 8 <= bytes.size())
+        {
+            const uint32_t chunkSize = readU32(offset + 4);
+            const size_t chunkData = offset + 8;
+            if (chunkData + static_cast<size_t>(chunkSize) > bytes.size())
+                break;
+
+            if (tagEquals(offset, "fmt ") && chunkSize >= 16)
+            {
+                fmtOffset = chunkData;
+                fmtSize = chunkSize;
+                formatTag = readU16(chunkData + 0);
+                channels = readU16(chunkData + 2);
+                sourceSampleRate = readU32(chunkData + 4);
+                blockAlign = readU16(chunkData + 12);
+                bitsPerSample = readU16(chunkData + 14);
+            }
+            else if (tagEquals(offset, "data") && dataSize == 0)
+            {
+                dataOffset = chunkData;
+                dataSize = chunkSize;
+            }
+
+            offset = chunkData + static_cast<size_t>(chunkSize) + (chunkSize & 1u);
+        }
+
+        if (fmtOffset == 0 || dataOffset == 0 || dataSize == 0 ||
+            channels == 0 || sourceSampleRate == 0 || bitsPerSample == 0)
+        {
+            return false;
+        }
+
+        // WAVE_FORMAT_EXTENSIBLE stores the actual PCM/float subtype in the
+        // SubFormat GUID's Data1 field at byte 24 of WAVEFORMATEXTENSIBLE.
+        if (formatTag == 0xFFFEu && fmtSize >= 40)
+            formatTag = static_cast<uint16_t>(readU32(fmtOffset + 24) & 0xFFFFu);
+
+        const bool pcm = formatTag == 1u;
+        const bool ieeeFloat = formatTag == 3u;
+        if (!pcm && !ieeeFloat)
+            return false;
+        if (ieeeFloat && bitsPerSample != 32)
+            return false;
+        if (pcm && bitsPerSample != 8 && bitsPerSample != 16 &&
+            bitsPerSample != 24 && bitsPerSample != 32)
+        {
+            return false;
+        }
+
+        const size_t bytesPerSample = static_cast<size_t>((bitsPerSample + 7u) / 8u);
+        if (blockAlign == 0)
+            blockAlign = static_cast<uint16_t>(channels * bytesPerSample);
+        if (blockAlign < channels * bytesPerSample)
+            return false;
+
+        const size_t sourceFrames = dataSize / blockAlign;
+        if (sourceFrames == 0)
+            return false;
+
+        auto decodeSample = [&](size_t frame, UINT requestedChannel) -> double {
+            const UINT sourceChannel = channels == 1
+                ? 0u
+                : std::min<UINT>(requestedChannel, static_cast<UINT>(channels - 1));
+            const size_t sampleOffset = dataOffset + frame * blockAlign +
+                static_cast<size_t>(sourceChannel) * bytesPerSample;
+            if (sampleOffset + bytesPerSample > bytes.size())
+                return 0.0;
+
+            const BYTE* sample = bytes.data() + sampleOffset;
+            double value = 0.0;
+            if (ieeeFloat)
+            {
+                float floatValue = 0.0f;
+                memcpy(&floatValue, sample, sizeof(floatValue));
+                value = std::isfinite(floatValue) ? static_cast<double>(floatValue) : 0.0;
+            }
+            else if (bitsPerSample == 8)
+            {
+                value = (static_cast<int>(sample[0]) - 128) / 128.0;
+            }
+            else if (bitsPerSample == 16)
+            {
+                const int16_t signedValue = static_cast<int16_t>(
+                    static_cast<uint16_t>(sample[0]) |
+                    static_cast<uint16_t>(static_cast<uint16_t>(sample[1]) << 8));
+                value = static_cast<double>(signedValue) / 32768.0;
+            }
+            else if (bitsPerSample == 24)
+            {
+                int32_t signedValue = static_cast<int32_t>(sample[0]) |
+                    (static_cast<int32_t>(sample[1]) << 8) |
+                    (static_cast<int32_t>(sample[2]) << 16);
+                if (signedValue & 0x00800000)
+                    signedValue |= static_cast<int32_t>(0xFF000000u);
+                value = static_cast<double>(signedValue) / 8388608.0;
+            }
+            else
+            {
+                const int32_t signedValue = static_cast<int32_t>(
+                    static_cast<uint32_t>(sample[0]) |
+                    (static_cast<uint32_t>(sample[1]) << 8) |
+                    (static_cast<uint32_t>(sample[2]) << 16) |
+                    (static_cast<uint32_t>(sample[3]) << 24));
+                value = static_cast<double>(signedValue) / 2147483648.0;
+            }
+
+            return std::max(-1.0, std::min(1.0, value));
+            };
+
+        const long double targetFrameEstimate =
+            static_cast<long double>(sourceFrames) * targetSampleRate / sourceSampleRate;
+        const size_t targetFrames = std::max<size_t>(1,
+            static_cast<size_t>(std::llround(targetFrameEstimate)));
+        clip.stereoSamples.resize(targetFrames * 2u);
+
+        constexpr double kAssetVolume = 0.82;
+        for (size_t frame = 0; frame < targetFrames; ++frame)
+        {
+            const long double sourcePosition =
+                static_cast<long double>(frame) * sourceSampleRate / targetSampleRate;
+            const size_t first = std::min(sourceFrames - 1,
+                static_cast<size_t>(sourcePosition));
+            const size_t second = std::min(sourceFrames - 1, first + 1);
+            const double fraction = static_cast<double>(sourcePosition - first);
+
+            for (UINT channel = 0; channel < 2; ++channel)
+            {
+                const double a = decodeSample(first, channel);
+                const double b = decodeSample(second, channel);
+                const double mixed = (a + (b - a) * fraction) * kAssetVolume;
+                const int sample = static_cast<int>(std::llround(
+                    std::max(-1.0, std::min(1.0, mixed)) * 32767.0));
+                clip.stereoSamples[frame * 2u + channel] = static_cast<int16_t>(sample);
+            }
+        }
+
+        return clip.valid();
+    }
+
+    static void BuildFallbackMp4PcmClip(bool capture, UINT sampleRate, Mp4PcmClip& clip)
+    {
+        clip = Mp4PcmClip{};
+        clip.sampleRate = sampleRate;
+        const double durationSeconds = capture ? 0.145 : 0.095;
+        const size_t frames = std::max<size_t>(1,
+            static_cast<size_t>(std::llround(durationSeconds * sampleRate)));
+        clip.stereoSamples.resize(frames * 2u);
+
+        constexpr double kPi = 3.1415926535897932384626433832795;
+        uint32_t noiseState = capture ? 0xC4A5B6D7u : 0x51A7E123u;
+        for (size_t frame = 0; frame < frames; ++frame)
+        {
+            const double t = static_cast<double>(frame) / sampleRate;
+            const double progress = static_cast<double>(frame) / std::max<size_t>(1, frames - 1);
+            const double envelope = std::pow(std::max(0.0, 1.0 - progress), capture ? 2.1 : 3.0);
+            const double primaryFrequency = capture ? 310.0 : 780.0;
+            const double secondaryFrequency = capture ? 178.0 : 1170.0;
+            double value = std::sin(2.0 * kPi * primaryFrequency * t) * (capture ? 0.42 : 0.34);
+            value += std::sin(2.0 * kPi * secondaryFrequency * t) * (capture ? 0.24 : 0.16);
+            if (capture)
+            {
+                noiseState = noiseState * 1664525u + 1013904223u;
+                const double noise = (static_cast<double>((noiseState >> 8) & 0xFFFFu) / 32767.5) - 1.0;
+                value += noise * 0.20;
+            }
+            value *= envelope;
+
+            const int left = static_cast<int>(std::llround(
+                std::max(-1.0, std::min(1.0, value)) * 32767.0));
+            const int right = static_cast<int>(std::llround(
+                std::max(-1.0, std::min(1.0, value * (capture ? 0.94 : 0.97))) * 32767.0));
+            clip.stereoSamples[frame * 2u + 0u] = static_cast<int16_t>(left);
+            clip.stereoSamples[frame * 2u + 1u] = static_cast<int16_t>(right);
+        }
+    }
+
+    bool ExportFrameMoveWasCapture(const GifExportFrame& frame) const
+    {
+        if (frame.beforeFen.empty() || frame.playedUci.size() < 4)
+            return false;
+
+        Board before{};
+        PieceColor turn = PieceColor::White;
+        Square enPassant{};
+        if (!ChesskitParseFenBoard(frame.beforeFen, before, turn, enPassant))
+            return false;
+
+        const Square from = UciToSquare(frame.playedUci, 0);
+        const Square to = UciToSquare(frame.playedUci, 2);
+        if (!from.valid() || !to.valid())
+            return false;
+
+        const Piece moving = before[from.row][from.col];
+        if (moving.type == PieceType::None)
+            return false;
+        if (before[to.row][to.col].type != PieceType::None)
+            return true;
+
+        return moving.type == PieceType::Pawn && from.col != to.col && to == enPassant;
+    }
+
+    bool WriteAnalysisMp4Attempt(
+        const std::wstring& path,
+        const std::vector<GifExportFrame>& frames,
+        int startFrame,
+        int endFrame,
+        bool includeAudio,
+        bool& usedSynthesizedAudio,
+        HRESULT& failureHr)
+    {
+        failureHr = S_OK;
+        usedSynthesizedAudio = false;
+        if (path.empty() || frames.empty())
+        {
+            failureHr = E_INVALIDARG;
+            return false;
+        }
+
+        const UINT width = mp4ExportYoutubeShorts_
+            ? 1080u
+            : static_cast<UINT>(std::max(1280, mp4ExportWidth_ & ~1));
+        const UINT height = mp4ExportYoutubeShorts_
+            ? 1920u
+            : static_cast<UINT>(std::max(720, mp4ExportHeight_ & ~1));
+        const UINT fps = static_cast<UINT>(ClampInt(mp4ExportFps_, 1, 120));
+        const UINT bitrate = static_cast<UINT>(ClampInt(mp4ExportBitrateMbps_, 1, 100)) * 1000u * 1000u;
+        startFrame = ClampInt(startFrame, 0, static_cast<int>(frames.size()) - 1);
+        endFrame = ClampInt(endFrame, startFrame, static_cast<int>(frames.size()) - 1);
+        const LONGLONG frameDuration = 10000000LL / std::max<UINT>(1, fps);
+
+        static constexpr UINT kAudioSampleRate = 48000;
+        static constexpr UINT kAudioChannels = 2;
+        static constexpr UINT kAudioBitsPerSample = 16;
+        static constexpr UINT kAudioBlockAlign = kAudioChannels * (kAudioBitsPerSample / 8u);
+        static constexpr UINT kAudioAverageBytesPerSecond = kAudioSampleRate * kAudioBlockAlign;
+        static constexpr UINT kAudioAacAverageBytesPerSecond = 16000; // 128 kbps AAC-LC.
+        static constexpr LONGLONG kHundredNanosecondsPerSecond = 10000000LL;
+
+        Mp4PcmClip moveClip;
+        Mp4PcmClip captureClip;
+        if (includeAudio)
+        {
+            const bool moveLoaded = LoadMp4PcmClip(
+                AssetPath(L"sounds\\move.wav"), kAudioSampleRate, moveClip);
+            const bool captureLoaded = LoadMp4PcmClip(
+                AssetPath(L"sounds\\capture.wav"), kAudioSampleRate, captureClip);
+            if (!moveLoaded)
+                BuildFallbackMp4PcmClip(false, kAudioSampleRate, moveClip);
+            if (!captureLoaded)
+                BuildFallbackMp4PcmClip(true, kAudioSampleRate, captureClip);
+            usedSynthesizedAudio = !moveLoaded || !captureLoaded;
+        }
+
+        HRESULT hr = MFStartup(MF_VERSION);
+        if (FAILED(hr))
+        {
+            failureHr = hr;
+            return false;
+        }
+
+        ComPtr<IMFAttributes> attributes;
+        if (SUCCEEDED(MFCreateAttributes(attributes.GetAddressOf(), 3)))
+        {
+            attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+            attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        }
+
+        ComPtr<IMFSinkWriter> writer;
+        hr = MFCreateSinkWriterFromURL(path.c_str(), nullptr, attributes.Get(), writer.GetAddressOf());
+        DWORD videoStreamIndex = 0;
+        DWORD audioStreamIndex = 0;
+
+        ComPtr<IMFMediaType> videoOutputType;
+        if (SUCCEEDED(hr))
+            hr = MFCreateMediaType(videoOutputType.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = videoOutputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        if (SUCCEEDED(hr))
+            hr = videoOutputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
+        if (SUCCEEDED(hr))
+            hr = videoOutputType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
+        if (SUCCEEDED(hr))
+            hr = videoOutputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeSize(videoOutputType.Get(), MF_MT_FRAME_SIZE, width, height);
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeRatio(videoOutputType.Get(), MF_MT_FRAME_RATE, fps, 1);
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeRatio(videoOutputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        if (SUCCEEDED(hr))
+            hr = writer->AddStream(videoOutputType.Get(), &videoStreamIndex);
+
+        ComPtr<IMFMediaType> audioOutputType;
+        if (includeAudio && SUCCEEDED(hr))
+            hr = MFCreateMediaType(audioOutputType.GetAddressOf());
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kAudioChannels);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioSampleRate);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kAudioBitsPerSample);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kAudioAacAverageBytesPerSecond);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 1);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioOutputType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = writer->AddStream(audioOutputType.Get(), &audioStreamIndex);
+
+        ComPtr<IMFMediaType> videoInputType;
+        if (SUCCEEDED(hr))
+            hr = MFCreateMediaType(videoInputType.GetAddressOf());
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetUINT32(MF_MT_SAMPLE_SIZE, width * height * 4u);
+        if (SUCCEEDED(hr))
+            hr = videoInputType->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 4u); // positive = top-down
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeSize(videoInputType.Get(), MF_MT_FRAME_SIZE, width, height);
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeRatio(videoInputType.Get(), MF_MT_FRAME_RATE, fps, 1);
+        if (SUCCEEDED(hr))
+            hr = MFSetAttributeRatio(videoInputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        if (SUCCEEDED(hr))
+            hr = writer->SetInputMediaType(videoStreamIndex, videoInputType.Get(), nullptr);
+
+        ComPtr<IMFMediaType> audioInputType;
+        if (includeAudio && SUCCEEDED(hr))
+            hr = MFCreateMediaType(audioInputType.GetAddressOf());
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, kAudioChannels);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, kAudioSampleRate);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, kAudioBitsPerSample);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, kAudioBlockAlign);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, kAudioAverageBytesPerSecond);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = audioInputType->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+        if (includeAudio && SUCCEEDED(hr))
+            hr = writer->SetInputMediaType(audioStreamIndex, audioInputType.Get(), nullptr);
+
+        if (SUCCEEDED(hr))
+            hr = writer->BeginWriting();
+
+        LONGLONG videoSampleTime = 0;
+        LONGLONG audioSampleCursor = 0;
+        std::vector<Mp4AudioEvent> activeAudioEvents;
+        std::vector<int32_t> audioMix;
+        std::vector<int16_t> audioPcm;
+
+        static constexpr LONGLONG kAudioChunkFrames = 1024;
+
+        auto writeAudioUntilSample = [&](LONGLONG targetSample, bool forcePartialChunk) -> HRESULT {
+            if (!includeAudio)
+                return S_OK;
+
+            targetSample = std::max<LONGLONG>(0, targetSample);
+            while (audioSampleCursor < targetSample)
+            {
+                const LONGLONG available = targetSample - audioSampleCursor;
+                if (!forcePartialChunk && available < kAudioChunkFrames)
+                    break;
+                const LONGLONG chunkFrames64 = std::min(kAudioChunkFrames, available);
+                if (chunkFrames64 <= 0)
+                    break;
+                const size_t chunkFrames = static_cast<size_t>(chunkFrames64);
+
+                audioMix.assign(chunkFrames * kAudioChannels, 0);
+                const LONGLONG chunkStart = audioSampleCursor;
+                const LONGLONG chunkEnd = audioSampleCursor + chunkFrames64;
+                for (const Mp4AudioEvent& event : activeAudioEvents)
+                {
+                    if (!event.clip || !event.clip->valid())
+                        continue;
+                    const LONGLONG eventEnd = event.startSample +
+                        static_cast<LONGLONG>(event.clip->FrameCount());
+                    const LONGLONG overlapStart = std::max(chunkStart, event.startSample);
+                    const LONGLONG overlapEnd = std::min(chunkEnd, eventEnd);
+                    if (overlapStart >= overlapEnd)
+                        continue;
+
+                    for (LONGLONG sampleIndex = overlapStart; sampleIndex < overlapEnd; ++sampleIndex)
+                    {
+                        const size_t destinationFrame = static_cast<size_t>(sampleIndex - chunkStart);
+                        const size_t sourceFrame = static_cast<size_t>(sampleIndex - event.startSample);
+                        audioMix[destinationFrame * 2u + 0u] += event.clip->stereoSamples[sourceFrame * 2u + 0u];
+                        audioMix[destinationFrame * 2u + 1u] += event.clip->stereoSamples[sourceFrame * 2u + 1u];
+                    }
+                }
+
+                audioPcm.resize(chunkFrames * kAudioChannels);
+                for (size_t i = 0; i < audioPcm.size(); ++i)
+                {
+                    const int32_t clamped = std::max<int32_t>(
+                        std::numeric_limits<int16_t>::min(),
+                        std::min<int32_t>(std::numeric_limits<int16_t>::max(), audioMix[i]));
+                    audioPcm[i] = static_cast<int16_t>(clamped);
+                }
+
+                ComPtr<IMFMediaBuffer> audioBuffer;
+                const DWORD audioBytes = static_cast<DWORD>(audioPcm.size() * sizeof(int16_t));
+                HRESULT audioHr = MFCreateMemoryBuffer(audioBytes, audioBuffer.GetAddressOf());
+                BYTE* destination = nullptr;
+                if (SUCCEEDED(audioHr))
+                    audioHr = audioBuffer->Lock(&destination, nullptr, nullptr);
+                if (SUCCEEDED(audioHr))
+                {
+                    memcpy(destination, audioPcm.data(), audioBytes);
+                    audioBuffer->Unlock();
+                    audioHr = audioBuffer->SetCurrentLength(audioBytes);
+                }
+                if (FAILED(audioHr))
+                    return audioHr;
+
+                const LONGLONG audioTime =
+                    audioSampleCursor * kHundredNanosecondsPerSecond / kAudioSampleRate;
+                const LONGLONG audioEndTime =
+                    (audioSampleCursor + chunkFrames64) * kHundredNanosecondsPerSecond / kAudioSampleRate;
+                audioHr = WriteMp4Sample(
+                    writer.Get(),
+                    audioStreamIndex,
+                    audioBuffer.Get(),
+                    audioTime,
+                    std::max<LONGLONG>(1, audioEndTime - audioTime));
+                if (FAILED(audioHr))
+                    return audioHr;
+
+                audioSampleCursor += chunkFrames64;
+                activeAudioEvents.erase(
+                    std::remove_if(
+                        activeAudioEvents.begin(),
+                        activeAudioEvents.end(),
+                        [&](const Mp4AudioEvent& event) {
+                            return !event.clip ||
+                                event.startSample + static_cast<LONGLONG>(event.clip->FrameCount()) <= audioSampleCursor;
+                        }),
+                    activeAudioEvents.end());
+            }
+
+            return S_OK;
+            };
+
+        auto writeAudioUntil = [&](LONGLONG targetTime, bool forcePartialChunk) -> HRESULT {
+            const LONGLONG targetSample = targetTime <= 0
+                ? 0
+                : (targetTime * kAudioSampleRate + kHundredNanosecondsPerSecond - 1) /
+                kHundredNanosecondsPerSecond;
+            return writeAudioUntilSample(targetSample, forcePartialChunk);
+            };
+
+        std::vector<BYTE> pixels;
+        for (int frameIndex = startFrame; SUCCEEDED(hr) && frameIndex <= endFrame; ++frameIndex)
+        {
+            if (!RenderMp4FramePixels(frames, frameIndex, width, height, pixels))
+            {
+                hr = E_FAIL;
+                break;
+            }
+
+            ComPtr<IMFMediaBuffer> frameBuffer;
+            hr = CreateMp4FrameBuffer(pixels, width, height, frameBuffer);
+            if (FAILED(hr))
+                break;
+
+            const GifExportFrame& frame = frames[static_cast<size_t>(frameIndex)];
+            if (includeAudio &&
+                !frame.isBrilliantPathwayReturn && !frame.playedUci.empty())
+            {
+                const Mp4PcmClip* clip = ExportFrameMoveWasCapture(frame)
+                    ? &captureClip
+                    : &moveClip;
+                const LONGLONG startSample =
+                    (videoSampleTime * kAudioSampleRate + kHundredNanosecondsPerSecond / 2) /
+                    kHundredNanosecondsPerSecond;
+                activeAudioEvents.push_back(Mp4AudioEvent{ startSample, clip });
+            }
+
+            const int holdMs = Mp4HoldMillisecondsForFrame(frames, frameIndex, startFrame, endFrame);
+            const int repeatFrames = std::max(1, static_cast<int>(std::llround(
+                static_cast<double>(holdMs) * fps / 1000.0)));
+            for (int repeat = 0; repeat < repeatFrames && SUCCEEDED(hr); ++repeat)
+            {
+                hr = WriteMp4Sample(
+                    writer.Get(),
+                    videoStreamIndex,
+                    frameBuffer.Get(),
+                    videoSampleTime,
+                    frameDuration);
+                videoSampleTime += frameDuration;
+                if (SUCCEEDED(hr) && includeAudio)
+                    hr = writeAudioUntil(videoSampleTime, false);
+            }
+        }
+
+        if (SUCCEEDED(hr) && includeAudio)
+        {
+            // The Windows AAC encoder consumes PCM in 1024-sample access units.
+            // Pad the tail with silence to a complete AAC block so very short
+            // exports and non-integral frame durations never end on a partial unit.
+            const LONGLONG exactTargetSample = videoSampleTime <= 0
+                ? 0
+                : (videoSampleTime * kAudioSampleRate + kHundredNanosecondsPerSecond - 1) /
+                kHundredNanosecondsPerSecond;
+            const LONGLONG paddedTargetSample = std::max<LONGLONG>(
+                kAudioChunkFrames * 3,
+                ((exactTargetSample + kAudioChunkFrames - 1) / kAudioChunkFrames) *
+                kAudioChunkFrames);
+            hr = writeAudioUntilSample(paddedTargetSample, true);
+        }
+        if (SUCCEEDED(hr))
+            hr = writer->Finalize();
+        writer.Reset();
+        MFShutdown();
+
+        if (FAILED(hr))
+        {
+            DeleteFileW(path.c_str());
+            failureHr = hr;
+            return false;
+        }
+        return true;
+    }
+
+    Mp4WriteResult WriteAnalysisMp4(
+        const std::wstring& path,
+        const std::vector<GifExportFrame>& frames,
+        int startFrame,
+        int endFrame)
+    {
+        Mp4WriteResult result;
+        result.audioRequested = mp4ExportIncludeAudio_;
+
+        if (!result.audioRequested)
+        {
+            bool unusedSynthesized = false;
+            result.ok = WriteAnalysisMp4Attempt(
+                path, frames, startFrame, endFrame, false,
+                unusedSynthesized, result.failureHr);
+            return result;
+        }
+
+        bool synthesizedAudio = false;
+        HRESULT audioAttemptHr = S_OK;
+        if (WriteAnalysisMp4Attempt(
+            path, frames, startFrame, endFrame, true,
+            synthesizedAudio, audioAttemptHr))
+        {
+            result.ok = true;
+            result.audioWritten = true;
+            result.usedSynthesizedAudio = synthesizedAudio;
+            return result;
+        }
+
+        // AAC transforms are optional on some Windows editions. If audio setup
+        // or encoding fails, retry the exact video export without an audio stream
+        // rather than losing the user's complete MP4.
+        result.audioFailureHr = audioAttemptHr;
+        bool unusedSynthesized = false;
+        HRESULT videoOnlyHr = S_OK;
+        if (WriteAnalysisMp4Attempt(
+            path, frames, startFrame, endFrame, false,
+            unusedSynthesized, videoOnlyHr))
+        {
+            result.ok = true;
+            result.videoOnlyFallback = true;
+            return result;
+        }
+
+        result.failureHr = videoOnlyHr;
+        return result;
+    }
+
+    static bool AppendPgnMetadataToMp4(const std::wstring& mp4Path, const std::string& pgn)
+    {
+        if (mp4Path.empty() || pgn.empty())
+            return false;
+
+        // ISO BMFF permits unknown top-level uuid boxes.  Players safely ignore
+        // this box, while DirectXChess can preserve the same PGN payload that the
+        // GIF exporter stores in a comment extension.
+        const std::string payload = "DIRECTXCHESS_PGN_V1\n" + pgn;
+        constexpr size_t kHeaderBytes = 4u + 4u + 16u;
+        if (payload.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - kHeaderBytes)
+            return false;
+
+        const uint32_t boxSize = static_cast<uint32_t>(kHeaderBytes + payload.size());
+        const BYTE uuid[16] = {
+            0x44, 0x58, 0x43, 0x48, 0x45, 0x53, 0x53, 0x50,
+            0x47, 0x4E, 0x4D, 0x45, 0x54, 0x41, 0x30, 0x31
+        };
+
+        FILE* out = nullptr;
+        _wfopen_s(&out, mp4Path.c_str(), L"ab");
+        if (!out)
+            return false;
+
+        const BYTE sizeBytes[4] = {
+            static_cast<BYTE>((boxSize >> 24) & 0xFFu),
+            static_cast<BYTE>((boxSize >> 16) & 0xFFu),
+            static_cast<BYTE>((boxSize >> 8) & 0xFFu),
+            static_cast<BYTE>(boxSize & 0xFFu)
+        };
+        const bool ok =
+            fwrite(sizeBytes, 1, sizeof(sizeBytes), out) == sizeof(sizeBytes) &&
+            fwrite("uuid", 1, 4, out) == 4 &&
+            fwrite(uuid, 1, sizeof(uuid), out) == sizeof(uuid) &&
+            fwrite(payload.data(), 1, payload.size(), out) == payload.size();
+        fclose(out);
+        return ok;
+    }
+
+    void ExportMp4ToFileDialog()
+    {
+        if (optionsPopupKind_ == OptionsPopupKind::Mp4Export)
+            CommitMp4ExportPopupState(false);
+
+        wchar_t path[MAX_PATH] = L"game-analysis.mp4";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = L"MP4 video files (*.mp4)\0*.mp4\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        ofn.lpstrDefExt = L"mp4";
+        if (!GetSaveFileNameW(&ofn))
+            return;
+
+        std::vector<GifExportFrame> frames = BuildGifExportFrames();
+        if (frames.empty())
+        {
+            engineStatusText_ = L"No board positions are available to export.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        RebuildMoveQualityStats();
+        EnableWindow(exportMp4Button_, FALSE);
+        EnableWindow(exportGifButton_, FALSE);
+        HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+
+        engineStatusText_ = L"Preparing MP4 analysis frames...";
+        UpdateGameStatus();
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+
+        bool analysisOk = true;
+        const bool mp4NeedsAnalysis = mp4ExportEvaluatePosition_ || mp4ExportShowBrilliantPathway_;
+        if (mp4NeedsAnalysis)
+        {
+            analysisOk = EnsureExportFrameEvaluationData(
+                frames,
+                true,
+                mp4ExportShowLines_ || mp4ExportShowBrilliantPathway_,
+                mp4ExportShowArrows_ || mp4ExportShowBrilliantPathway_);
+        }
+        if (mp4ExportShowEloAccuracy_)
+            PopulateGifFrameAccuracySummaries(frames);
+        BrilliantPathwayInsertStats pathwayStats;
+        if (mp4ExportShowBrilliantPathway_)
+            pathwayStats = InsertBrilliantPathwayFrames(frames);
+
+        const int maxPly = static_cast<int>(history_.size());
+        const int selectedStartPly = ClampInt(mp4ExportStartPly_, 0, maxPly);
+        const int selectedEndPly = ClampInt(
+            mp4ExportEndPly_ < 0 ? maxPly : mp4ExportEndPly_,
+            selectedStartPly,
+            maxPly);
+        const int startFrame = ExportStartFrameForPly(frames, selectedStartPly);
+        const int endFrame = std::max(startFrame, ExportEndFrameForPly(frames, selectedEndPly));
+
+        int pathwayFrameCount = 0;
+        for (int i = startFrame; i <= endFrame && i < static_cast<int>(frames.size()); ++i)
+        {
+            if (frames[static_cast<size_t>(i)].brilliantPathway)
+                ++pathwayFrameCount;
+        }
+
+        if (mp4ExportYoutubeShorts_)
+        {
+            engineStatusText_ = mp4ExportIncludeAudio_
+                ? L"Encoding 9:16 YouTube Shorts H.264 MP4 with AAC move/capture audio..."
+                : L"Encoding 9:16 YouTube Shorts H.264 MP4 (video only)...";
+        }
+        else
+        {
+            engineStatusText_ = mp4ExportIncludeAudio_
+                ? L"Encoding horizontal H.264 MP4 with AAC move/capture audio..."
+                : L"Encoding horizontal H.264 MP4 (video only)...";
+        }
+        UpdateGameStatus();
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+
+        const Mp4WriteResult writeResult = WriteAnalysisMp4(path, frames, startFrame, endFrame);
+        const bool ok = writeResult.ok;
+        bool metadataOk = true;
+        if (ok && mp4ExportEmbedPgn_)
+            metadataOk = AppendPgnMetadataToMp4(path, BuildPgnText());
+
+        SetCursor(previousCursor);
+        EnableWindow(exportGifButton_, TRUE);
+        EnableWindow(exportMp4Button_, TRUE);
+
+        if (ok)
+        {
+            const int outputWidth = mp4ExportYoutubeShorts_ ? 1080 : mp4ExportWidth_;
+            const int outputHeight = mp4ExportYoutubeShorts_ ? 1920 : mp4ExportHeight_;
+            engineStatusText_ = L"MP4 exported: " +
+                std::to_wstring(selectedEndPly - selectedStartPly + 1) +
+                L" positions / " + std::to_wstring(endFrame - startFrame + 1) +
+                L" playback frames @ " + std::to_wstring(outputWidth) + L"x" +
+                std::to_wstring(outputHeight) + L" / " +
+                std::to_wstring(mp4ExportFps_) + L" fps / H.264";
+
+            engineStatusText_ += mp4ExportYoutubeShorts_
+                ? L" / YouTube Shorts 9:16"
+                : L" / horizontal";
+
+            if (writeResult.audioWritten)
+                engineStatusText_ += L" / AAC move-capture audio";
+            else if (writeResult.videoOnlyFallback)
+            {
+                wchar_t audioHrText[64]{};
+                swprintf_s(audioHrText, L"0x%08X", static_cast<unsigned int>(writeResult.audioFailureHr));
+                engineStatusText_ += L" / video-only fallback (AAC unavailable ";
+                engineStatusText_ += audioHrText;
+                engineStatusText_ += L")";
+            }
+            else
+                engineStatusText_ += L" / video only";
+
+            if (writeResult.usedSynthesizedAudio)
+                engineStatusText_ += L" (generated click fallback used for a missing/unsupported WAV asset)";
+            if (pathwayFrameCount > 0)
+                engineStatusText_ += L" / " + std::to_wstring(pathwayFrameCount) + L" best-line simulation frames";
+            if (mp4ExportShowBrilliantPathway_ && pathwayStats.brilliantMoves > 0)
+            {
+                engineStatusText_ += L" / " + std::to_wstring(pathwayStats.simulationsAdded) +
+                    L" simulations from " + std::to_wstring(pathwayStats.brilliantMoves) + L" brilliant moves";
+                if (pathwayStats.skippedBecauseMainLineCompleted > 0)
+                {
+                    engineStatusText_ += L" / " + std::to_wstring(pathwayStats.skippedBecauseMainLineCompleted) +
+                        L" skipped because the game completed the best line";
+                }
+                if (pathwayStats.missingVerifiedContinuation > 0)
+                {
+                    engineStatusText_ += L" / " + std::to_wstring(pathwayStats.missingVerifiedContinuation) +
+                        L" without a complete verified continuation";
+                }
+            }
+            if (mp4NeedsAnalysis && !analysisOk)
+                engineStatusText_ += L" (some missing evaluations/pathways could not be generated)";
+            if (mp4ExportEmbedPgn_ && !metadataOk)
+                engineStatusText_ += L" (PGN metadata could not be embedded)";
+        }
+        else
+        {
+            wchar_t hrText[64]{};
+            swprintf_s(hrText, L"0x%08X", static_cast<unsigned int>(writeResult.failureHr));
+            engineStatusText_ = L"Could not export MP4. Media Foundation error ";
+            engineStatusText_ += hrText;
+        }
+
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     static void GifSetLoopMetadata(IWICBitmapEncoder* encoder)
@@ -21499,6 +26306,25 @@ private:
         if (!RenderGifFramePixels(paletteReference, 0, 1, kGifWidth, kGifHeight, palettePixels))
             return false;
 
+        // The animation can temporarily switch to the gray-board Brilliant
+        // pathway palette. Interleave scanlines from a gray reference frame so
+        // the single global GIF palette contains both normal and pathway colors.
+        GifExportFrame grayPaletteReference = paletteReference;
+        grayPaletteReference.brilliantPathway = true;
+        grayPaletteReference.brilliantPathwayStep = 0;
+        grayPaletteReference.brilliantPathwayStepCount = 1;
+        std::vector<BYTE> grayPalettePixels;
+        if (RenderGifFramePixels(grayPaletteReference, 0, 1, kGifWidth, kGifHeight, grayPalettePixels) &&
+            grayPalettePixels.size() == palettePixels.size())
+        {
+            const size_t rowBytes = static_cast<size_t>(kGifWidth) * 4u;
+            for (UINT row = 0; row < kGifHeight; row += 2)
+            {
+                const size_t offset = static_cast<size_t>(row) * rowBytes;
+                memcpy(palettePixels.data() + offset, grayPalettePixels.data() + offset, rowBytes);
+            }
+        }
+
         ComPtr<IWICBitmap> paletteBitmap;
         HRESULT hr = createBitmapFromPixels(palettePixels, paletteBitmap);
         if (FAILED(hr))
@@ -21588,33 +26414,34 @@ private:
             if (FAILED(hr) || !IsEqualGUID(format, GUID_WICPixelFormat8bppIndexed))
                 return false;
 
-            UINT delay = static_cast<UINT>(std::max(1, (gifExportMoveDelayMs_ + 5) / 10));
-
-            // Give selected move qualities extra time on screen. The starting
-            // and final-frame pauses remain controlled by their own dedicated
-            // popup settings below.
-            if (i > 0 && i + 1 < frames.size())
+            int delayMs = gifExportMoveDelayMs_;
+            if (i == 0)
+                delayMs = gifExportStartDelayMs_;
+            if (i + 1 == frames.size() && !frames[i].brilliantPathway)
             {
-                double pauseMultiplier = 1.0;
-                if (frames[i].qualityKind == MoveQualityKind::Brilliant)
-                    pauseMultiplier = gifExportBrilliantPauseMultiplier_;
-                else if (frames[i].qualityKind == MoveQualityKind::Blunder)
-                    pauseMultiplier = gifExportBlunderPauseMultiplier_;
-
-                if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0 && std::abs(pauseMultiplier - 1.0) > 0.0001)
-                {
-                    const UINT scaled = static_cast<UINT>(std::llround(static_cast<double>(delay) * pauseMultiplier));
-                    delay = std::min<UINT>(65535u, std::max<UINT>(1u, scaled));
-                }
+                delayMs = frames.size() == 1
+                    ? std::max(gifExportStartDelayMs_, gifExportFinalDelayMs_)
+                    : gifExportFinalDelayMs_;
             }
 
-            if (i == 0)
-                delay = static_cast<UINT>(std::max(1, (gifExportStartDelayMs_ + 5) / 10));
-            if (i + 1 == frames.size())
-                delay = static_cast<UINT>(std::max(1,
-                    ((frames.size() == 1
-                        ? std::max(gifExportStartDelayMs_, gifExportFinalDelayMs_)
-                        : gifExportFinalDelayMs_) + 5) / 10));
+            double pauseMultiplier = 1.0;
+            if (i > 0 && frames[i].qualityKind == MoveQualityKind::Brilliant)
+                pauseMultiplier *= gifExportBrilliantPauseMultiplier_;
+            else if (i > 0 && frames[i].qualityKind == MoveQualityKind::Blunder)
+                pauseMultiplier *= gifExportBlunderPauseMultiplier_;
+            if (std::isfinite(frames[i].holdMultiplier) && frames[i].holdMultiplier > 0.0)
+                pauseMultiplier *= frames[i].holdMultiplier;
+            if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0)
+                delayMs = static_cast<int>(std::llround(static_cast<double>(delayMs) * pauseMultiplier));
+
+            // A pathway's final gray-board move is held for exactly twice the
+            // normal move interval. If it also ends the file, never shorten the
+            // user's final-pause setting.
+            if (i + 1 == frames.size() && frames[i].brilliantPathway)
+                delayMs = std::max(delayMs, gifExportFinalDelayMs_);
+
+            const UINT delay = std::min<UINT>(65535u,
+                static_cast<UINT>(std::max(1, (ClampInt(delayMs, 10, 655350) + 5) / 10)));
 
             // Write metadata before pixel data so every decoder sees the frame's
             // timing and disposal information as part of the frame descriptor.
@@ -21659,10 +26486,18 @@ private:
         EnableWindow(exportGifButton_, FALSE);
         HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
         bool analysisOk = true;
-        if (gifExportEvaluatePosition_)
-            analysisOk = EnsureGifFrameEvaluationData(frames);
+        const bool gifNeedsAnalysis = gifExportEvaluatePosition_ || gifExportShowBrilliantPathway_;
+        if (gifNeedsAnalysis)
+            analysisOk = EnsureExportFrameEvaluationData(
+                frames,
+                true,
+                gifExportShowLines_ || gifExportShowBrilliantPathway_,
+                gifExportEvaluatePosition_ || gifExportShowBrilliantPathway_);
         if (gifExportShowEloAccuracy_)
             PopulateGifFrameAccuracySummaries(frames);
+        BrilliantPathwayInsertStats pathwayStats;
+        if (gifExportShowBrilliantPathway_)
+            pathwayStats = InsertBrilliantPathwayFrames(frames);
         const bool ok = WriteAnimatedGif(path, frames);
         SetCursor(previousCursor);
         EnableWindow(exportGifButton_, TRUE);
@@ -21670,7 +26505,16 @@ private:
         if (ok)
         {
             engineStatusText_ = L"GIF exported: " + std::to_wstring(frames.size()) + L" frames @ " + std::to_wstring(gifExportWidth_) + L"x" + std::to_wstring(gifExportHeight_);
-            if (gifExportEvaluatePosition_ && !analysisOk)
+            if (gifExportShowBrilliantPathway_ && pathwayStats.brilliantMoves > 0)
+            {
+                engineStatusText_ += L" / " + std::to_wstring(pathwayStats.simulationsAdded) + L" best-line simulations";
+                if (pathwayStats.skippedBecauseMainLineCompleted > 0)
+                {
+                    engineStatusText_ += L" / " + std::to_wstring(pathwayStats.skippedBecauseMainLineCompleted) +
+                        L" skipped because the game completed the line";
+                }
+            }
+            if (gifNeedsAnalysis && !analysisOk)
                 engineStatusText_ += L" (eval fallback unavailable for some positions)";
         }
         else
@@ -23985,6 +28829,19 @@ private:
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
 
+    // Dashboard/group containers and shared Win32 visual resources.
+    HWND quickActionsGroup_ = nullptr;
+    HWND modeGroup_ = nullptr;
+    HWND primaryEngineGroup_ = nullptr;
+    HWND secondaryEngineGroup_ = nullptr;
+    HWND analysisControlsGroup_ = nullptr;
+    HWND humanControlsGroup_ = nullptr;
+    HWND customOptionsGroup_ = nullptr;
+    HFONT uiFont_ = nullptr;
+    HFONT uiSmallFont_ = nullptr;
+    HBRUSH controlBackgroundBrush_ = nullptr;
+    HBRUSH windowBackgroundBrush_ = nullptr;
+
     HWND primaryEngineLabel_ = nullptr;
     HWND primaryEngineCombo_ = nullptr;
     HWND eloLabel_ = nullptr;
@@ -24014,6 +28871,8 @@ private:
     HWND copyPgnButton_ = nullptr;
     HWND savePgnButton_ = nullptr;
     HWND exportGifButton_ = nullptr;
+    HWND exportMp4Button_ = nullptr;
+    HWND exportHintLabel_ = nullptr;
     HWND moveDelayLabel_ = nullptr;
     HWND moveDelayEdit_ = nullptr;
     HWND swapEngineSidesButton_ = nullptr;
@@ -24044,6 +28903,7 @@ private:
     HWND gifExportShowLinesCheck_ = nullptr;
     HWND gifExportEmbedPgnCheck_ = nullptr;
     HWND gifExportShowEloAccuracyCheck_ = nullptr;
+    HWND gifExportShowBrilliantPathwayCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
@@ -24055,7 +28915,51 @@ private:
     bool gifExportEvaluatePosition_ = false;
     bool gifExportShowLines_ = false;
     bool gifExportEmbedPgn_ = true;
-    bool gifExportShowEloAccuracy_ = false;
+    bool gifExportShowEloAccuracy_ = true;
+    bool gifExportShowBrilliantPathway_ = false;
+
+    // MP4 exporter mirrors every GIF setting and adds video/layout controls.
+    std::array<HWND, kMp4ExportSettingEditCount> mp4ExportSettingEdits_{};
+    HWND mp4ExportUseAssetPiecesCheck_ = nullptr;
+    HWND mp4ExportEvaluatePositionCheck_ = nullptr;
+    HWND mp4ExportShowLinesCheck_ = nullptr;
+    HWND mp4ExportEmbedPgnCheck_ = nullptr;
+    HWND mp4ExportShowEloAccuracyCheck_ = nullptr;
+    HWND mp4ExportShowEvalBarCheck_ = nullptr;
+    HWND mp4ExportShowEvalGraphCheck_ = nullptr;
+    HWND mp4ExportShowMoveListCheck_ = nullptr;
+    HWND mp4ExportShowQualitySummaryCheck_ = nullptr;
+    HWND mp4ExportShowArrowsCheck_ = nullptr;
+    HWND mp4ExportShowBrilliantPathwayCheck_ = nullptr;
+    HWND mp4ExportIncludeAudioCheck_ = nullptr;
+    HWND mp4ExportYoutubeShortsCheck_ = nullptr;
+    int mp4ExportWidth_ = 1920;
+    int mp4ExportHeight_ = 1080;
+    int mp4ExportFps_ = 60;
+    int mp4ExportBitrateMbps_ = 12;
+    int mp4ExportMoveDelayMs_ = 650;
+    int mp4ExportStartDelayMs_ = 1000;
+    int mp4ExportFinalDelayMs_ = 1800;
+    double mp4ExportPlaybackSpeed_ = 1.0;
+    int mp4ExportBoardScalePercent_ = 100;
+    double mp4ExportBrilliantPauseMultiplier_ = 2.0;
+    double mp4ExportBlunderPauseMultiplier_ = 1.0;
+    int mp4ExportStartPly_ = 0;
+    int mp4ExportEndPly_ = -1;
+    bool mp4ExportUseAssetPieces_ = true;
+    bool mp4ExportEvaluatePosition_ = true;
+    bool mp4ExportShowLines_ = true;
+    bool mp4ExportEmbedPgn_ = true;
+    bool mp4ExportShowEloAccuracy_ = true;
+    bool mp4ExportShowEvalBar_ = true;
+    bool mp4ExportShowEvalGraph_ = true;
+    bool mp4ExportShowMoveList_ = true;
+    bool mp4ExportShowQualitySummary_ = true;
+    bool mp4ExportShowArrows_ = true;
+    bool mp4ExportShowBrilliantPathway_ = false;
+    bool mp4ExportIncludeAudio_ = true;
+    bool mp4ExportYoutubeShorts_ = false;
+
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
     HWND humanDepthOffsetUpButton_ = nullptr;
@@ -24210,6 +29114,12 @@ private:
     bool pgnFirstPassActive_ = false;
     int pgnFirstPassDone_ = 0;
     int pgnFirstPassTotal_ = 0;
+    bool pgnDepthPassActive_ = false;
+    int pgnDepthPassDepth_ = 0;
+    int pgnDepthPassTarget_ = 60;
+    int pgnDepthPassDone_ = 0;
+    int pgnDepthPassTotal_ = 0;
+    std::wstring pgnAnalysisEngineName_;
     bool pgnMoveAnalysisActive_ = false;
     bool pgnMoveAnalysisRestartPending_ = false;
     bool pgnMoveAnalysisActiveFullContinuous_ = false;
@@ -24299,6 +29209,7 @@ private:
     std::vector<AnalysisLineMoveHit> brilliantWhyMoveHits_;
     std::vector<QualityStatHit> qualityStatHits_;
     std::vector<QualityNavHit> qualityNavHits_;
+    std::vector<MoveListHit> moveListHits_;
     MoveQualityKind selectedMoveQualityKind_ = MoveQualityKind::None;
 
     bool variationActive_ = false;
@@ -24340,6 +29251,10 @@ private:
     int evalWhiteMate_ = 0;
     bool evalValid_ = false;
     bool gameOver_ = false;
+    bool gameEndedOnTime_ = false;
+    PieceColor gameWinner_ = PieceColor::None;
+    PieceColor timedOutColor_ = PieceColor::None;
+    std::wstring gameResultText_;
     bool boardEditedPosition_ = false;
 
     int halfmoveClock_ = 0;
@@ -24392,6 +29307,19 @@ private:
     std::atomic<unsigned int> positionAnalysisToken_{ 0 };
     std::atomic<unsigned int> pgnMoveAnalysisToken_{ 0 };
 
+    D2D1_RECT_F quickActionsCardRect_{};
+    D2D1_RECT_F modeCardRect_{};
+    D2D1_RECT_F primaryEngineCardRect_{};
+    D2D1_RECT_F secondaryEngineCardRect_{};
+    D2D1_RECT_F analysisControlsCardRect_{};
+    D2D1_RECT_F humanControlsCardRect_{};
+    D2D1_RECT_F customOptionsCardRect_{};
+    D2D1_RECT_F customPrimaryCardRect_{};
+    D2D1_RECT_F customSecondaryCardRect_{};
+    float controlsBottom_ = 350.0f;
+    float statusStripTop_ = 356.0f;
+    float statusStripBottom_ = 388.0f;
+
     float boardLeft_ = 0.0f;
     float boardTop_ = 0.0f;
     float boardSize_ = 0.0f;
@@ -24412,6 +29340,12 @@ private:
     float evalBarTop_ = 0.0f;
     float evalBarWidth_ = 22.0f;
     float evalBarHeight_ = 0.0f;
+    float consolePanelLeft_ = 0.0f;
+    float consolePanelTop_ = 0.0f;
+    float consolePanelWidth_ = 0.0f;
+    float consolePanelHeight_ = 0.0f;
+    bool consolePanelVisible_ = false;
+    bool interactiveResize_ = false;
 
     static constexpr int bishopDirections_[4][2] = {
         { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
