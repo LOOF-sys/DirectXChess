@@ -30,6 +30,7 @@
 #include <cwctype>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <deque>
 #include <mutex>
@@ -63,23 +64,20 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "Evr.lib")
 
-// v81 update, deliberately based on the distortion-free v73 dashboard/UI source:
-// - preserves the v73 Win32/Direct2D card layout, board placement, eval bar, console,
-//   black workspace, and full invalidation/repaint behavior during live resizing
-// - retains depth-pass progress, engine/depth metadata, clocks, results, accuracy,
-//   material rails, optional AAC audio, and opt-in 9:16 YouTube Shorts output
-// - makes Brilliant best-line simulations conditional: gray-board playback is skipped
-//   when the real game already follows a verified continuation through its payoff
-// - extends Brilliant simulations through checkmate, the resolved material conversion,
-//   or four top-engine continuation plies for a positional-only advantage
-// - gives GIF/MP4 simulation frames a prominent "Best line simulation" banner and
-//   renders the Brilliant icon + GUI-style "Why? reason | line" explanation card
-// - normalizes UCI mate-zero results so the winning side remains correct in the
-//   live eval bar, dashboard graph, GIFs, MP4s, and move-quality calculations
+// v83 update, deliberately based on the distortion-free v73 dashboard/UI source:
+// - preserves every v82 Board Configurator, animation, Fog, Checkers, PDN, GIF, and MP4 feature
+// - fixes Play White in Checkers/Play Stockfish by always scheduling Black's opening engine move
+//   independently of whether the separately selected analysis engine supports the board variant
+// - shows every checker landing square in a capture chain and lets any shown landing trigger the
+//   corresponding complete legal chain; normal destinations and single captures remain clickable
+// - makes Custom play remove an opposing checker when a dragged/clicked move jumps over it, while
+//   still allowing unrestricted checker relocation to any playable square
+// - renders captured checker discs on the live material rails and in GIF/MP4 output, and counts
+//   every remaining checker (man or king) as one point for the displayed +N material advantage
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v81_BestLine_MateZeroFix_20260718";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v83_CheckersPlayMaterialHints_20260718";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -156,6 +154,14 @@ static constexpr int ID_MOVE_DELAY_EDIT = 1059;
 static constexpr int ID_EXPORT_GIF_BUTTON = 1060;
 static constexpr int ID_LOAD_GIF_BUTTON = 1061;
 static constexpr int ID_EXPORT_MP4_BUTTON = 1062;
+static constexpr int ID_MODE_CUSTOM_PLAY_RADIO = 1063;
+static constexpr int ID_BOARD_CONFIG_MOVE_EDIT = 1064;
+static constexpr int ID_BOARD_CONFIG_APPLY_BUTTON = 1065;
+static constexpr int ID_BOARD_VARIANT_STANDARD_RADIO = 1066;
+static constexpr int ID_BOARD_VARIANT_FOG_RADIO = 1067;
+static constexpr int ID_BOARD_VARIANT_CHECKERS_RADIO = 1068;
+static constexpr int ID_PIECE_ANIMATIONS_CHECK = 1069;
+static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
@@ -170,16 +176,16 @@ static constexpr int ID_INSTANT_REPLY_CONDITION_CHECK_BASE = 1360;
 static constexpr int kGifExportSettingEditCount = 7;
 static constexpr int ID_GIF_EXPORT_SETTING_EDIT_BASE = 1380;
 static constexpr int ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK = 1390;
-static constexpr int ID_GIF_EXPORT_EVALUATE_POSITION_CHECK = 1391;
 static constexpr int ID_GIF_EXPORT_SHOW_LINES_CHECK = 1392;
 static constexpr int ID_GIF_EXPORT_EMBED_PGN_CHECK = 1393;
 static constexpr int ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK = 1394;
 static constexpr int ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK = 1395;
+static constexpr int ID_GIF_EXPORT_PIECE_ANIMATIONS_CHECK = 1396;
+static constexpr int ID_GIF_EXPORT_SMOOTH_EVAL_CHECK = 1397;
 
 static constexpr int kMp4ExportSettingEditCount = 13;
 static constexpr int ID_MP4_EXPORT_SETTING_EDIT_BASE = 1420;
 static constexpr int ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK = 1440;
-static constexpr int ID_MP4_EXPORT_EVALUATE_POSITION_CHECK = 1441;
 static constexpr int ID_MP4_EXPORT_SHOW_LINES_CHECK = 1442;
 static constexpr int ID_MP4_EXPORT_EMBED_PGN_CHECK = 1443;
 static constexpr int ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK = 1444;
@@ -191,6 +197,8 @@ static constexpr int ID_MP4_EXPORT_SHOW_ARROWS_CHECK = 1449;
 static constexpr int ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK = 1450;
 static constexpr int ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK = 1451;
 static constexpr int ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK = 1452;
+static constexpr int ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK = 1453;
+static constexpr int ID_MP4_EXPORT_SMOOTH_EVAL_CHECK = 1454;
 static constexpr int kMaxCustomOptionInputs = 12;
 static constexpr int kVisibleCustomOptionRows = 3;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -1782,6 +1790,10 @@ public:
 private:
     static char SideToMoveFromFen(const std::string& fen)
     {
+        // PDN-FEN starts with W: or B:. Keep the rest of the UCI-style score
+        // conversion identical so a 4checkers engine can report side-relative cp.
+        if (fen.size() >= 2 && (fen[0] == 'W' || fen[0] == 'B') && fen[1] == ':')
+            return fen[0] == 'B' ? 'b' : 'w';
         const size_t firstSpace = fen.find(' ');
         if (firstSpace == std::string::npos || firstSpace + 1 >= fen.size())
             return 'w';
@@ -2175,12 +2187,20 @@ struct EngineReply
     std::string engineRawBestMove;
 };
 
+enum class BoardVariant
+{
+    Standard,
+    FogOfWar,
+    Checkers
+};
+
 enum class AppMode
 {
     PlayStockfish,
     AnalyzePosition,
     EngineVsEngine,
     RemotePlay,
+    CustomPlay,
     NoOperation
 };
 
@@ -2259,6 +2279,7 @@ struct AnalysisReply
 
 struct MoveRecord
 {
+    BoardVariant boardVariant = BoardVariant::Standard;
     std::string san;
     std::string uci;
     PieceColor mover = PieceColor::None;
@@ -2663,7 +2684,7 @@ public:
 
         ShowWindow(hwnd_, showCmd);
         UpdateWindow(hwnd_);
-        SetTimer(hwnd_, 1, 150, nullptr);
+        SetTimer(hwnd_, 1, 16, nullptr);
         StartRemoteServer();
         StartPositionAnalysis(BuildFen());
         ScheduleMaybeStartEngineMove();
@@ -2704,10 +2725,46 @@ private:
     };
 
     using GifObservedBoard = std::array<std::array<PieceColor, 8>, 8>;
+    using FogVisibilityMask = std::array<std::array<bool, 8>, 8>;
+
+    struct CheckersMove
+    {
+        std::vector<Square> path;
+        std::vector<Square> captured;
+        bool capture = false;
+        bool promotes = false;
+
+        bool valid() const
+        {
+            return path.size() >= 2 && path.front().valid() && path.back().valid();
+        }
+
+        Square from() const { return path.empty() ? Square{} : path.front(); }
+        Square to() const { return path.empty() ? Square{} : path.back(); }
+    };
 
     struct GifExportFrame
     {
         Board board{};
+        Board boardBefore{};
+        Board animationBaseBoard{};
+        BoardVariant boardVariant = BoardVariant::Standard;
+        PieceColor perspective = PieceColor::White;
+        int checkersInitialWhiteCount = 12;
+        int checkersInitialBlackCount = 12;
+        bool animationActive = false;
+        float animationProgress = 1.0f;
+        Piece animationPiece{};
+        Square animationFrom{};
+        Square animationTo{};
+        std::vector<Square> animationPath;
+        int animationSegmentIndex = 0;
+        int animationSegmentCount = 1;
+        MoveQualityKind timingQualityKind = MoveQualityKind::None;
+        double timingHoldMultiplier = 1.0;
+        bool smoothEvalTween = false;
+        int smoothEvalFromCp = 0;
+        int smoothEvalToCp = 0;
         Square from{};
         Square to{};
         PieceColor turn = PieceColor::White;
@@ -3148,9 +3205,11 @@ private:
 
         case WM_TIMER:
             UpdateGameClockFromTick();
+            UpdateLiveAnimations();
             TryApplyPendingAnalysisEngineRestart();
             TryApplyPendingAnalysisRestart();
-            if (engineThinking_ || IsClockEnabled() || analysisEngineRestartPending_ || analysisRestartPending_)
+            if (engineThinking_ || IsClockEnabled() || analysisEngineRestartPending_ ||
+                analysisRestartPending_ || livePieceAnimationActive_ || smoothEvalAnimating_)
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
@@ -3250,7 +3309,9 @@ private:
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
-            if (id == ID_MODE_PLAY_STOCKFISH_RADIO || id == ID_MODE_ANALYZE_POSITION_RADIO || id == ID_MODE_ENGINE_VS_ENGINE_RADIO || id == ID_MODE_REMOTE_PLAY_RADIO || id == ID_MODE_NO_OPERATION_RADIO)
+            if (id == ID_MODE_PLAY_STOCKFISH_RADIO || id == ID_MODE_ANALYZE_POSITION_RADIO ||
+                id == ID_MODE_ENGINE_VS_ENGINE_RADIO || id == ID_MODE_REMOTE_PLAY_RADIO ||
+                id == ID_MODE_CUSTOM_PLAY_RADIO || id == ID_MODE_NO_OPERATION_RADIO)
             {
                 AppMode mode = AppMode::PlayStockfish;
                 if (id == ID_MODE_ANALYZE_POSITION_RADIO)
@@ -3259,9 +3320,45 @@ private:
                     mode = AppMode::EngineVsEngine;
                 else if (id == ID_MODE_REMOTE_PLAY_RADIO)
                     mode = AppMode::RemotePlay;
+                else if (id == ID_MODE_CUSTOM_PLAY_RADIO)
+                    mode = AppMode::CustomPlay;
                 else if (id == ID_MODE_NO_OPERATION_RADIO)
                     mode = AppMode::NoOperation;
                 OnAppModeChanged(mode);
+                return 0;
+            }
+            if (id == ID_BOARD_CONFIG_APPLY_BUTTON)
+            {
+                ApplyBoardConfiguratorMoveText();
+                return 0;
+            }
+            if (id == ID_BOARD_VARIANT_STANDARD_RADIO ||
+                id == ID_BOARD_VARIANT_FOG_RADIO ||
+                id == ID_BOARD_VARIANT_CHECKERS_RADIO)
+            {
+                BoardVariant variant = BoardVariant::Standard;
+                if (id == ID_BOARD_VARIANT_FOG_RADIO)
+                    variant = BoardVariant::FogOfWar;
+                else if (id == ID_BOARD_VARIANT_CHECKERS_RADIO)
+                    variant = BoardVariant::Checkers;
+                SetBoardVariant(variant, true);
+                return 0;
+            }
+            if (id == ID_PIECE_ANIMATIONS_CHECK)
+            {
+                pieceAnimationsEnabled_ = pieceAnimationsCheck_ &&
+                    SendMessageW(pieceAnimationsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                if (!pieceAnimationsEnabled_)
+                    CancelLivePieceAnimation();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (id == ID_SMOOTH_EVAL_CHECK)
+            {
+                smoothEvalEnabled_ = smoothEvalCheck_ &&
+                    SendMessageW(smoothEvalCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                SnapSmoothEvalToCurrentTarget();
+                InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
             if (id == ID_LINES_COUNT_EDIT)
@@ -3635,6 +3732,11 @@ private:
         }
 
         case WM_KEYDOWN:
+            if (wParam == VK_RETURN && GetFocus() == boardConfigMoveEdit_)
+            {
+                ApplyBoardConfiguratorMoveText();
+                return 0;
+            }
             if (wParam == VK_ESCAPE)
             {
                 DestroyWindow(hwnd_);
@@ -4148,6 +4250,7 @@ private:
         modeAnalyzePositionRadio_ = CreateWindowExW(0, L"BUTTON", L"Evaluate position", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 150, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ANALYZE_POSITION_RADIO), instance_, nullptr);
         modeEngineVsEngineRadio_ = CreateWindowExW(0, L"BUTTON", L"Engine 1v1", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ENGINE_VS_ENGINE_RADIO), instance_, nullptr);
         modeRemotePlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Remote Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_REMOTE_PLAY_RADIO), instance_, nullptr);
+        modeCustomPlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Custom play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 124, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_CUSTOM_PLAY_RADIO), instance_, nullptr);
         modeNoOperationRadio_ = CreateWindowExW(0, L"BUTTON", L"Board edit", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 118, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_NO_OPERATION_RADIO), instance_, nullptr);
         showLinesCheck_ = CreateWindowExW(0, L"STATIC", L"Lines:", WS_CHILD | WS_VISIBLE, 0, 0, 46, 24, hwnd_, nullptr, instance_, nullptr);
         linesCountEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_LINES_COUNT_EDIT), instance_, nullptr);
@@ -4217,11 +4320,23 @@ private:
         nextMoveButton_ = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 44, 26, hwnd_, reinterpret_cast<HMENU>(ID_NEXT_MOVE_BUTTON), instance_, nullptr);
         lastMoveButton_ = CreateWindowExW(0, L"BUTTON", L"Last", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 54, 26, hwnd_, reinterpret_cast<HMENU>(ID_LAST_MOVE_BUTTON), instance_, nullptr);
 
+        boardConfigMoveLabel_ = CreateWindowExW(0, L"STATIC", L"Move / spawn syntax", WS_CHILD | WS_VISIBLE, 0, 0, 180, 20, hwnd_, nullptr, instance_, nullptr);
+        boardConfigMoveEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 160, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_MOVE_EDIT), instance_, nullptr);
+        boardConfigApplyButton_ = CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 64, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_APPLY_BUTTON), instance_, nullptr);
+        boardVariantStandardRadio_ = CreateWindowExW(0, L"BUTTON", L"Standard", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_STANDARD_RADIO), instance_, nullptr);
+        boardVariantFogRadio_ = CreateWindowExW(0, L"BUTTON", L"Fog of war", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_FOG_RADIO), instance_, nullptr);
+        boardVariantCheckersRadio_ = CreateWindowExW(0, L"BUTTON", L"Checkers", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_CHECKERS_RADIO), instance_, nullptr);
+        pieceAnimationsCheck_ = CreateWindowExW(0, L"BUTTON", L"Piece animations", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_PIECE_ANIMATIONS_CHECK), instance_, nullptr);
+        smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
+
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(secondaryMaxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(modePlayStockfishRadio_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(playWhiteRadio_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(fullContinuousAnalysisCheck_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(pieceAnimationsCheck_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(smoothEvalCheck_, BM_SETCHECK, BST_CHECKED, 0);
         LoadUciConfigFiles();
         LoadUciConfigEditorText();
         UpdateUciConfigSwitchButtonText();
@@ -4333,6 +4448,8 @@ private:
         move(modeEngineVsEngineRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modeRemotePlayRadio_, 122);
         move(modeRemotePlayRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeCustomPlayRadio_, 124);
+        move(modeCustomPlayRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modeNoOperationRadio_, 112);
         move(modeNoOperationRadio_, x, modeRow1, w, controlH);
 
@@ -5796,6 +5913,9 @@ private:
     void UpdateControlEnabledState()
     {
         const bool haveEngines = HaveReadyEngines();
+        const bool primaryCompatible = EngineSlotSupportsBoardVariant(1, boardVariant_);
+        const bool secondaryCompatible = EngineSlotSupportsBoardVariant(2, boardVariant_);
+        const bool analysisCompatible = AnalysisSelectionSupportsBoardVariant(boardVariant_);
         const bool primaryHasElo = haveEngines && SelectedEngineSupportsElo(primaryEngineCombo_);
         const bool secondaryHasElo = haveEngines && SelectedEngineSupportsElo(secondaryEngineCombo_);
 
@@ -5861,20 +5981,20 @@ private:
             if (edit)
                 EnableWindow(edit, engineConfigEnabled);
 
-        EnableWindow(showLinesCheck_, (haveEngines && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
+        EnableWindow(showLinesCheck_, (haveEngines && analysisCompatible && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (linesCountEdit_)
             EnableWindow(linesCountEdit_, (haveEngines && (appMode_ == AppMode::AnalyzePosition || IsRandomizeLinesEnabled())) ? TRUE : FALSE);
         if (randomizeLinesCheck_)
             EnableWindow(randomizeLinesCheck_, engineConfigEnabled);
         if (evaluateMovesCheck_)
-            EnableWindow(evaluateMovesCheck_, (haveEngines && appMode_ != AppMode::NoOperation) ? TRUE : FALSE);
+            EnableWindow(evaluateMovesCheck_, (haveEngines && analysisCompatible && appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay) ? TRUE : FALSE);
         if (fullContinuousAnalysisCheck_)
-            EnableWindow(fullContinuousAnalysisCheck_, (haveEngines && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
+            EnableWindow(fullContinuousAnalysisCheck_, (haveEngines && analysisCompatible && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (remoteEvalCheck_)
-            EnableWindow(remoteEvalCheck_, (haveEngines && appMode_ == AppMode::RemotePlay) ? TRUE : FALSE);
+            EnableWindow(remoteEvalCheck_, (haveEngines && primaryCompatible && appMode_ == AppMode::RemotePlay && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
         if (remotePlayAsEngineCheck_)
-            EnableWindow(remotePlayAsEngineCheck_, (haveEngines && appMode_ == AppMode::RemotePlay) ? TRUE : FALSE);
-        EnableWindow(secondaryUseForAnalysisCheck_, (haveEngines && secondaryEngineReady_) ? TRUE : FALSE);
+            EnableWindow(remotePlayAsEngineCheck_, (haveEngines && primaryCompatible && appMode_ == AppMode::RemotePlay && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
+        EnableWindow(secondaryUseForAnalysisCheck_, (haveEngines && secondaryEngineReady_ && secondaryCompatible) ? TRUE : FALSE);
         if (swapEngineSidesButton_)
             EnableWindow(swapEngineSidesButton_, haveEngines ? TRUE : FALSE);
         if (soundToggleButton_)
@@ -5884,15 +6004,15 @@ private:
         if (exportMp4Button_)
             EnableWindow(exportMp4Button_, TRUE);
         if (humanMoveCheck_)
-            EnableWindow(humanMoveCheck_, engineConfigEnabled);
+            EnableWindow(humanMoveCheck_, (engineConfigEnabled && primaryCompatible && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
         if (humanEloEdit_)
             EnableWindow(humanEloEdit_, (haveEngines && (IsHumanMoveEnabled() || IsHumanTimeEnabled())) ? TRUE : FALSE);
         if (humanEloLabel_)
             EnableWindow(humanEloLabel_, (haveEngines && (IsHumanMoveEnabled() || IsHumanTimeEnabled())) ? TRUE : FALSE);
         if (humanTimeCheck_)
-            EnableWindow(humanTimeCheck_, engineConfigEnabled);
+            EnableWindow(humanTimeCheck_, (engineConfigEnabled && primaryCompatible && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
         if (instantReplyCheck_)
-            EnableWindow(instantReplyCheck_, engineConfigEnabled);
+            EnableWindow(instantReplyCheck_, (engineConfigEnabled && primaryCompatible && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
         const bool humanDepthOffsetEnabled = haveEngines && (IsHumanMoveEnabled() || IsHumanTimeEnabled());
         if (humanDepthOffsetLabel_)
             EnableWindow(humanDepthOffsetLabel_, humanDepthOffsetEnabled ? TRUE : FALSE);
@@ -5902,6 +6022,17 @@ private:
             EnableWindow(humanDepthOffsetUpButton_, humanDepthOffsetEnabled ? TRUE : FALSE);
         if (humanDepthOffsetDownButton_)
             EnableWindow(humanDepthOffsetDownButton_, humanDepthOffsetEnabled ? TRUE : FALSE);
+
+        if (boardVariantStandardRadio_)
+            EnableWindow(boardVariantStandardRadio_, TRUE);
+        if (boardVariantFogRadio_)
+            EnableWindow(boardVariantFogRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (boardVariantCheckersRadio_)
+            EnableWindow(boardVariantCheckersRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (boardConfigMoveEdit_)
+            EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (boardConfigApplyButton_)
+            EnableWindow(boardConfigApplyButton_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -6565,8 +6696,6 @@ private:
             gifExportBlunderPauseMultiplier_ = ReadDoubleEditNoWrite(gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier], gifExportBlunderPauseMultiplier_, 0.0, 10.0);
         if (gifExportUseAssetPiecesCheck_)
             gifExportUseAssetPieces_ = SendMessageW(gifExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (gifExportEvaluatePositionCheck_)
-            gifExportEvaluatePosition_ = SendMessageW(gifExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportShowLinesCheck_)
             gifExportShowLines_ = SendMessageW(gifExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportEmbedPgnCheck_)
@@ -6575,6 +6704,10 @@ private:
             gifExportShowEloAccuracy_ = SendMessageW(gifExportShowEloAccuracyCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (gifExportShowBrilliantPathwayCheck_)
             gifExportShowBrilliantPathway_ = SendMessageW(gifExportShowBrilliantPathwayCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportPieceAnimationsCheck_)
+            gifExportPieceAnimations_ = SendMessageW(gifExportPieceAnimationsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (gifExportSmoothEvalCheck_)
+            gifExportSmoothEval_ = SendMessageW(gifExportSmoothEvalCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -6626,8 +6759,6 @@ private:
 
         if (mp4ExportUseAssetPiecesCheck_)
             mp4ExportUseAssetPieces_ = SendMessageW(mp4ExportUseAssetPiecesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-        if (mp4ExportEvaluatePositionCheck_)
-            mp4ExportEvaluatePosition_ = SendMessageW(mp4ExportEvaluatePositionCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (mp4ExportShowLinesCheck_)
             mp4ExportShowLines_ = SendMessageW(mp4ExportShowLinesCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (mp4ExportEmbedPgnCheck_)
@@ -6650,6 +6781,10 @@ private:
             mp4ExportIncludeAudio_ = SendMessageW(mp4ExportIncludeAudioCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (mp4ExportYoutubeShortsCheck_)
             mp4ExportYoutubeShorts_ = SendMessageW(mp4ExportYoutubeShortsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportPieceAnimationsCheck_)
+            mp4ExportPieceAnimations_ = SendMessageW(mp4ExportPieceAnimationsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportSmoothEvalCheck_)
+            mp4ExportSmoothEval_ = SendMessageW(mp4ExportSmoothEvalCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -6696,14 +6831,14 @@ private:
         instantReplyConditionChecks_.fill(nullptr);
         gifExportSettingEdits_.fill(nullptr);
         gifExportUseAssetPiecesCheck_ = nullptr;
-        gifExportEvaluatePositionCheck_ = nullptr;
         gifExportShowLinesCheck_ = nullptr;
         gifExportEmbedPgnCheck_ = nullptr;
         gifExportShowEloAccuracyCheck_ = nullptr;
         gifExportShowBrilliantPathwayCheck_ = nullptr;
+        gifExportPieceAnimationsCheck_ = nullptr;
+        gifExportSmoothEvalCheck_ = nullptr;
         mp4ExportSettingEdits_.fill(nullptr);
         mp4ExportUseAssetPiecesCheck_ = nullptr;
-        mp4ExportEvaluatePositionCheck_ = nullptr;
         mp4ExportShowLinesCheck_ = nullptr;
         mp4ExportEmbedPgnCheck_ = nullptr;
         mp4ExportShowEloAccuracyCheck_ = nullptr;
@@ -6715,6 +6850,8 @@ private:
         mp4ExportShowBrilliantPathwayCheck_ = nullptr;
         mp4ExportIncludeAudioCheck_ = nullptr;
         mp4ExportYoutubeShortsCheck_ = nullptr;
+        mp4ExportPieceAnimationsCheck_ = nullptr;
+        mp4ExportSmoothEvalCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -6865,106 +7002,60 @@ private:
         CloseOptionsPopup();
         EnsureOptionsPopupClass();
 
-        const int popupW = 286;
-        const int popupH = 392;
+        const int popupW = 306;
+        const int popupH = 452;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::GifExport;
         optionsPopup_ = CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            L"DirectXChessOptionsPopupClass",
-            L"",
+            L"DirectXChessOptionsPopupClass", L"",
             WS_POPUP | WS_BORDER | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            screenPoint.x,
-            screenPoint.y,
-            popupW,
-            popupH,
-            hwnd_,
-            nullptr,
-            instance_,
-            this);
+            screenPoint.x, screenPoint.y, popupW, popupH,
+            hwnd_, nullptr, instance_, this);
         if (!optionsPopup_)
             return;
 
-        CreatePopupLabel(L"GIF export settings", 10, 8, 180, 18);
-        CreatePopupLabel(L"Lower width/height = smaller GIF", 12, 28, 220, 18);
+        CreatePopupLabel(L"GIF export settings", 10, 8, 190, 18);
+        CreatePopupLabel(L"Stored move analysis only; missing eval remains blank.", 12, 28, 280, 18);
 
-        CreatePopupLabel(L"Width", 12, 54, 90, 20);
-        gifExportSettingEdits_[kGifSettingWidth] = CreatePopupEdit(
-            std::to_wstring(gifExportWidth_),
-            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingWidth,
-            116, 52, 64, 22);
+        auto addEdit = [&](int index, const wchar_t* label, const std::wstring& value, int y) {
+            CreatePopupLabel(label, 12, y + 2, 108, 20);
+            gifExportSettingEdits_[static_cast<size_t>(index)] = CreatePopupEdit(
+                value, ID_GIF_EXPORT_SETTING_EDIT_BASE + index, 128, y, 64, 22);
+            };
+        addEdit(kGifSettingWidth, L"Width", std::to_wstring(gifExportWidth_), 52);
+        addEdit(kGifSettingHeight, L"Height", std::to_wstring(gifExportHeight_), 78);
+        addEdit(kGifSettingMoveDelayMs, L"Move delay ms", std::to_wstring(gifExportMoveDelayMs_), 104);
+        addEdit(kGifSettingStartDelayMs, L"Start pause ms", std::to_wstring(gifExportStartDelayMs_), 130);
+        addEdit(kGifSettingFinalDelayMs, L"Final pause ms", std::to_wstring(gifExportFinalDelayMs_), 156);
 
-        CreatePopupLabel(L"Height", 12, 80, 90, 20);
-        gifExportSettingEdits_[kGifSettingHeight] = CreatePopupEdit(
-            std::to_wstring(gifExportHeight_),
-            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingHeight,
-            116, 78, 64, 22);
+        gifExportUseAssetPiecesCheck_ = CreatePopupCheck(L"Use assets / piece icons",
+            ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK, gifExportUseAssetPieces_, 12, 184, 270, 18);
+        gifExportShowLinesCheck_ = CreatePopupCheck(L"Show saved lines / Brilliant why",
+            ID_GIF_EXPORT_SHOW_LINES_CHECK, gifExportShowLines_, 12, 206, 270, 18);
+        gifExportEmbedPgnCheck_ = CreatePopupCheck(L"Embed PGN / PDN metadata",
+            ID_GIF_EXPORT_EMBED_PGN_CHECK, gifExportEmbedPgn_, 12, 228, 270, 18);
+        gifExportShowEloAccuracyCheck_ = CreatePopupCheck(L"Show Elo / accuracy",
+            ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK, gifExportShowEloAccuracy_, 12, 250, 270, 18);
+        gifExportShowBrilliantPathwayCheck_ = CreatePopupCheck(L"Show Brilliant pathway",
+            ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK, gifExportShowBrilliantPathway_, 12, 272, 270, 18);
+        gifExportPieceAnimationsCheck_ = CreatePopupCheck(L"Piece animations",
+            ID_GIF_EXPORT_PIECE_ANIMATIONS_CHECK, gifExportPieceAnimations_, 12, 294, 270, 18);
+        gifExportSmoothEvalCheck_ = CreatePopupCheck(L"Smooth eval",
+            ID_GIF_EXPORT_SMOOTH_EVAL_CHECK, gifExportSmoothEval_, 12, 316, 270, 18);
 
-        CreatePopupLabel(L"Move delay ms", 12, 106, 100, 20);
-        gifExportSettingEdits_[kGifSettingMoveDelayMs] = CreatePopupEdit(
-            std::to_wstring(gifExportMoveDelayMs_),
-            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingMoveDelayMs,
-            116, 104, 64, 22);
-
-        CreatePopupLabel(L"Start pause ms", 12, 132, 100, 20);
-        gifExportSettingEdits_[kGifSettingStartDelayMs] = CreatePopupEdit(
-            std::to_wstring(gifExportStartDelayMs_),
-            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingStartDelayMs,
-            116, 130, 64, 22);
-
-        CreatePopupLabel(L"Final pause ms", 12, 158, 100, 20);
-        gifExportSettingEdits_[kGifSettingFinalDelayMs] = CreatePopupEdit(
-            std::to_wstring(gifExportFinalDelayMs_),
-            ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingFinalDelayMs,
-            116, 156, 64, 22);
-
-        gifExportUseAssetPiecesCheck_ = CreatePopupCheck(
-            L"Use assets/pieces icons",
-            ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK,
-            gifExportUseAssetPieces_,
-            12, 184, 220, 18);
-
-        gifExportEvaluatePositionCheck_ = CreatePopupCheck(
-            L"Evaluate missing positions",
-            ID_GIF_EXPORT_EVALUATE_POSITION_CHECK,
-            gifExportEvaluatePosition_,
-            12, 206, 220, 18);
-
-        gifExportShowLinesCheck_ = CreatePopupCheck(
-            L"Show saved lines / brilliant why",
-            ID_GIF_EXPORT_SHOW_LINES_CHECK,
-            gifExportShowLines_,
-            12, 228, 240, 18);
-
-        gifExportEmbedPgnCheck_ = CreatePopupCheck(
-            L"Embed PGN metadata",
-            ID_GIF_EXPORT_EMBED_PGN_CHECK,
-            gifExportEmbedPgn_,
-            12, 250, 220, 18);
-
-        gifExportShowEloAccuracyCheck_ = CreatePopupCheck(
-            L"Show Elo / accuracy",
-            ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK,
-            gifExportShowEloAccuracy_,
-            12, 272, 220, 18);
-
-        gifExportShowBrilliantPathwayCheck_ = CreatePopupCheck(
-            L"Show brilliant pathway",
-            ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
-            gifExportShowBrilliantPathway_,
-            12, 294, 240, 18);
-
-        CreatePopupLabel(L"Brilliant pause x", 12, 320, 108, 20);
+        CreatePopupLabel(L"Brilliant pause x", 12, 346, 108, 20);
         gifExportSettingEdits_[kGifSettingBrilliantPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBrilliantPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBrilliantPauseMultiplier,
-            126, 318, 54, 22);
-
-        CreatePopupLabel(L"Blunder pause x", 12, 346, 108, 20);
+            128, 344, 64, 22);
+        CreatePopupLabel(L"Blunder pause x", 12, 374, 108, 20);
         gifExportSettingEdits_[kGifSettingBlunderPauseMultiplier] = CreatePopupEdit(
             FormatPopupDouble(gifExportBlunderPauseMultiplier_),
             ID_GIF_EXPORT_SETTING_EDIT_BASE + kGifSettingBlunderPauseMultiplier,
-            126, 344, 54, 22);
+            128, 372, 64, 22);
+        CreatePopupLabel(L"Animation frames are generated from recorded boards; no engine is started during export.",
+            12, 404, 280, 36);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -6977,8 +7068,8 @@ private:
         CloseOptionsPopup();
         EnsureOptionsPopupClass();
 
-        const int popupW = 560;
-        const int popupH = 548;
+        const int popupW = 580;
+        const int popupH = 610;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::Mp4Export;
         optionsPopup_ = CreateWindowExW(
@@ -6998,22 +7089,22 @@ private:
             return;
 
         SetWindowTheme(optionsPopup_, L"DarkMode_Explorer", nullptr);
-        CreatePopupLabel(L"Export MP4 - Chesskit analysis layout", 12, 8, 340, 20);
-        CreatePopupLabel(L"Horizontal H.264 by default; optional 9:16 Shorts layout and AAC move/capture audio.", 12, 29, 530, 18);
-        CreatePopupLabel(L"Video & timing", 12, 53, 180, 18);
-        CreatePopupLabel(L"Included analysis panels", 300, 53, 220, 18);
+        CreatePopupLabel(L"Export MP4 - Chesskit analysis layout", 12, 8, 360, 20);
+        CreatePopupLabel(L"Stored move analysis only; positions without saved evaluation remain blank.", 12, 30, 550, 18);
+        CreatePopupLabel(L"Video & timing", 12, 56, 180, 18);
+        CreatePopupLabel(L"Included analysis / presentation", 302, 56, 250, 18);
 
         const int labelX = 12;
-        const int editX = 180;
-        const int rowStart = 75;
+        const int editX = 184;
+        const int rowStart = 78;
         const int rowStep = 25;
         auto addEdit = [&](int index, const wchar_t* label, const std::wstring& value, int row) {
             const int y = rowStart + row * rowStep;
-            CreatePopupLabel(label, labelX, y + 2, 162, 20);
+            CreatePopupLabel(label, labelX, y + 2, 166, 20);
             mp4ExportSettingEdits_[static_cast<size_t>(index)] = CreatePopupEdit(
                 value,
                 ID_MP4_EXPORT_SETTING_EDIT_BASE + index,
-                editX, y, 78, 22);
+                editX, y, 80, 22);
             };
 
         const int effectiveEndPly = mp4ExportEndPly_ < 0
@@ -7034,41 +7125,46 @@ private:
         addEdit(kMp4SettingStartPly, L"Start ply (0=start)", std::to_wstring(ClampInt(mp4ExportStartPly_, 0, static_cast<int>(history_.size()))), 11);
         addEdit(kMp4SettingEndPly, L"End ply", std::to_wstring(effectiveEndPly), 12);
 
-        const int checkX = 300;
-        const int checkStart = 76;
-        const int checkStep = 25;
-        mp4ExportUseAssetPiecesCheck_ = CreatePopupCheck(L"Use assets/pieces icons", ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK,
-            mp4ExportUseAssetPieces_, checkX, checkStart + 0 * checkStep, 240, 20);
-        mp4ExportEvaluatePositionCheck_ = CreatePopupCheck(L"Evaluate missing positions", ID_MP4_EXPORT_EVALUATE_POSITION_CHECK,
-            mp4ExportEvaluatePosition_, checkX, checkStart + 1 * checkStep, 240, 20);
+        const int checkX = 302;
+        const int checkStart = 79;
+        const int checkStep = 24;
+        int checkRow = 0;
+        mp4ExportUseAssetPiecesCheck_ = CreatePopupCheck(L"Use assets / piece icons", ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK,
+            mp4ExportUseAssetPieces_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        // Deliberately no render-time analysis control. Export never starts an engine.
         mp4ExportShowLinesCheck_ = CreatePopupCheck(L"Show saved principal variations", ID_MP4_EXPORT_SHOW_LINES_CHECK,
-            mp4ExportShowLines_, checkX, checkStart + 2 * checkStep, 240, 20);
-        mp4ExportEmbedPgnCheck_ = CreatePopupCheck(L"Embed PGN metadata in MP4", ID_MP4_EXPORT_EMBED_PGN_CHECK,
-            mp4ExportEmbedPgn_, checkX, checkStart + 3 * checkStep, 240, 20);
+            mp4ExportShowLines_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        mp4ExportEmbedPgnCheck_ = CreatePopupCheck(L"Embed PGN / PDN metadata", ID_MP4_EXPORT_EMBED_PGN_CHECK,
+            mp4ExportEmbedPgn_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportShowEloAccuracyCheck_ = CreatePopupCheck(L"Show Elo / accuracy", ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK,
-            mp4ExportShowEloAccuracy_, checkX, checkStart + 4 * checkStep, 240, 20);
+            mp4ExportShowEloAccuracy_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportShowEvalBarCheck_ = CreatePopupCheck(L"Include evaluation bar", ID_MP4_EXPORT_SHOW_EVAL_BAR_CHECK,
-            mp4ExportShowEvalBar_, checkX, checkStart + 5 * checkStep, 240, 20);
+            mp4ExportShowEvalBar_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportShowEvalGraphCheck_ = CreatePopupCheck(L"Include 2D evaluation graph", ID_MP4_EXPORT_SHOW_EVAL_GRAPH_CHECK,
-            mp4ExportShowEvalGraph_, checkX, checkStart + 6 * checkStep, 240, 20);
+            mp4ExportShowEvalGraph_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportShowMoveListCheck_ = CreatePopupCheck(L"Include move list with active row", ID_MP4_EXPORT_SHOW_MOVE_LIST_CHECK,
-            mp4ExportShowMoveList_, checkX, checkStart + 7 * checkStep, 240, 20);
+            mp4ExportShowMoveList_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportShowQualitySummaryCheck_ = CreatePopupCheck(L"Include move quality summary", ID_MP4_EXPORT_SHOW_QUALITY_SUMMARY_CHECK,
-            mp4ExportShowQualitySummary_, checkX, checkStart + 8 * checkStep, 240, 20);
-        mp4ExportShowArrowsCheck_ = CreatePopupCheck(L"Include best-move arrows", ID_MP4_EXPORT_SHOW_ARROWS_CHECK,
-            mp4ExportShowArrows_, checkX, checkStart + 9 * checkStep, 240, 20);
-        mp4ExportShowBrilliantPathwayCheck_ = CreatePopupCheck(L"Show brilliant pathway", ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
-            mp4ExportShowBrilliantPathway_, checkX, checkStart + 10 * checkStep, 240, 20);
+            mp4ExportShowQualitySummary_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        mp4ExportShowArrowsCheck_ = CreatePopupCheck(L"Include saved best-move arrows", ID_MP4_EXPORT_SHOW_ARROWS_CHECK,
+            mp4ExportShowArrows_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        mp4ExportShowBrilliantPathwayCheck_ = CreatePopupCheck(L"Show Brilliant pathway", ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
+            mp4ExportShowBrilliantPathway_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        mp4ExportPieceAnimationsCheck_ = CreatePopupCheck(L"Piece animations", ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK,
+            mp4ExportPieceAnimations_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+        mp4ExportSmoothEvalCheck_ = CreatePopupCheck(L"Smooth eval", ID_MP4_EXPORT_SMOOTH_EVAL_CHECK,
+            mp4ExportSmoothEval_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportIncludeAudioCheck_ = CreatePopupCheck(L"Include move / capture audio", ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK,
-            mp4ExportIncludeAudio_, checkX, checkStart + 11 * checkStep, 240, 20);
+            mp4ExportIncludeAudio_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
         mp4ExportYoutubeShortsCheck_ = CreatePopupCheck(L"YouTube Shorts layout (9:16)", ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK,
-            mp4ExportYoutubeShorts_, checkX, checkStart + 12 * checkStep, 240, 20);
+            mp4ExportYoutubeShorts_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
 
-        CreatePopupLabel(L"Shorts mode overrides the output canvas to 1080 x 1920 and stacks the board, graph, qualities, and moves vertically.",
-            300, 407, 246, 52);
-        CreatePopupLabel(L"Audio uses move.wav / capture.wav and falls back to generated clicks if an asset cannot be decoded.",
-            300, 461, 246, 42);
-        CreatePopupLabel(L"Codecs: H.264 video + optional AAC audio (Media Foundation)", 300, 510, 246, 18);
+        CreatePopupLabel(L"Animations are synthesized from the recorded before/after boards. Missing eval, lines, arrows, and quality data are omitted instead of recalculated.",
+            302, 426, 258, 58);
+        CreatePopupLabel(L"Shorts mode uses 1080 x 1920 and vertically stacks the board and analysis panels.",
+            302, 487, 258, 40);
+        CreatePopupLabel(L"Codecs: H.264 video + optional AAC audio (Media Foundation)", 302, 537, 258, 18);
+        CreatePopupLabel(L"Checkers exports preserve PDN moves and any stored 4checkers centipawn analysis.", 302, 561, 258, 32);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -7194,11 +7290,12 @@ private:
         }
 
         if (id == ID_GIF_EXPORT_USE_ASSET_PIECES_CHECK ||
-            id == ID_GIF_EXPORT_EVALUATE_POSITION_CHECK ||
             id == ID_GIF_EXPORT_SHOW_LINES_CHECK ||
             id == ID_GIF_EXPORT_EMBED_PGN_CHECK ||
             id == ID_GIF_EXPORT_SHOW_ELO_ACCURACY_CHECK ||
-            id == ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK)
+            id == ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK ||
+            id == ID_GIF_EXPORT_PIECE_ANIMATIONS_CHECK ||
+            id == ID_GIF_EXPORT_SMOOTH_EVAL_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitGifExportPopupState(true);
@@ -7213,7 +7310,6 @@ private:
         }
 
         if (id == ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK ||
-            id == ID_MP4_EXPORT_EVALUATE_POSITION_CHECK ||
             id == ID_MP4_EXPORT_SHOW_LINES_CHECK ||
             id == ID_MP4_EXPORT_EMBED_PGN_CHECK ||
             id == ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK ||
@@ -7224,7 +7320,9 @@ private:
             id == ID_MP4_EXPORT_SHOW_ARROWS_CHECK ||
             id == ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK ||
             id == ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK ||
-            id == ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK)
+            id == ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK ||
+            id == ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK ||
+            id == ID_MP4_EXPORT_SMOOTH_EVAL_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitMp4ExportPopupState(true);
@@ -7968,6 +8066,48 @@ private:
         if (!candidate)
             return L"none";
         return candidate->displayName;
+    }
+
+    static bool ContainsCaseInsensitive(const std::wstring& haystack, const std::wstring& needle)
+    {
+        if (needle.empty())
+            return true;
+        return LowerWideText(haystack).find(LowerWideText(needle)) != std::wstring::npos;
+    }
+
+    static bool CandidateIs4Checkers(const EngineCandidate* candidate)
+    {
+        if (!candidate)
+            return false;
+
+        // The protocol marker is intentionally part of the UCI display name.
+        // A conforming engine should answer, for example,
+        //   id name My Engine 4checkers
+        // during the normal `uci` handshake. If no id name is supplied, the
+        // existing discovery code falls back to the executable base name, so a
+        // filename containing 4checkers still works without treating an unrelated
+        // parent-directory name as an engine capability declaration.
+        return ContainsCaseInsensitive(candidate->displayName, L"4checkers");
+    }
+
+    bool EngineSlotSupportsBoardVariant(int slot, BoardVariant variant) const
+    {
+        HWND combo = slot == 2 ? secondaryEngineCombo_ : primaryEngineCombo_;
+        const EngineCandidate* candidate = SelectedEngineCandidate(combo);
+        if (!candidate)
+            return false;
+        const bool checkersEngine = CandidateIs4Checkers(candidate);
+        return variant == BoardVariant::Checkers ? checkersEngine : !checkersEngine;
+    }
+
+    bool AnalysisSelectionSupportsBoardVariant(BoardVariant variant) const
+    {
+        HWND combo = UseSecondaryForAnalysisSelection() ? secondaryEngineCombo_ : primaryEngineCombo_;
+        const EngineCandidate* candidate = SelectedEngineCandidate(combo);
+        if (!candidate)
+            return false;
+        const bool checkersEngine = CandidateIs4Checkers(candidate);
+        return variant == BoardVariant::Checkers ? checkersEngine : !checkersEngine;
     }
 
     const EngineCandidate* SelectedEngineCandidate(HWND combo) const
@@ -9039,6 +9179,7 @@ private:
             DrawHeader();
             DrawMaterialComparison();
             DrawEngineConsole();
+            DrawBoardConfigurator();
             DrawEvalBar();
             DrawBoard();
             DrawLastMoveHighlights();
@@ -9131,34 +9272,50 @@ private:
         evalBarWidth_ = 28.0f;
         const float boardRegionRight = logPanelLeft_ - panelGap;
         const float boardRegionLeft = padding;
-        const float boardAvailableWidth = std::max(
-            1.0f,
-            boardRegionRight - boardRegionLeft - evalBarWidth_ - evalGap);
         const float boardAvailableHeight = std::max(1.0f, contentBottom - boardContentTop - navReserve);
+        const float regionWidth = std::max(1.0f, boardRegionRight - boardRegionLeft);
 
-        squareSize_ = std::max(1.0f, std::floor(std::min(boardAvailableWidth, boardAvailableHeight) / 8.0f));
+        // Keep the eval bar attached to the board. The available region is divided
+        // into the restored engine console, eval bar + bubble reserve, board, and
+        // the new Board Configurator. At narrow widths the board is reduced by full
+        // square increments rather than letting either side panel overlap it.
+        const float consoleMin = 138.0f;
+        const float evalLabelReserve = 50.0f;
+        const float configuratorGap = 12.0f;
+        const float configuratorMin = 218.0f;
+        const float configuratorDesired = std::min(300.0f, std::max(configuratorMin, size.width * 0.17f));
+        const float maxBoardWidth = std::max(8.0f,
+            regionWidth - consoleMin - evalLabelReserve - evalBarWidth_ - evalGap -
+            configuratorGap - configuratorMin);
+        squareSize_ = std::max(1.0f,
+            std::floor(std::min(maxBoardWidth, boardAvailableHeight) / 8.0f));
         boardSize_ = squareSize_ * 8.0f;
-        boardLeft_ = std::floor(
-            boardRegionLeft + evalBarWidth_ + evalGap +
-            (boardAvailableWidth - boardSize_) * 0.5f);
-        boardTop_ = std::floor(
-            boardContentTop + (boardAvailableHeight - boardSize_) * 0.5f);
 
-        // Do not move the eval bar for the console addition. It remains attached
-        // to the board exactly as before.
-        evalBarLeft_ = boardLeft_ - evalGap - evalBarWidth_;
+        float remainingForSidePanels = regionWidth - evalLabelReserve - evalBarWidth_ -
+            evalGap - boardSize_ - configuratorGap;
+        boardConfiguratorWidth_ = std::min(configuratorDesired,
+            std::max(configuratorMin, remainingForSidePanels - consoleMin));
+        consolePanelWidth_ = std::max(0.0f, remainingForSidePanels - boardConfiguratorWidth_);
+
+        consolePanelLeft_ = boardRegionLeft;
+        consolePanelTop_ = std::floor(
+            boardContentTop + (boardAvailableHeight - boardSize_) * 0.5f);
+        consolePanelHeight_ = boardSize_;
+        consolePanelVisible_ = consolePanelWidth_ >= consoleMin && consolePanelHeight_ >= 120.0f;
+
+        evalBarLeft_ = boardRegionLeft + consolePanelWidth_ + evalLabelReserve;
+        boardLeft_ = evalBarLeft_ + evalBarWidth_ + evalGap;
+        boardTop_ = consolePanelTop_;
         evalBarTop_ = boardTop_;
         evalBarHeight_ = boardSize_;
 
-        // Reuse only the naturally empty strip to the left of the eval label.
-        // The eval bubble extends about 39 px left of the bar, so a 50 px reserve
-        // guarantees that even a label such as "W +0.00" never overlaps console text.
-        consolePanelLeft_ = padding;
-        consolePanelTop_ = boardTop_;
-        consolePanelWidth_ = std::max(0.0f, evalBarLeft_ - 50.0f - consolePanelLeft_);
-        consolePanelHeight_ = boardSize_;
-        consolePanelVisible_ = consolePanelWidth_ >= 138.0f && consolePanelHeight_ >= 120.0f;
+        boardConfiguratorLeft_ = boardLeft_ + boardSize_ + configuratorGap;
+        boardConfiguratorTop_ = boardTop_;
+        boardConfiguratorHeight_ = boardSize_;
+        boardConfiguratorVisible_ =
+            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 210.0f;
 
+        LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
     }
 
@@ -9201,7 +9358,7 @@ private:
             renderTarget_->FillRectangle(
                 D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f, rect.left + 5.0f, rect.top + 18.0f),
                 accentBrush.Get());
-            renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
+            renderTarget_->DrawText(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
                 D2D1::RectF(rect.left + 11.0f, rect.top + 1.0f, rect.right - 8.0f, rect.top + 19.0f),
                 uiTextBrush_.Get());
             };
@@ -9220,13 +9377,13 @@ private:
             const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 6.0f, 6.0f);
             renderTarget_->FillRoundedRectangle(&rounded, subCardBrush.Get());
             renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 0.9f);
-            renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), subTitleFormat.Get(),
+            renderTarget_->DrawText(title, static_cast<UINT32>(wcslen(title)), subTitleFormat.Get(),
                 D2D1::RectF(rect.left + 7.0f, rect.top + 2.0f, rect.right - 7.0f, rect.top + 22.0f),
                 uiTextBrush_.Get());
             if (optionCount <= 0)
             {
                 const wchar_t* none = L"No custom options";
-                renderTarget_->DrawTextW(none, static_cast<UINT32>(wcslen(none)), subTitleFormat.Get(),
+                renderTarget_->DrawText(none, static_cast<UINT32>(wcslen(none)), subTitleFormat.Get(),
                     D2D1::RectF(rect.left + 7.0f, rect.top + 27.0f, rect.right - 7.0f, rect.bottom - 5.0f),
                     mutedBrush.Get());
             }
@@ -9282,7 +9439,7 @@ private:
         lineFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
         const wchar_t* title = L"Engine console";
-        renderTarget_->DrawTextW(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
+        renderTarget_->DrawText(title, static_cast<UINT32>(wcslen(title)), titleFormat.Get(),
             D2D1::RectF(panel.left + 10.0f, panel.top + 2.0f, panel.right - 7.0f, panel.top + 26.0f),
             uiTextBrush_.Get());
 
@@ -9301,7 +9458,7 @@ private:
         if (lines.empty())
         {
             const wchar_t* waiting = L"Waiting for UCI activity...";
-            renderTarget_->DrawTextW(waiting, static_cast<UINT32>(wcslen(waiting)), lineFormat.Get(),
+            renderTarget_->DrawText(waiting, static_cast<UINT32>(wcslen(waiting)), lineFormat.Get(),
                 D2D1::RectF(inner.left, y, inner.right, y + lineHeight), outputBrush.Get());
             y += lineHeight;
         }
@@ -9319,11 +9476,128 @@ private:
             else if (clipped.rfind("!!", 0) == 0 || IsStockfishErrorLine(clipped))
                 brush = warningBrush.Get();
 
-            renderTarget_->DrawTextW(wide.c_str(), static_cast<UINT32>(wide.size()), lineFormat.Get(),
+            renderTarget_->DrawText(wide.c_str(), static_cast<UINT32>(wide.size()), lineFormat.Get(),
                 D2D1::RectF(inner.left, y, inner.right, y + lineHeight), brush);
             y += lineHeight;
         }
         renderTarget_->PopAxisAlignedClip();
+    }
+
+    void SetBoardConfiguratorControlVisible(HWND control, bool visible)
+    {
+        if (!control)
+            return;
+        const bool currentlyVisible = IsWindowVisible(control) != FALSE;
+        if (currentlyVisible != visible)
+            ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+    }
+
+    void LayoutBoardConfiguratorControls()
+    {
+        const bool visible = boardConfiguratorVisible_;
+        for (HWND control : {
+            boardConfigMoveLabel_, boardConfigMoveEdit_, boardConfigApplyButton_,
+                boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
+                pieceAnimationsCheck_, smoothEvalCheck_ })
+        {
+            SetBoardConfiguratorControlVisible(control, visible);
+        }
+        if (!visible)
+            return;
+
+        const int left = static_cast<int>(std::floor(boardConfiguratorLeft_ + 12.0f));
+        const int right = static_cast<int>(std::floor(boardConfiguratorLeft_ + boardConfiguratorWidth_ - 12.0f));
+        const int width = std::max(1, right - left);
+        const int top = static_cast<int>(std::floor(boardConfiguratorTop_ + 42.0f));
+        auto move = [](HWND window, int x, int y, int w, int h) {
+            if (!window)
+                return;
+            SetWindowPos(window, nullptr, x, y, std::max(1, w), std::max(1, h),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                SWP_NOREDRAW | SWP_NOCOPYBITS);
+            };
+
+        move(boardConfigMoveLabel_, left, top, width, 18);
+        const int buttonW = std::min(68, std::max(56, width / 4));
+        move(boardConfigMoveEdit_, left, top + 21, std::max(52, width - buttonW - 7), 24);
+        move(boardConfigApplyButton_, right - buttonW, top + 21, buttonW, 24);
+
+        int y = top + 64;
+        move(boardVariantStandardRadio_, left, y, width, 22); y += 25;
+        move(boardVariantFogRadio_, left, y, width, 22); y += 25;
+        move(boardVariantCheckersRadio_, left, y, width, 22); y += 35;
+        move(pieceAnimationsCheck_, left, y, width, 22); y += 25;
+        move(smoothEvalCheck_, left, y, width, 22);
+    }
+
+    void DrawBoardConfigurator()
+    {
+        if (!boardConfiguratorVisible_)
+            return;
+
+        const D2D1_RECT_F panel = D2D1::RectF(
+            boardConfiguratorLeft_, boardConfiguratorTop_,
+            boardConfiguratorLeft_ + boardConfiguratorWidth_,
+            boardConfiguratorTop_ + boardConfiguratorHeight_);
+
+        ComPtr<ID2D1SolidColorBrush> panelBrush;
+        ComPtr<ID2D1SolidColorBrush> borderBrush;
+        ComPtr<ID2D1SolidColorBrush> accentBrush;
+        ComPtr<ID2D1SolidColorBrush> mutedBrush;
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x101010, 0.96f), panelBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x343A3F, 1.0f), borderBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x39B7B2, 1.0f), accentBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x9BA5AD, 1.0f), mutedBrush.GetAddressOf());
+
+        const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(panel, 8.0f, 8.0f);
+        renderTarget_->FillRoundedRectangle(&rounded, panelBrush.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 1.0f);
+        renderTarget_->FillRectangle(
+            D2D1::RectF(panel.left + 1.0f, panel.top + 1.0f, panel.left + 5.0f, panel.top + 30.0f),
+            accentBrush.Get());
+
+        ComPtr<IDWriteTextFormat> titleFormat;
+        ComPtr<IDWriteTextFormat> smallFormat;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 13.0f, L"en-us", titleFormat.GetAddressOf())))
+            return;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 10.0f, L"en-us", smallFormat.GetAddressOf())))
+            return;
+        titleFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        smallFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+
+        const std::wstring title = L"Board Configurator";
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(),
+            D2D1::RectF(panel.left + 12.0f, panel.top + 7.0f, panel.right - 8.0f, panel.top + 31.0f),
+            uiTextBrush_.Get());
+
+        // The native controls end around panel.top + 238. On compact windows the
+        // board can be only 256 px high, so drawing a bottom-anchored help block
+        // would cover the Piece animations / Smooth eval controls. Only render the
+        // explanatory paragraph when a separate footer region actually exists.
+        const float helpTop = panel.top + 252.0f;
+        if (helpTop + 34.0f <= panel.bottom - 10.0f)
+        {
+            std::wstring help;
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                help = L"Checkers input: 9-13, 22x15, or board coordinates. Only engines whose name contains 4checkers may evaluate or play.";
+            }
+            else if (appMode_ == AppMode::CustomPlay)
+            {
+                help = L"Custom play accepts unrestricted drag/drop. Type e2e4, wQ@e4, bN@f6, or clear e4. Each action is recorded as a move.";
+            }
+            else
+            {
+                help = L"Typed legal moves work in every mode. Custom play also allows arbitrary moves, captures, piece spawning, and deletion.";
+            }
+            renderTarget_->DrawText(help.c_str(), static_cast<UINT32>(help.size()), smallFormat.Get(),
+                D2D1::RectF(panel.left + 12.0f, helpTop, panel.right - 12.0f, panel.bottom - 12.0f),
+                mutedBrush.Get());
+        }
     }
 
     void DrawHeader()
@@ -9383,6 +9657,7 @@ private:
         case AppMode::AnalyzePosition: modeText = L"Evaluate position"; break;
         case AppMode::EngineVsEngine: modeText = L"Engine 1v1"; break;
         case AppMode::RemotePlay: modeText = L"Remote Play"; break;
+        case AppMode::CustomPlay: modeText = L"Custom play"; break;
         case AppMode::NoOperation: modeText = L"Board editor"; break;
         default: modeText = L"Play"; break;
         }
@@ -9421,8 +9696,8 @@ private:
         const float titleW = std::min(360.0f, std::max(235.0f, size.width * 0.24f));
         const D2D1_RECT_F mainRect = D2D1::RectF(strip.left + 14.0f, strip.top + 1.0f, strip.left + titleW, strip.bottom - 1.0f);
         const D2D1_RECT_F detailRect = D2D1::RectF(strip.left + titleW + 8.0f, strip.top + 1.0f, strip.right - 12.0f, strip.bottom - 1.0f);
-        renderTarget_->DrawTextW(statusText_.c_str(), static_cast<UINT32>(statusText_.size()), mainFormat.Get(), mainRect, uiTextBrush_.Get());
-        renderTarget_->DrawTextW(detail.c_str(), static_cast<UINT32>(detail.size()), detailFormat.Get(), detailRect, mutedBrush.Get());
+        renderTarget_->DrawText(statusText_.c_str(), static_cast<UINT32>(statusText_.size()), mainFormat.Get(), mainRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(detail.c_str(), static_cast<UINT32>(detail.size()), detailFormat.Get(), detailRect, mutedBrush.Get());
     }
 
     void DrawClockText()
@@ -9458,7 +9733,7 @@ private:
         const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 7.0f, 7.0f);
         renderTarget_->FillRoundedRectangle(&rounded, clockBack.Get());
         renderTarget_->DrawRoundedRectangle(&rounded, evalFrameBrush_.Get(), 1.0f);
-        renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), clockFormat.Get(), rect, uiTextBrush_.Get());
+        renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), clockFormat.Get(), rect, uiTextBrush_.Get());
     }
 
     static int StandardPieceCount(PieceType type)
@@ -9532,10 +9807,18 @@ private:
         return score;
     }
 
-    static int BoardMaterialAdvantageForSide(const Board& board, PieceColor side)
+    static int BoardMaterialAdvantageForSide(const Board& board, PieceColor side, BoardVariant variant = BoardVariant::Standard)
     {
         if (side == PieceColor::None)
             return 0;
+        if (variant == BoardVariant::Checkers)
+        {
+            // The visible material rail treats every checker as one point. A king
+            // remains more valuable to engines, but it is still one physical piece
+            // for the audience-facing captured-piece and +N display.
+            return CheckersPieceCountOnBoard(board, side) -
+                CheckersPieceCountOnBoard(board, Opponent(side));
+        }
         return BoardMaterialScoreForColor(board, side) -
             BoardMaterialScoreForColor(board, Opponent(side));
     }
@@ -9573,40 +9856,66 @@ private:
         const float availableWidth = std::max(1.0f,
             boardSize_ - advantageReserve - (advantageReserve > 0.0f ? 6.0f : 0.0f));
 
-        const PieceType types[] = {
-            PieceType::Queen, PieceType::Rook, PieceType::Bishop,
-            PieceType::Knight, PieceType::Pawn
-        };
-        int capturedCount = 0;
-        for (PieceType type : types)
-            capturedCount += CapturedPieceCountForColor(capturedColor, type);
-
-        float iconSize = std::max(14.0f, rowH - 1.0f);
-        float advance = iconSize * 0.76f;
-        if (capturedCount > 0 && advance * capturedCount > availableWidth)
+        if (boardVariant_ == BoardVariant::Checkers)
         {
-            advance = std::max(8.0f, availableWidth / static_cast<float>(capturedCount));
-            iconSize = std::max(11.0f, std::min(iconSize, advance / 0.76f));
-        }
-
-        float x = boardLeft_;
-        for (PieceType type : types)
-        {
-            const int count = CapturedPieceCountForColor(capturedColor, type);
-            for (int i = 0; i < count; ++i)
+            const Board& displayed = DisplayBoardForDrawing();
+            const int initialCount = CheckersPieceCountOnBoard(initialBoard_, capturedColor);
+            const int remaining = CheckersPieceCountOnBoard(displayed, capturedColor);
+            const int capturedCount = std::max(0, initialCount - remaining);
+            const float iconSize = std::max(14.0f, rowH - 1.0f);
+            const float advance = capturedCount > 0
+                ? std::max(8.0f, std::min(iconSize * 0.78f,
+                    availableWidth / static_cast<float>(capturedCount)))
+                : iconSize;
+            float x = boardLeft_;
+            for (int i = 0; i < capturedCount && x + iconSize <= boardLeft_ + availableWidth + 1.0f; ++i)
             {
-                if (x + iconSize > boardLeft_ + availableWidth + 1.0f)
-                    break;
-
                 const D2D1_RECT_F iconRect = D2D1::RectF(
                     x,
                     rowY + (rowH - iconSize) * 0.5f,
                     x + iconSize,
                     rowY + (rowH - iconSize) * 0.5f + iconSize);
-                if (ID2D1Bitmap* bitmap = PieceIconForPiece(Piece{ type, capturedColor }))
-                    renderTarget_->DrawBitmap(bitmap, iconRect, 0.96f,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                DrawCheckersPieceAtRect(Piece{ PieceType::Pawn, capturedColor }, iconRect, 0.98f);
                 x += advance;
+            }
+        }
+        else
+        {
+            const PieceType types[] = {
+                PieceType::Queen, PieceType::Rook, PieceType::Bishop,
+                PieceType::Knight, PieceType::Pawn
+            };
+            int capturedCount = 0;
+            for (PieceType type : types)
+                capturedCount += CapturedPieceCountForColor(capturedColor, type);
+
+            float iconSize = std::max(14.0f, rowH - 1.0f);
+            float advance = iconSize * 0.76f;
+            if (capturedCount > 0 && advance * capturedCount > availableWidth)
+            {
+                advance = std::max(8.0f, availableWidth / static_cast<float>(capturedCount));
+                iconSize = std::max(11.0f, std::min(iconSize, advance / 0.76f));
+            }
+
+            float x = boardLeft_;
+            for (PieceType type : types)
+            {
+                const int count = CapturedPieceCountForColor(capturedColor, type);
+                for (int i = 0; i < count; ++i)
+                {
+                    if (x + iconSize > boardLeft_ + availableWidth + 1.0f)
+                        break;
+
+                    const D2D1_RECT_F iconRect = D2D1::RectF(
+                        x,
+                        rowY + (rowH - iconSize) * 0.5f,
+                        x + iconSize,
+                        rowY + (rowH - iconSize) * 0.5f + iconSize);
+                    if (ID2D1Bitmap* bitmap = PieceIconForPiece(Piece{ type, capturedColor }))
+                        renderTarget_->DrawBitmap(bitmap, iconRect, 0.96f,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                    x += advance;
+                }
             }
         }
 
@@ -9627,7 +9936,7 @@ private:
                 const std::wstring text = L"+" + std::to_wstring(rowAdvantage);
                 const D2D1_RECT_F textRect = D2D1::RectF(
                     right - advantageReserve, rowY - 1.0f, right, rowY + rowH + 1.0f);
-                renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
                     advantageFormat.Get(), textRect, uiTextBrush_.Get());
             }
         }
@@ -9644,8 +9953,8 @@ private:
         const Board& board = DisplayBoardForDrawing();
         const PieceColor bottomSide = playerColor_;
         const PieceColor topSide = Opponent(bottomSide);
-        const int topAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, topSide));
-        const int bottomAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, bottomSide));
+        const int topAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, topSide, boardVariant_));
+        const int bottomAdvantage = std::max(0, BoardMaterialAdvantageForSide(board, bottomSide, boardVariant_));
         const float rowH = MaterialRailHeight();
         const float topY = std::max(statusStripBottom_ + 10.0f, boardTop_ - rowH - 7.0f);
         const float bottomY = boardTop_ + boardSize_ + 5.0f;
@@ -9700,6 +10009,15 @@ private:
                 depthSuffix = displayEvalText.substr(depthPos);
             displayEvalText = FormatMateEvaluationText(displayWhiteMate, displayWhiteCp) + depthSuffix;
         }
+        else if (displayEvalValid && !IsViewingHistory() && smoothEvalEnabled_)
+        {
+            std::wstring depthSuffix;
+            const size_t depthPos = displayEvalText.find(L" d");
+            if (depthPos != std::wstring::npos)
+                depthSuffix = displayEvalText.substr(depthPos);
+            displayEvalText = FormatSearchEvalText(
+                true, false, 0, static_cast<int>(std::llround(smoothEvalDisplayedCp_))) + depthSuffix;
+        }
 
         ComPtr<ID2D1SolidColorBrush> frameBrush;
         ComPtr<ID2D1SolidColorBrush> topTextBrush;
@@ -9712,9 +10030,11 @@ private:
         float whiteFraction = 0.5f;
         if (displayEvalValid)
         {
-            const int cp = displayHasMate
+            int cp = displayHasMate
                 ? MateScoreCpForDisplay(true, displayWhiteMate, displayWhiteCp, 6000)
                 : ClampInt(displayWhiteCp, -3000, 3000);
+            if (!IsViewingHistory() && smoothEvalEnabled_)
+                cp = ClampInt(static_cast<int>(std::llround(smoothEvalDisplayedCp_)), -6000, 6000);
             whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
             whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
         }
@@ -9732,9 +10052,9 @@ private:
         {
             scaleFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             scaleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            renderTarget_->DrawTextW(L"+4.8", 4, scaleFormat.Get(),
+            renderTarget_->DrawText(L"+4.8", 4, scaleFormat.Get(),
                 D2D1::RectF(bar.left - 8.0f, bar.top - 18.0f, bar.right + 8.0f, bar.top - 1.0f), topTextBrush.Get());
-            renderTarget_->DrawTextW(L"-4.8", 4, scaleFormat.Get(),
+            renderTarget_->DrawText(L"-4.8", 4, scaleFormat.Get(),
                 D2D1::RectF(bar.left - 8.0f, bar.bottom + 1.0f, bar.right + 8.0f, bar.bottom + 18.0f), topTextBrush.Get());
         }
 
@@ -9758,7 +10078,7 @@ private:
                 const D2D1_ROUNDED_RECT label = D2D1::RoundedRect(labelRect, 6.0f, 6.0f);
                 renderTarget_->FillRoundedRectangle(&label, evalLabelBackgroundBrush_.Get());
                 renderTarget_->DrawRoundedRectangle(&label, evalFrameBrush_.Get(), 1.0f);
-                renderTarget_->DrawTextW(displayEvalText.c_str(), static_cast<UINT32>(displayEvalText.size()),
+                renderTarget_->DrawText(displayEvalText.c_str(), static_cast<UINT32>(displayEvalText.size()),
                     evalFormat.Get(), labelRect, evalLabelTextBrush_.Get());
             }
         }
@@ -9860,7 +10180,7 @@ private:
 
         const float textLeft = panel.left + 31.0f;
         D2D1_RECT_F textRect = D2D1::RectF(textLeft, panel.top + 1.0f, panel.right - 8.0f, panel.bottom - 1.0f);
-        renderTarget_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), whyFormat.Get(), textRect, whyTextBrush.Get());
+        renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), whyFormat.Get(), textRect, whyTextBrush.Get());
 
         const int focusedIndex = FocusedBrilliantHistoryIndex();
         if (focusedIndex >= 0 && focusedIndex < static_cast<int>(history_.size()))
@@ -10017,7 +10337,7 @@ private:
         titleFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 
         D2D1_RECT_F titleRect = D2D1::RectF(panel.left + 10.0f, panel.top + 7.0f, panel.right - 10.0f, panel.top + 25.0f);
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
 
         ComPtr<IDWriteTextFormat> lineFormat;
         if (FAILED(dwriteFactory_->CreateTextFormat(
@@ -10068,7 +10388,7 @@ private:
                 renderTarget_->FillRoundedRectangle(&lineRounded, rowBrush.Get());
             }
             D2D1_RECT_F textRect = D2D1::RectF(lineRect.left + 3.0f, y, lineRect.right - 3.0f, y + 18.0f);
-            renderTarget_->DrawTextW(line.c_str(), static_cast<UINT32>(line.size()), lineFormat.Get(), textRect, debugTextBrush_.Get());
+            renderTarget_->DrawText(line.c_str(), static_cast<UINT32>(line.size()), lineFormat.Get(), textRect, debugTextBrush_.Get());
 
             if (pv.empty())
                 continue;
@@ -10197,7 +10517,7 @@ private:
             D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(rect, 4.0f, 4.0f);
             renderTarget_->FillRoundedRectangle(&rounded, evalFrameBrush_.Get());
             renderTarget_->DrawRoundedRectangle(&rounded, outlineBrush_.Get(), 1.0f);
-            renderTarget_->DrawTextW(text, static_cast<UINT32>(wcslen(text)), arrowFormat.Get() ? arrowFormat.Get() : lineFormat, rect, uiTextBrush_.Get());
+            renderTarget_->DrawText(text, static_cast<UINT32>(wcslen(text)), arrowFormat.Get() ? arrowFormat.Get() : lineFormat, rect, uiTextBrush_.Get());
 
             QualityNavHit hit{};
             hit.rect = rect;
@@ -10233,7 +10553,7 @@ private:
             else
             {
                 const std::wstring marker = MarkerTextForMoveQuality(kind, false);
-                renderTarget_->DrawTextW(marker.c_str(), static_cast<UINT32>(marker.size()), lineFormat, iconRect, uiTextBrush_.Get());
+                renderTarget_->DrawText(marker.c_str(), static_cast<UINT32>(marker.size()), lineFormat, iconRect, uiTextBrush_.Get());
             }
 
             QualityNavHit hit{};
@@ -10293,12 +10613,12 @@ private:
 
         const std::wstring title = L"Move quality totals";
         D2D1_RECT_F titleRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 18.0f);
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat.Get(), titleRect, uiTextBrush_.Get());
         y += 19.0f;
 
         const std::wstring currentMoveText = CurrentDisplayedMovePgnText();
         D2D1_RECT_F moveRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 17.0f);
-        renderTarget_->DrawTextW(currentMoveText.c_str(), static_cast<UINT32>(currentMoveText.size()), lineFormat.Get(), moveRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(currentMoveText.c_str(), static_cast<UINT32>(currentMoveText.size()), lineFormat.Get(), moveRect, uiTextBrush_.Get());
         y += 18.0f;
 
         DrawMoveQualityNavigator(panel, y, lineFormat.Get());
@@ -10314,7 +10634,7 @@ private:
             const std::wstring progressText = progressStream.str();
 
             D2D1_RECT_F progressTextRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-            renderTarget_->DrawTextW(progressText.c_str(), static_cast<UINT32>(progressText.size()), lineFormat.Get(), progressTextRect, debugTextBrush_.Get());
+            renderTarget_->DrawText(progressText.c_str(), static_cast<UINT32>(progressText.size()), lineFormat.Get(), progressTextRect, debugTextBrush_.Get());
             y += 17.0f;
 
             const float barW = std::max(1.0f, panel.right - panel.left - 20.0f);
@@ -10379,13 +10699,13 @@ private:
 
         const std::wstring whiteLine = buildLine(L"White", whiteQualityCounts_);
         D2D1_RECT_F whiteRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-        renderTarget_->DrawTextW(whiteLine.c_str(), static_cast<UINT32>(whiteLine.size()), lineFormat.Get(), whiteRect, debugTextBrush_.Get());
+        renderTarget_->DrawText(whiteLine.c_str(), static_cast<UINT32>(whiteLine.size()), lineFormat.Get(), whiteRect, debugTextBrush_.Get());
         addQualityHitsForLine(whiteLine, PieceColor::White, y);
         y += 17.0f;
 
         const std::wstring blackLine = buildLine(L"Black", blackQualityCounts_);
         D2D1_RECT_F blackRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-        renderTarget_->DrawTextW(blackLine.c_str(), static_cast<UINT32>(blackLine.size()), lineFormat.Get(), blackRect, debugTextBrush_.Get());
+        renderTarget_->DrawText(blackLine.c_str(), static_cast<UINT32>(blackLine.size()), lineFormat.Get(), blackRect, debugTextBrush_.Get());
         addQualityHitsForLine(blackLine, PieceColor::Black, y);
         y += 18.0f;
 
@@ -10405,24 +10725,24 @@ private:
                 ? L"Accuracy / estimated Elo"
                 : L"Accuracy / estimated Elo (calculating)";
             D2D1_RECT_F accTitleRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-            renderTarget_->DrawTextW(accuracyTitle.c_str(), static_cast<UINT32>(accuracyTitle.size()), lineFormat.Get(), accTitleRect, uiTextBrush_.Get());
+            renderTarget_->DrawText(accuracyTitle.c_str(), static_cast<UINT32>(accuracyTitle.size()), lineFormat.Get(), accTitleRect, uiTextBrush_.Get());
             y += 17.0f;
 
             const std::wstring whiteAccuracy = buildAccuracyLine(L"White", whiteAccuracyPercent_, whiteEstimatedElo_, whiteAverageLossCp_);
             D2D1_RECT_F whiteAccRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-            renderTarget_->DrawTextW(whiteAccuracy.c_str(), static_cast<UINT32>(whiteAccuracy.size()), lineFormat.Get(), whiteAccRect, debugTextBrush_.Get());
+            renderTarget_->DrawText(whiteAccuracy.c_str(), static_cast<UINT32>(whiteAccuracy.size()), lineFormat.Get(), whiteAccRect, debugTextBrush_.Get());
             y += 17.0f;
 
             const std::wstring blackAccuracy = buildAccuracyLine(L"Black", blackAccuracyPercent_, blackEstimatedElo_, blackAverageLossCp_);
             D2D1_RECT_F blackAccRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-            renderTarget_->DrawTextW(blackAccuracy.c_str(), static_cast<UINT32>(blackAccuracy.size()), lineFormat.Get(), blackAccRect, debugTextBrush_.Get());
+            renderTarget_->DrawText(blackAccuracy.c_str(), static_cast<UINT32>(blackAccuracy.size()), lineFormat.Get(), blackAccRect, debugTextBrush_.Get());
             y += 22.0f;
         }
         else
         {
             const std::wstring waiting = L"Accuracy/Elo: enable Indepth analysis";
             D2D1_RECT_F waitRect = D2D1::RectF(panel.left + 10.0f, y, panel.right - 10.0f, y + 16.0f);
-            renderTarget_->DrawTextW(waiting.c_str(), static_cast<UINT32>(waiting.size()), lineFormat.Get(), waitRect, debugTextBrush_.Get());
+            renderTarget_->DrawText(waiting.c_str(), static_cast<UINT32>(waiting.size()), lineFormat.Get(), waitRect, debugTextBrush_.Get());
             y += 21.0f;
         }
     }
@@ -10464,6 +10784,9 @@ private:
         }
         if (evalValid_ && evalHasMate_)
             return FormatMateEvaluationText(evalWhiteMate_, evalWhiteCp_);
+        if (evalValid_ && smoothEvalEnabled_)
+            return FormatSearchEvalText(
+                true, false, 0, static_cast<int>(std::llround(smoothEvalDisplayedCp_)));
         return evalText_.empty() ? L"0.00" : evalText_;
     }
 
@@ -10500,7 +10823,7 @@ private:
 
         const std::wstring title = L"Evaluation graph";
         const std::wstring value = DashboardEvaluationText();
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
             D2D1::RectF(card.left + 12.0f, card.top + 7.0f, card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
 
         ComPtr<IDWriteTextFormat> valueFormat;
@@ -10510,7 +10833,7 @@ private:
         {
             valueFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
             valueFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            renderTarget_->DrawTextW(value.c_str(), static_cast<UINT32>(value.size()), valueFormat.Get(),
+            renderTarget_->DrawText(value.c_str(), static_cast<UINT32>(value.size()), valueFormat.Get(),
                 D2D1::RectF(card.right - 104.0f, card.top + 4.0f, card.right - 12.0f, card.top + 31.0f), accentBrush);
         }
 
@@ -10537,11 +10860,11 @@ private:
         const std::wstring plus = L"+8";
         const std::wstring zero = L"0";
         const std::wstring minus = L"-8";
-        renderTarget_->DrawTextW(plus.c_str(), 2, smallFormat,
+        renderTarget_->DrawText(plus.c_str(), 2, smallFormat,
             D2D1::RectF(card.left + 8.0f, graph.top - 5.0f, graph.left - 4.0f, graph.top + 14.0f), mutedBrush);
-        renderTarget_->DrawTextW(zero.c_str(), 1, smallFormat,
+        renderTarget_->DrawText(zero.c_str(), 1, smallFormat,
             D2D1::RectF(card.left + 8.0f, centerY - 9.0f, graph.left - 4.0f, centerY + 10.0f), mutedBrush);
-        renderTarget_->DrawTextW(minus.c_str(), 2, smallFormat,
+        renderTarget_->DrawText(minus.c_str(), 2, smallFormat,
             D2D1::RectF(card.left + 8.0f, graph.bottom - 14.0f, graph.left - 4.0f, graph.bottom + 5.0f), mutedBrush);
 
         const int pointCount = std::max(2, static_cast<int>(history_.size()) + 1);
@@ -10563,6 +10886,9 @@ private:
                 }
                 kind = record.qualityKind;
             }
+
+            if (!IsViewingHistory() && smoothEvalEnabled_ && evalValid_ && i == pointCount - 1)
+                carriedCp = ClampInt(static_cast<int>(std::llround(smoothEvalDisplayedCp_)), -6000, 6000);
 
             const float t = pointCount <= 1 ? 0.0f : static_cast<float>(i) / static_cast<float>(pointCount - 1);
             const float x = graph.left + (graph.right - graph.left) * t;
@@ -10602,7 +10928,7 @@ private:
         renderTarget_->DrawRoundedRectangle(&rounded, borderBrush, 1.0f);
 
         const std::wstring title = L"Move quality & accuracy";
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
             D2D1::RectF(card.left + 12.0f, card.top + 7.0f, card.right - 68.0f, card.top + 32.0f), uiTextBrush_.Get());
 
         ComPtr<IDWriteTextFormat> arrowFormat;
@@ -10622,8 +10948,8 @@ private:
         renderTarget_->FillRoundedRectangle(&nextRounded, borderBrush);
         const wchar_t* backText = L"<";
         const wchar_t* nextText = L">";
-        renderTarget_->DrawTextW(backText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, backRect, uiTextBrush_.Get());
-        renderTarget_->DrawTextW(nextText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, nextRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(backText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, backRect, uiTextBrush_.Get());
+        renderTarget_->DrawText(nextText, 1, arrowFormat.Get() ? arrowFormat.Get() : smallFormat, nextRect, uiTextBrush_.Get());
         qualityNavHits_.push_back(QualityNavHit{ backRect, selectedMoveQualityKind_, -1 });
         qualityNavHits_.push_back(QualityNavHit{ nextRect, selectedMoveQualityKind_, 1 });
 
@@ -10675,7 +11001,7 @@ private:
             if (ID2D1Bitmap* icon = QualityIconForMoveQuality(item.kind, false))
                 renderTarget_->DrawBitmap(icon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
 
-            renderTarget_->DrawTextW(item.label, static_cast<UINT32>(wcslen(item.label)), rowFormat,
+            renderTarget_->DrawText(item.label, static_cast<UINT32>(wcslen(item.label)), rowFormat,
                 D2D1::RectF(iconRect.right + 7.0f, rowRect.top, rowRect.right - 68.0f, rowRect.bottom), uiTextBrush_.Get());
 
             const int index = QualityStatsIndex(item.kind);
@@ -10690,7 +11016,7 @@ private:
             {
                 countFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 countFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                renderTarget_->DrawTextW(countText.c_str(), static_cast<UINT32>(countText.size()), countFormat.Get(),
+                renderTarget_->DrawText(countText.c_str(), static_cast<UINT32>(countText.size()), countFormat.Get(),
                     D2D1::RectF(rowRect.right - 74.0f, rowRect.top, rowRect.right - 5.0f, rowRect.bottom), mutedBrush);
             }
 
@@ -10703,18 +11029,18 @@ private:
             wchar_t accuracyBuffer[160]{};
             swprintf_s(accuracyBuffer, L"Accuracy   White %.1f%%   Black %.1f%%", whiteAccuracyPercent_, blackAccuracyPercent_);
             const std::wstring accuracyLine = accuracyBuffer;
-            renderTarget_->DrawTextW(accuracyLine.c_str(), static_cast<UINT32>(accuracyLine.size()), smallFormat,
+            renderTarget_->DrawText(accuracyLine.c_str(), static_cast<UINT32>(accuracyLine.size()), smallFormat,
                 D2D1::RectF(card.left + 12.0f, footerTop, card.right - 12.0f, footerTop + 18.0f), uiTextBrush_.Get());
 
             const std::wstring eloLine = L"Estimated Elo   W " + std::to_wstring(whiteEstimatedElo_)
                 + L"   B " + std::to_wstring(blackEstimatedElo_) + L"   •   Chesskit win-chance model";
-            renderTarget_->DrawTextW(eloLine.c_str(), static_cast<UINT32>(eloLine.size()), smallFormat,
+            renderTarget_->DrawText(eloLine.c_str(), static_cast<UINT32>(eloLine.size()), smallFormat,
                 D2D1::RectF(card.left + 12.0f, footerTop + 17.0f, card.right - 12.0f, card.bottom - 5.0f), mutedBrush);
         }
         else
         {
             const std::wstring footer = L"Accuracy appears as Indepth analysis evaluates moves";
-            renderTarget_->DrawTextW(footer.c_str(), static_cast<UINT32>(footer.size()), smallFormat,
+            renderTarget_->DrawText(footer.c_str(), static_cast<UINT32>(footer.size()), smallFormat,
                 D2D1::RectF(card.left + 12.0f, footerTop + 8.0f, card.right - 12.0f, card.bottom - 5.0f), mutedBrush);
         }
     }
@@ -10821,7 +11147,7 @@ private:
 
         const std::wstring title = L"Moves";
         const float titleRight = std::min(card.right - 12.0f, card.left + 71.0f);
-        renderTarget_->DrawTextW(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+        renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
             D2D1::RectF(card.left + 12.0f, card.top + 7.0f, titleRight, card.top + 32.0f), uiTextBrush_.Get());
 
         const int activePly = DashboardActivePly();
@@ -10833,7 +11159,7 @@ private:
         if (metadataFormat)
         {
             metadataFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-            renderTarget_->DrawTextW(metadata.c_str(), static_cast<UINT32>(metadata.size()), metadataFormat.Get(),
+            renderTarget_->DrawText(metadata.c_str(), static_cast<UINT32>(metadata.size()), metadataFormat.Get(),
                 metadataRect, mutedBrush);
         }
 
@@ -10846,7 +11172,7 @@ private:
                 DWRITE_FONT_STRETCH_NORMAL, 11.0f, L"en-us", wrapFormat.GetAddressOf())))
             {
                 wrapFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-                renderTarget_->DrawTextW(empty.c_str(), static_cast<UINT32>(empty.size()), wrapFormat.Get(),
+                renderTarget_->DrawText(empty.c_str(), static_cast<UINT32>(empty.size()), wrapFormat.Get(),
                     D2D1::RectF(card.left + 12.0f, card.top + 42.0f, card.right - 12.0f, card.bottom - 12.0f), mutedBrush);
             }
             return;
@@ -10886,7 +11212,7 @@ private:
             }
 
             const std::wstring number = std::to_wstring(moveNumber) + L".";
-            renderTarget_->DrawTextW(number.c_str(), static_cast<UINT32>(number.size()), smallFormat,
+            renderTarget_->DrawText(number.c_str(), static_cast<UINT32>(number.size()), smallFormat,
                 D2D1::RectF(rowRect.left + 4.0f, rowRect.top, whiteLeft - 4.0f, rowRect.bottom), mutedBrush);
 
             for (int side = 0; side < 2; ++side)
@@ -10919,7 +11245,7 @@ private:
                 if (san.size() > 13)
                     san = san.substr(0, 12) + L"…";
                 const float textLeft = record.hasQualityMarker ? iconRect.right + 5.0f : cell.left + 7.0f;
-                renderTarget_->DrawTextW(san.c_str(), static_cast<UINT32>(san.size()), rowFormat,
+                renderTarget_->DrawText(san.c_str(), static_cast<UINT32>(san.size()), rowFormat,
                     D2D1::RectF(textLeft, cell.top, cell.right - 5.0f, cell.bottom), uiTextBrush_.Get());
 
                 moveListHits_.push_back(MoveListHit{ cell, ply });
@@ -11015,8 +11341,16 @@ private:
         const Board& drawBoard = DisplayBoardForDrawing();
         const PieceColor drawTurn = DisplayTurnForDrawing();
         Square checkedKing{};
-        if (IsKingInCheck(drawBoard, drawTurn))
+        if (boardVariant_ != BoardVariant::Checkers && IsKingInCheck(drawBoard, drawTurn))
             checkedKing = FindKing(drawBoard, drawTurn);
+        const bool fogMode = boardVariant_ == BoardVariant::FogOfWar;
+        FogVisibilityMask fogVisible{};
+        ComPtr<ID2D1SolidColorBrush> fogBrush;
+        if (fogMode)
+        {
+            fogVisible = BuildFogVisibilityMask(drawBoard, playerColor_);
+            renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x0A0D10, 0.82f), fogBrush.GetAddressOf());
+        }
 
         ComPtr<ID2D1SolidColorBrush> variationLightBrush;
         ComPtr<ID2D1SolidColorBrush> variationDarkBrush;
@@ -11055,6 +11389,10 @@ private:
 
                 if (appMode_ == AppMode::NoOperation && boardEditCopyActive_ && boardEditCopySource_.valid() && boardEditCopySource_ == square)
                     renderTarget_->FillRectangle(rect, selectedBrush_.Get());
+
+                if (fogMode && fogBrush.Get() &&
+                    !fogVisible[static_cast<size_t>(row)][static_cast<size_t>(col)])
+                    renderTarget_->FillRectangle(rect, fogBrush.Get());
             }
         }
 
@@ -11086,6 +11424,26 @@ private:
         if (uiTextBrush_)
             uiTextBrush_->SetOpacity(0.78f);
 
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            coordFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            coordFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            for (int number = 1; number <= 32; ++number)
+            {
+                const Square square = CheckersSquareFromNumber(number);
+                const D2D1_RECT_F squareRect = SquareRect(square.row, square.col);
+                const std::wstring text = std::to_wstring(number);
+                const D2D1_RECT_F rect = D2D1::RectF(
+                    squareRect.left + 3.0f, squareRect.top + 2.0f,
+                    squareRect.right - 2.0f, squareRect.top + std::max(15.0f, squareSize_ * 0.22f));
+                renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                    coordFormat.Get(), rect, uiTextBrush_.Get());
+            }
+            if (uiTextBrush_)
+                uiTextBrush_->SetOpacity(oldOpacity);
+            return;
+        }
+
         for (int displayCol = 0; displayCol < 8; ++displayCol)
         {
             const int boardCol = DisplayToBoardCol(displayCol);
@@ -11102,7 +11460,7 @@ private:
             DrawTextOffset(&file, coordFormat.Get(), rect, outlineBrush_.Get(), 1.0f, 0.0f);
             DrawTextOffset(&file, coordFormat.Get(), rect, outlineBrush_.Get(), 0.0f, -1.0f);
             DrawTextOffset(&file, coordFormat.Get(), rect, outlineBrush_.Get(), 0.0f, 1.0f);
-            renderTarget_->DrawTextW(&file, 1, coordFormat.Get(), rect, uiTextBrush_.Get());
+            renderTarget_->DrawText(&file, 1, coordFormat.Get(), rect, uiTextBrush_.Get());
         }
 
         coordFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -11123,7 +11481,7 @@ private:
             DrawTextOffset(&rank, coordFormat.Get(), rect, outlineBrush_.Get(), 1.0f, 0.0f);
             DrawTextOffset(&rank, coordFormat.Get(), rect, outlineBrush_.Get(), 0.0f, -1.0f);
             DrawTextOffset(&rank, coordFormat.Get(), rect, outlineBrush_.Get(), 0.0f, 1.0f);
-            renderTarget_->DrawTextW(&rank, 1, coordFormat.Get(), rect, uiTextBrush_.Get());
+            renderTarget_->DrawText(&rank, 1, coordFormat.Get(), rect, uiTextBrush_.Get());
         }
 
         if (uiTextBrush_)
@@ -11185,6 +11543,96 @@ private:
 
     void DrawMoveHints()
     {
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            ComPtr<IDWriteTextFormat> stepFormat;
+            if (dwriteFactory_)
+            {
+                dwriteFactory_->CreateTextFormat(
+                    L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    std::max(10.0f, squareSize_ * 0.20f), L"en-us",
+                    stepFormat.GetAddressOf());
+                if (stepFormat)
+                {
+                    stepFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    stepFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    stepFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                }
+            }
+
+            for (const CheckersMove& move : selectedCheckersMoves_)
+            {
+                if (!move.valid())
+                    continue;
+
+                if (move.capture)
+                {
+                    for (size_t i = 1; i < move.path.size(); ++i)
+                    {
+                        const D2D1_RECT_F fromRect = SquareRect(
+                            move.path[i - 1].row, move.path[i - 1].col);
+                        const D2D1_RECT_F toRect = SquareRect(
+                            move.path[i].row, move.path[i].col);
+                        const D2D1_POINT_2F fromPoint = D2D1::Point2F(
+                            (fromRect.left + fromRect.right) * 0.5f,
+                            (fromRect.top + fromRect.bottom) * 0.5f);
+                        const D2D1_POINT_2F toPoint = D2D1::Point2F(
+                            (toRect.left + toRect.right) * 0.5f,
+                            (toRect.top + toRect.bottom) * 0.5f);
+                        renderTarget_->DrawLine(fromPoint, toPoint,
+                            legalCaptureBrush_.Get(),
+                            std::max(2.0f, squareSize_ * 0.030f));
+                    }
+
+                    for (size_t i = 1; i < move.path.size(); ++i)
+                    {
+                        const Square landing = move.path[i];
+                        if (!landing.valid())
+                            continue;
+                        const D2D1_RECT_F rect = SquareRect(landing.row, landing.col);
+                        const float cx = (rect.left + rect.right) * 0.5f;
+                        const float cy = (rect.top + rect.bottom) * 0.5f;
+                        const bool finalLanding = i + 1 == move.path.size();
+                        const float radius = squareSize_ * (finalLanding ? 0.38f : 0.30f);
+                        const D2D1_ELLIPSE ring = D2D1::Ellipse(
+                            D2D1::Point2F(cx, cy), radius, radius);
+                        renderTarget_->DrawEllipse(ring, legalCaptureBrush_.Get(),
+                            std::max(finalLanding ? 3.0f : 2.0f,
+                                squareSize_ * (finalLanding ? 0.045f : 0.032f)));
+                        const D2D1_ELLIPSE center = D2D1::Ellipse(
+                            D2D1::Point2F(cx, cy), squareSize_ * 0.16f,
+                            squareSize_ * 0.16f);
+                        renderTarget_->FillEllipse(center, legalCaptureBrush_.Get());
+
+                        if (stepFormat && move.path.size() > 2)
+                        {
+                            const std::wstring step = std::to_wstring(i);
+                            const D2D1_RECT_F stepRect = D2D1::RectF(
+                                cx - squareSize_ * 0.18f, cy - squareSize_ * 0.18f,
+                                cx + squareSize_ * 0.18f, cy + squareSize_ * 0.18f);
+                            renderTarget_->DrawText(step.c_str(),
+                                static_cast<UINT32>(step.size()), stepFormat.Get(),
+                                stepRect, outlineBrush_.Get());
+                        }
+                    }
+                }
+                else
+                {
+                    const Square destination = move.to();
+                    if (!destination.valid())
+                        continue;
+                    const D2D1_RECT_F rect = SquareRect(destination.row, destination.col);
+                    const float cx = (rect.left + rect.right) * 0.5f;
+                    const float cy = (rect.top + rect.bottom) * 0.5f;
+                    const D2D1_ELLIPSE dot = D2D1::Ellipse(D2D1::Point2F(cx, cy),
+                        squareSize_ * 0.13f, squareSize_ * 0.13f);
+                    renderTarget_->FillEllipse(dot, legalMoveBrush_.Get());
+                }
+            }
+            return;
+        }
+
         for (const Move& move : selectedMoves_)
         {
             D2D1_RECT_F rect = SquareRect(move.to.row, move.to.col);
@@ -11345,30 +11793,131 @@ private:
 
         format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        renderTarget_->DrawTextW(marker.c_str(), static_cast<UINT32>(marker.size()), format.Get(), iconRect, textBrush);
+        renderTarget_->DrawText(marker.c_str(), static_cast<UINT32>(marker.size()), format.Get(), iconRect, textBrush);
+    }
+
+    void DrawCheckersPieceAtRect(const Piece& piece, const D2D1_RECT_F& rect, float opacity = 1.0f)
+    {
+        if (!IsCheckersPiece(piece))
+            return;
+
+        ComPtr<ID2D1SolidColorBrush> fill;
+        ComPtr<ID2D1SolidColorBrush> edge;
+        ComPtr<ID2D1SolidColorBrush> crown;
+        const D2D1_COLOR_F fillColor = piece.color == PieceColor::White
+            ? D2D1::ColorF(0xF2F2F2, opacity)
+            : D2D1::ColorF(0x1C1C1C, opacity);
+        const D2D1_COLOR_F edgeColor = piece.color == PieceColor::White
+            ? D2D1::ColorF(0x2B2B2B, opacity)
+            : D2D1::ColorF(0xDADADA, opacity);
+        renderTarget_->CreateSolidColorBrush(fillColor, fill.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(edgeColor, edge.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(
+            piece.color == PieceColor::White
+            ? D2D1::ColorF(0xC99722, opacity)
+            : D2D1::ColorF(0xF4CF61, opacity),
+            crown.GetAddressOf());
+
+        const float cx = (rect.left + rect.right) * 0.5f;
+        const float cy = (rect.top + rect.bottom) * 0.5f;
+        const float radius = std::min(rect.right - rect.left, rect.bottom - rect.top) * 0.38f;
+        const D2D1_ELLIPSE outer = D2D1::Ellipse(D2D1::Point2F(cx, cy), radius, radius);
+        renderTarget_->FillEllipse(outer, fill.Get());
+        renderTarget_->DrawEllipse(outer, edge.Get(), std::max(1.5f, radius * 0.08f));
+        const D2D1_ELLIPSE inner = D2D1::Ellipse(D2D1::Point2F(cx, cy), radius * 0.72f, radius * 0.72f);
+        renderTarget_->DrawEllipse(inner, edge.Get(), std::max(1.0f, radius * 0.045f));
+
+        if (piece.type == PieceType::King)
+        {
+            ComPtr<IDWriteTextFormat> format;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Segoe UI Symbol", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                std::max(12.0f, radius * 0.95f), L"en-us", format.GetAddressOf())))
+            {
+                format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                const wchar_t* king = L"K";
+                renderTarget_->DrawText(king, 1, format.Get(), rect, crown.Get());
+            }
+        }
+    }
+
+    D2D1_RECT_F InterpolatedLivePieceRect() const
+    {
+        if (!livePieceAnimationActive_ || livePieceAnimationPath_.size() < 2)
+            return D2D1::RectF(0, 0, 0, 0);
+        const DWORD now = GetTickCount();
+        const float raw = livePieceAnimationDurationMs_ > 0
+            ? std::min(1.0f, static_cast<float>(now - livePieceAnimationStartTick_) /
+                static_cast<float>(livePieceAnimationDurationMs_))
+            : 1.0f;
+        const float eased = raw * raw * (3.0f - 2.0f * raw);
+        const int segmentCount = std::max(1, static_cast<int>(livePieceAnimationPath_.size()) - 1);
+        const float scaled = eased * static_cast<float>(segmentCount);
+        const int segment = std::min(segmentCount - 1, static_cast<int>(scaled));
+        const float local = std::min(1.0f, scaled - static_cast<float>(segment));
+        const D2D1_RECT_F from = SquareRect(livePieceAnimationPath_[static_cast<size_t>(segment)].row,
+            livePieceAnimationPath_[static_cast<size_t>(segment)].col);
+        const D2D1_RECT_F to = SquareRect(livePieceAnimationPath_[static_cast<size_t>(segment + 1)].row,
+            livePieceAnimationPath_[static_cast<size_t>(segment + 1)].col);
+        return D2D1::RectF(
+            from.left + (to.left - from.left) * local,
+            from.top + (to.top - from.top) * local,
+            from.right + (to.right - from.right) * local,
+            from.bottom + (to.bottom - from.bottom) * local);
+    }
+
+    void DrawPieceAtRect(const Piece& piece, const D2D1_RECT_F& rect, float opacity = 1.0f)
+    {
+        if (piece.type == PieceType::None)
+            return;
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            DrawCheckersPieceAtRect(piece, rect, opacity);
+            return;
+        }
+        if (ID2D1Bitmap* icon = PieceIconForPiece(piece))
+        {
+            const float pad = (rect.right - rect.left) * 0.09f;
+            const D2D1_RECT_F iconRect = D2D1::RectF(
+                rect.left + pad, rect.top + pad, rect.right - pad, rect.bottom - pad);
+            renderTarget_->DrawBitmap(icon, iconRect, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            return;
+        }
+
+        ComPtr<IDWriteTextFormat> format;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI Symbol", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            (rect.right - rect.left) * 0.74f, L"en-us", format.GetAddressOf())))
+            return;
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const wchar_t* glyph = PieceGlyph(piece);
+        if (!glyph)
+            return;
+        ID2D1SolidColorBrush* pieceBrush = piece.color == PieceColor::White
+            ? whitePieceBrush_.Get() : blackPieceBrush_.Get();
+        const float oldOpacity = pieceBrush ? pieceBrush->GetOpacity() : 1.0f;
+        if (pieceBrush) pieceBrush->SetOpacity(opacity);
+        renderTarget_->DrawText(glyph, 1, format.Get(), rect, pieceBrush);
+        if (pieceBrush) pieceBrush->SetOpacity(oldOpacity);
     }
 
     void DrawPieces()
     {
-        const float fontSize = squareSize_ * 0.74f;
-
-        ComPtr<IDWriteTextFormat> format;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI Symbol",
-            nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            fontSize,
-            L"en-us",
-            format.GetAddressOf()
-        )))
-        {
-            return;
-        }
-
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const Board& normalBoard = DisplayBoardForDrawing();
+        const Board& drawBoard = (!IsViewingHistory() && livePieceAnimationActive_)
+            ? livePieceAnimationBaseBoard_
+            : normalBoard;
+        FogVisibilityMask fogVisible{};
+        const bool fog = boardVariant_ == BoardVariant::FogOfWar;
+        if (fog)
+            // Visibility belongs to the completed position. Using the temporary
+            // animation board would make fog squares flash as the moving piece is
+            // removed from its destination during the glide.
+            fogVisible = BuildFogVisibilityMask(normalBoard, playerColor_);
 
         for (int row = 0; row < 8; ++row)
         {
@@ -11382,31 +11931,20 @@ private:
                         continue;
                 }
 
-                const Piece& piece = DisplayBoardForDrawing()[row][col];
+                const Piece& piece = drawBoard[row][col];
                 if (piece.type == PieceType::None)
                     continue;
-
-                D2D1_RECT_F rect = SquareRect(row, col);
-
-                if (ID2D1Bitmap* icon = PieceIconForPiece(piece))
-                {
-                    const float pad = squareSize_ * 0.09f;
-                    D2D1_RECT_F iconRect = D2D1::RectF(rect.left + pad, rect.top + pad, rect.right - pad, rect.bottom - pad);
-                    renderTarget_->DrawBitmap(icon, iconRect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                if (fog && piece.color == Opponent(playerColor_) &&
+                    !fogVisible[static_cast<size_t>(row)][static_cast<size_t>(col)])
                     continue;
-                }
-
-                const wchar_t* glyph = PieceGlyph(piece);
-                if (!glyph)
-                    continue;
-
-                DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), -1.5f, 0.0f);
-                DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 1.5f, 0.0f);
-                DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, -1.5f);
-                DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, 1.5f);
-
-                renderTarget_->DrawTextW(glyph, 1, format.Get(), rect, piece.color == PieceColor::White ? whitePieceBrush_.Get() : blackPieceBrush_.Get());
+                DrawPieceAtRect(piece, SquareRect(row, col));
             }
+        }
+
+        if (!IsViewingHistory() && livePieceAnimationActive_ &&
+            livePieceAnimationPiece_.type != PieceType::None)
+        {
+            DrawPieceAtRect(livePieceAnimationPiece_, InterpolatedLivePieceRect());
         }
     }
 
@@ -11442,68 +11980,9 @@ private:
             return;
         }
 
-        if (piece.type == PieceType::None)
-            return;
-
         const float half = squareSize_ * 0.5f;
-        D2D1_RECT_F rect = D2D1::RectF(
-            centerX - half,
-            centerY - half,
-            centerX + half,
-            centerY + half
-        );
-
-        constexpr float dragOpacity = 0.70f;
-
-        if (ID2D1Bitmap* icon = PieceIconForPiece(piece))
-        {
-            const float pad = squareSize_ * 0.09f;
-            D2D1_RECT_F iconRect = D2D1::RectF(rect.left + pad, rect.top + pad, rect.right - pad, rect.bottom - pad);
-            renderTarget_->DrawBitmap(icon, iconRect, dragOpacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-            return;
-        }
-
-        ComPtr<IDWriteTextFormat> format;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI Symbol",
-            nullptr,
-            DWRITE_FONT_WEIGHT_NORMAL,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            squareSize_ * 0.74f,
-            L"en-us",
-            format.GetAddressOf()
-        )))
-        {
-            return;
-        }
-
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-
-        const wchar_t* glyph = PieceGlyph(piece);
-        if (!glyph)
-            return;
-
-        ID2D1SolidColorBrush* pieceBrush = piece.color == PieceColor::White ? whitePieceBrush_.Get() : blackPieceBrush_.Get();
-        const float oldPieceOpacity = pieceBrush ? pieceBrush->GetOpacity() : 1.0f;
-        const float oldOutlineOpacity = outlineBrush_ ? outlineBrush_->GetOpacity() : 1.0f;
-
-        if (pieceBrush)
-            pieceBrush->SetOpacity(dragOpacity);
-        if (outlineBrush_)
-            outlineBrush_->SetOpacity(dragOpacity);
-
-        DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), -1.5f, 0.0f);
-        DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 1.5f, 0.0f);
-        DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, -1.5f);
-        DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, 1.5f);
-        renderTarget_->DrawTextW(glyph, 1, format.Get(), rect, pieceBrush);
-
-        if (pieceBrush)
-            pieceBrush->SetOpacity(oldPieceOpacity);
-        if (outlineBrush_)
-            outlineBrush_->SetOpacity(oldOutlineOpacity);
+        DrawPieceAtRect(piece, D2D1::RectF(
+            centerX - half, centerY - half, centerX + half, centerY + half), 0.70f);
     }
 
     void DrawTextOffset(const wchar_t* text, IDWriteTextFormat* format, D2D1_RECT_F rect, ID2D1Brush* brush, float dx, float dy)
@@ -11512,7 +11991,7 @@ private:
         rect.right += dx;
         rect.top += dy;
         rect.bottom += dy;
-        renderTarget_->DrawTextW(text, 1, format, rect, brush);
+        renderTarget_->DrawText(text, 1, format, rect, brush);
     }
 
     int BoardToDisplayRow(int row) const
@@ -11680,6 +12159,54 @@ private:
         MaybeStartEngineMove();
     }
 
+    void PrepareBoardConfiguratorMoveOverride()
+    {
+        // The syntax box is deliberately usable in every playable mode. If an
+        // engine search is already in flight, invalidate its reply before the
+        // typed move changes the board. The old worker may finish normally, but
+        // its token can no longer apply a stale move to the new position.
+        if (engineThinking_)
+        {
+            ++engineSearchToken_;
+            engineThinking_ = false;
+        }
+    }
+
+    void ApplyHumanChosenCheckersMove(const CheckersMove& chosen)
+    {
+        const std::string beforePosition = BuildFen();
+        const PieceColor mover = currentTurn_;
+        const int materialBefore = MaterialScoreFor(mover);
+        const std::string notation = CheckersMoveToPdn(chosen);
+
+        MakeCheckersMove(chosen);
+        const std::string afterPosition = BuildFen();
+        ClearSelection();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        const int historyIndex = static_cast<int>(history_.size()) - 1;
+
+        const bool wantsMoveReview = WantsMoveReviewAnalysis();
+        if (wantsMoveReview)
+            StartMoveAnalysis(beforePosition, afterPosition, mover, notation,
+                materialBefore, MaterialScoreFor(mover), historyIndex);
+
+        if (appMode_ == AppMode::AnalyzePosition && !wantsMoveReview)
+        {
+            analysisLineTexts_.clear();
+            analysisLinePvs_.clear();
+            analysisArrowFrom_ = {};
+            analysisArrowTo_ = {};
+            analysisWhiteArrowFrom_ = {};
+            analysisWhiteArrowTo_ = {};
+            analysisBlackArrowFrom_ = {};
+            analysisBlackArrowTo_ = {};
+            StartPositionAnalysis(afterPosition);
+        }
+
+        MaybeStartEngineMove();
+    }
+
     bool HandlePromotionPickerClick(float x, float y)
     {
         if (!pendingPromotionActive_)
@@ -11766,7 +12293,7 @@ private:
             DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 1.5f, 0.0f);
             DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, -1.5f);
             DrawTextOffset(glyph, format.Get(), rect, outlineBrush_.Get(), 0.0f, 1.5f);
-            renderTarget_->DrawTextW(glyph, 1, format.Get(), rect, piece.color == PieceColor::White ? whitePieceBrush_.Get() : blackPieceBrush_.Get());
+            renderTarget_->DrawText(glyph, 1, format.Get(), rect, piece.color == PieceColor::White ? whitePieceBrush_.Get() : blackPieceBrush_.Get());
         }
     }
 
@@ -11953,7 +12480,9 @@ private:
 
     bool CanStartPlayableDragFrom(Square square) const
     {
-        if (!square.valid() || appMode_ == AppMode::NoOperation || appMode_ == AppMode::EngineVsEngine || gameOver_)
+        if (!square.valid() || appMode_ == AppMode::NoOperation ||
+            appMode_ == AppMode::EngineVsEngine ||
+            (gameOver_ && appMode_ != AppMode::CustomPlay))
             return false;
         if (pendingPromotionActive_)
             return false;
@@ -11964,8 +12493,11 @@ private:
         if (piece.type == PieceType::None)
             return false;
 
+        if (appMode_ == AppMode::CustomPlay)
+            return true;
+
         if (appMode_ == AppMode::AnalyzePosition && variationActive_)
-            return piece.color == currentTurn_;
+            return boardVariant_ != BoardVariant::Checkers && piece.color == currentTurn_;
 
         if (variationActive_)
             return false;
@@ -12072,6 +12604,9 @@ private:
             return false;
         }
 
+        if (appMode_ == AppMode::CustomPlay)
+            return true;
+
         if (appMode_ == AppMode::PlayStockfish)
         {
             if (engineThinking_ || currentTurn_ != playerColor_)
@@ -12131,6 +12666,51 @@ private:
     {
         if (!destination.valid())
             return false;
+
+        if (appMode_ == AppMode::CustomPlay)
+        {
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                if (!IsCheckersPlayableSquare(destination))
+                    return false;
+
+                selected_ = playableDragFrom_;
+                selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
+                if (const CheckersMove* shown = FindSelectedCheckersMove(destination))
+                {
+                    const CheckersMove chosen = *shown;
+                    return ApplyCustomCheckersMove(chosen);
+                }
+
+                CheckersMove jump{};
+                if (BuildCustomCheckersJumpFromEndpoints(playableDragFrom_, destination, jump))
+                    return ApplyCustomCheckersMove(jump);
+
+                const int fromNumber = CheckersSquareNumber(playableDragFrom_);
+                const int toNumber = CheckersSquareNumber(destination);
+                if (fromNumber <= 0 || toNumber <= 0)
+                    return false;
+                return ApplyArbitraryMove(playableDragFrom_, destination,
+                    std::to_string(fromNumber) + "-" + std::to_string(toNumber));
+            }
+
+            return ApplyArbitraryMove(playableDragFrom_, destination,
+                SquareToUci(playableDragFrom_) + SquareToUci(destination));
+        }
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            std::wstring reason;
+            if (!CanCommitPlayableDrag(reason))
+                return false;
+            selected_ = playableDragFrom_;
+            selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
+            const CheckersMove* chosen = FindSelectedCheckersMove(destination);
+            if (!chosen)
+                return false;
+            ApplyHumanChosenCheckersMove(*chosen);
+            return true;
+        }
 
         if (variationActive_)
         {
@@ -12484,7 +13064,7 @@ private:
             return;
         }
 
-        if (gameOver_)
+        if (gameOver_ && appMode_ != AppMode::CustomPlay)
         {
             PlayInvalidSound();
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -12509,6 +13089,49 @@ private:
             return;
         }
 
+        if (appMode_ == AppMode::CustomPlay)
+        {
+            const Square from = selected_;
+            bool applied = false;
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                if (IsCheckersPlayableSquare(clicked))
+                {
+                    if (const CheckersMove* shown = FindSelectedCheckersMove(clicked))
+                    {
+                        const CheckersMove chosen = *shown;
+                        applied = ApplyCustomCheckersMove(chosen);
+                    }
+                    else
+                    {
+                        CheckersMove jump{};
+                        if (BuildCustomCheckersJumpFromEndpoints(from, clicked, jump))
+                            applied = ApplyCustomCheckersMove(jump);
+                        else
+                        {
+                            const int fromNumber = CheckersSquareNumber(from);
+                            const int toNumber = CheckersSquareNumber(clicked);
+                            if (fromNumber > 0 && toNumber > 0)
+                                applied = ApplyArbitraryMove(from, clicked,
+                                    std::to_string(fromNumber) + "-" + std::to_string(toNumber));
+                        }
+                    }
+                }
+            }
+            else
+            {
+                applied = ApplyArbitraryMove(from, clicked,
+                    SquareToUci(from) + SquareToUci(clicked));
+            }
+
+            if (!applied)
+                PlayInvalidSound();
+            ClearSelection();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
         if (clickedPiece.type != PieceType::None && clickedPiece.color == currentTurn_)
         {
             if (appMode_ == AppMode::RemotePlay && currentTurn_ != playerColor_)
@@ -12520,6 +13143,18 @@ private:
 
             TrySelect(clicked);
             InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            const CheckersMove* chosenCheckers = FindSelectedCheckersMove(clicked);
+            if (chosenCheckers)
+            {
+                ApplyHumanChosenCheckersMove(*chosenCheckers);
+                return;
+            }
+            PlayInvalidSound();
             return;
         }
 
@@ -12855,17 +13490,40 @@ private:
             return;
 
         const Piece& piece = board_[square.row][square.col];
-        if (piece.type == PieceType::None || piece.color != currentTurn_)
+        if (piece.type == PieceType::None)
+            return;
+
+        if (appMode_ == AppMode::CustomPlay)
+        {
+            selected_ = square;
+            selectedMoves_.clear();
+            selectedCheckersMoves_ = boardVariant_ == BoardVariant::Checkers && IsCheckersPiece(piece)
+                ? GenerateCheckersMovesFrom(square)
+                : std::vector<CheckersMove>{};
+            return;
+        }
+
+        if (piece.color != currentTurn_)
             return;
 
         selected_ = square;
-        selectedMoves_ = GenerateLegalMovesFrom(square);
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            selectedMoves_.clear();
+            selectedCheckersMoves_ = GenerateCheckersMovesFrom(square);
+        }
+        else
+        {
+            selectedCheckersMoves_.clear();
+            selectedMoves_ = GenerateLegalMovesFrom(square);
+        }
     }
 
     void ClearSelection()
     {
         selected_ = {};
         selectedMoves_.clear();
+        selectedCheckersMoves_.clear();
         ClearPendingPromotionChoice();
     }
 
@@ -12879,6 +13537,1307 @@ private:
         return nullptr;
     }
 
+    static std::wstring TrimWideText(const std::wstring& text)
+    {
+        size_t first = 0;
+        while (first < text.size() && iswspace(text[first]))
+            ++first;
+        size_t last = text.size();
+        while (last > first && iswspace(text[last - 1]))
+            --last;
+        return text.substr(first, last - first);
+    }
+
+    static std::wstring LowerWideText(std::wstring text)
+    {
+        std::transform(text.begin(), text.end(), text.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(towlower(ch));
+            });
+        return text;
+    }
+
+    static bool TryParseBoardCoordinate(const std::wstring& token, Square& out)
+    {
+        std::wstring value = TrimWideText(token);
+        if (value.size() != 2)
+            return false;
+        const wchar_t file = static_cast<wchar_t>(towlower(value[0]));
+        const wchar_t rank = value[1];
+        if (file < L'a' || file > L'h' || rank < L'1' || rank > L'8')
+            return false;
+        out.col = static_cast<int>(file - L'a');
+        out.row = 7 - static_cast<int>(rank - L'1');
+        return out.valid();
+    }
+
+    static bool IsCheckersPlayableSquare(Square square)
+    {
+        return square.valid() && ((square.row + square.col) & 1) == 1;
+    }
+
+    static int CheckersSquareNumber(Square square)
+    {
+        if (!IsCheckersPlayableSquare(square))
+            return 0;
+        return square.row * 4 + square.col / 2 + 1;
+    }
+
+    static Square CheckersSquareFromNumber(int number)
+    {
+        if (number < 1 || number > 32)
+            return {};
+        const int index = number - 1;
+        const int row = index / 4;
+        const int offset = index % 4;
+        const int col = (row & 1) == 0 ? 1 + offset * 2 : offset * 2;
+        return Square{ row, col };
+    }
+
+    static int CheckersMaterialValue(PieceType type)
+    {
+        if (type == PieceType::Pawn)
+            return 100;
+        if (type == PieceType::King)
+            return 200;
+        return 0;
+    }
+
+    static bool IsCheckersPiece(const Piece& piece)
+    {
+        return piece.type == PieceType::Pawn || piece.type == PieceType::King;
+    }
+
+    static int CheckersPieceCountOnBoard(const Board& state, PieceColor color)
+    {
+        if (color == PieceColor::None)
+            return 0;
+        int count = 0;
+        for (const auto& row : state)
+            for (const Piece& piece : row)
+                if (piece.color == color && IsCheckersPiece(piece))
+                    ++count;
+        return count;
+    }
+
+    static std::string CheckersMoveToPdn(const CheckersMove& move)
+    {
+        if (!move.valid())
+            return {};
+        std::ostringstream out;
+        const char separator = move.capture ? 'x' : '-';
+        for (size_t i = 0; i < move.path.size(); ++i)
+        {
+            if (i > 0)
+                out << separator;
+            out << CheckersSquareNumber(move.path[i]);
+        }
+        return out.str();
+    }
+
+    static bool TryParseCheckersPathToken(const std::wstring& text, std::vector<Square>& path, bool& capture)
+    {
+        path.clear();
+        capture = false;
+        std::wstring token = TrimWideText(text);
+        if (token.empty())
+            return false;
+
+        std::wstring normalized;
+        normalized.reserve(token.size());
+        for (wchar_t ch : token)
+        {
+            if (!iswspace(ch))
+                normalized.push_back(ch == L'X' ? L'x' : ch);
+        }
+        if (normalized.empty())
+            return false;
+
+        capture = normalized.find(L'x') != std::wstring::npos;
+        const wchar_t separator = capture ? L'x' : L'-';
+        size_t start = 0;
+        while (start <= normalized.size())
+        {
+            const size_t end = normalized.find(separator, start);
+            const std::wstring part = normalized.substr(start,
+                end == std::wstring::npos ? std::wstring::npos : end - start);
+            if (part.empty())
+                return false;
+
+            Square square{};
+            wchar_t* numericEnd = nullptr;
+            const long number = wcstol(part.c_str(), &numericEnd, 10);
+            if (numericEnd && *numericEnd == L'\0' && numericEnd != part.c_str())
+                square = CheckersSquareFromNumber(static_cast<int>(number));
+            else if (!TryParseBoardCoordinate(part, square))
+                return false;
+
+            if (!IsCheckersPlayableSquare(square))
+                return false;
+            path.push_back(square);
+            if (end == std::wstring::npos)
+                break;
+            start = end + 1;
+        }
+        return path.size() >= 2;
+    }
+
+
+    static std::string NormalizeVariantMoveToken(std::string move)
+    {
+        move = TrimAscii(move);
+        move.erase(std::remove_if(move.begin(), move.end(), [](unsigned char ch) {
+            return std::isspace(ch) != 0;
+            }), move.end());
+        std::transform(move.begin(), move.end(), move.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+            });
+        return move;
+    }
+
+    static bool TryVariantMovePath(const std::string& moveText, BoardVariant variant,
+        std::vector<Square>& path, bool* captureOut = nullptr)
+    {
+        path.clear();
+        bool capture = false;
+        if (variant == BoardVariant::Checkers)
+        {
+            if (!TryParseCheckersPathToken(Utf8ToWide(moveText), path, capture))
+                return false;
+        }
+        else
+        {
+            const std::string move = NormalizeVariantMoveToken(moveText);
+            if (move.size() < 4)
+                return false;
+            const Square from = UciToSquare(move, 0);
+            const Square to = UciToSquare(move, 2);
+            if (!from.valid() || !to.valid())
+                return false;
+            path = { from, to };
+        }
+        if (captureOut)
+            *captureOut = capture;
+        return path.size() >= 2;
+    }
+
+    static bool TryVariantMoveEndpoints(const std::string& moveText, BoardVariant variant,
+        Square& from, Square& to)
+    {
+        std::vector<Square> path;
+        if (!TryVariantMovePath(moveText, variant, path))
+            return false;
+        from = path.front();
+        to = path.back();
+        return from.valid() && to.valid();
+    }
+
+    static bool VariantMoveTextEqual(const std::string& a, const std::string& b, BoardVariant variant)
+    {
+        if (variant == BoardVariant::Checkers)
+            return NormalizeVariantMoveToken(a) == NormalizeVariantMoveToken(b);
+        return NormalizeVariantMoveToken(a) == NormalizeVariantMoveToken(b);
+    }
+
+    void CollectCheckersCapturesRecursive(
+        const Board& state,
+        Square from,
+        Piece moving,
+        std::vector<Square> path,
+        std::vector<Square> captured,
+        std::vector<CheckersMove>& output) const
+    {
+        bool extended = false;
+        const int forward = moving.color == PieceColor::White ? -1 : 1;
+        const int directions[4][2] = {
+            { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+        };
+
+        for (const auto& direction : directions)
+        {
+            if (moving.type == PieceType::Pawn && direction[0] != forward)
+                continue;
+
+            const Square jumped{ from.row + direction[0], from.col + direction[1] };
+            const Square landing{ from.row + direction[0] * 2, from.col + direction[1] * 2 };
+            if (!jumped.valid() || !landing.valid() || !IsCheckersPlayableSquare(landing))
+                continue;
+            const Piece victim = state[jumped.row][jumped.col];
+            if (!IsCheckersPiece(victim) || victim.color == moving.color)
+                continue;
+            if (std::find(captured.begin(), captured.end(), jumped) != captured.end())
+                continue;
+            if (state[landing.row][landing.col].type != PieceType::None)
+                continue;
+
+            extended = true;
+            Board next = state;
+            next[from.row][from.col] = Piece{};
+            // English/American draughts removes all captured men when the
+            // complete capturing sequence ends. Keep each jumped man on the
+            // temporary search board so it remains a blocker during the rest of
+            // this multi-jump; the final application removes move.captured.
+            next[landing.row][landing.col] = moving;
+
+            std::vector<Square> nextPath = path;
+            nextPath.push_back(landing);
+            std::vector<Square> nextCaptured = captured;
+            nextCaptured.push_back(jumped);
+
+            const bool promotes = moving.type == PieceType::Pawn &&
+                ((moving.color == PieceColor::White && landing.row == 0) ||
+                    (moving.color == PieceColor::Black && landing.row == 7));
+            if (promotes)
+            {
+                CheckersMove move{};
+                move.path = std::move(nextPath);
+                move.captured = std::move(nextCaptured);
+                move.capture = true;
+                move.promotes = true;
+                output.push_back(std::move(move));
+                continue;
+            }
+
+            CollectCheckersCapturesRecursive(next, landing, moving,
+                std::move(nextPath), std::move(nextCaptured), output);
+        }
+
+        if (!extended && !captured.empty())
+        {
+            CheckersMove move{};
+            move.path = std::move(path);
+            move.captured = std::move(captured);
+            move.capture = true;
+            output.push_back(std::move(move));
+        }
+    }
+
+    std::vector<CheckersMove> GenerateAllCheckersMoves(PieceColor color, const Board& state) const
+    {
+        std::vector<CheckersMove> captures;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece piece = state[row][col];
+                if (piece.color != color || !IsCheckersPiece(piece))
+                    continue;
+                const Square from{ row, col };
+                CollectCheckersCapturesRecursive(state, from, piece, { from }, {}, captures);
+            }
+        }
+        if (!captures.empty())
+            return captures;
+
+        std::vector<CheckersMove> normal;
+        const int directions[4][2] = {
+            { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+        };
+        const int forward = color == PieceColor::White ? -1 : 1;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece piece = state[row][col];
+                if (piece.color != color || !IsCheckersPiece(piece))
+                    continue;
+                for (const auto& direction : directions)
+                {
+                    if (piece.type == PieceType::Pawn && direction[0] != forward)
+                        continue;
+                    const Square to{ row + direction[0], col + direction[1] };
+                    if (!IsCheckersPlayableSquare(to) || state[to.row][to.col].type != PieceType::None)
+                        continue;
+                    CheckersMove move{};
+                    move.path = { Square{ row, col }, to };
+                    move.capture = false;
+                    move.promotes = piece.type == PieceType::Pawn &&
+                        ((piece.color == PieceColor::White && to.row == 0) ||
+                            (piece.color == PieceColor::Black && to.row == 7));
+                    normal.push_back(std::move(move));
+                }
+            }
+        }
+        return normal;
+    }
+
+    std::vector<CheckersMove> GenerateCheckersMovesFrom(Square from) const
+    {
+        std::vector<CheckersMove> result;
+        if (!from.valid())
+            return result;
+        const Piece piece = board_[from.row][from.col];
+        if (piece.color == PieceColor::None || !IsCheckersPiece(piece))
+            return result;
+        for (const CheckersMove& move : GenerateAllCheckersMoves(piece.color, board_))
+        {
+            if (move.from() == from)
+                result.push_back(move);
+        }
+        return result;
+    }
+
+    const CheckersMove* FindSelectedCheckersMove(Square destination) const
+    {
+        if (!destination.valid())
+            return nullptr;
+
+        // Clicking the final landing is unambiguous and always takes priority.
+        for (const CheckersMove& move : selectedCheckersMoves_)
+        {
+            if (move.to() == destination)
+                return &move;
+        }
+
+        // A multi-jump exposes every landing square. Clicking an intermediate
+        // marker starts the complete legal chain containing that landing. When
+        // two continuations share the same early landing, prefer the shortest
+        // complete chain and then stable PDN order; branch-specific later markers
+        // still select their exact continuation.
+        const CheckersMove* best = nullptr;
+        size_t bestPathLength = std::numeric_limits<size_t>::max();
+        std::string bestPdn;
+        for (const CheckersMove& move : selectedCheckersMoves_)
+        {
+            if (move.path.size() < 3)
+                continue;
+            const auto begin = move.path.begin() + 1;
+            if (std::find(begin, move.path.end(), destination) == move.path.end())
+                continue;
+
+            const std::string pdn = CheckersMoveToPdn(move);
+            if (!best || move.path.size() < bestPathLength ||
+                (move.path.size() == bestPathLength && pdn < bestPdn))
+            {
+                best = &move;
+                bestPathLength = move.path.size();
+                bestPdn = pdn;
+            }
+        }
+        return best;
+    }
+
+    bool BuildCustomCheckersJumpFromEndpoints(Square from, Square to, CheckersMove& out) const
+    {
+        out = CheckersMove{};
+        if (!from.valid() || !to.valid() || !IsCheckersPlayableSquare(to))
+            return false;
+
+        const Piece moving = board_[from.row][from.col];
+        if (!IsCheckersPiece(moving) || moving.color == PieceColor::None)
+            return false;
+
+        const int dr = to.row - from.row;
+        const int dc = to.col - from.col;
+        if (std::abs(dr) != 2 || std::abs(dc) != 2)
+            return false;
+
+        const Square jumped{ (from.row + to.row) / 2, (from.col + to.col) / 2 };
+        const Piece victim = board_[jumped.row][jumped.col];
+        if (!IsCheckersPiece(victim) || victim.color == moving.color)
+            return false;
+
+        out.path = { from, to };
+        out.captured = { jumped };
+        out.capture = true;
+        out.promotes = moving.type == PieceType::Pawn &&
+            ((moving.color == PieceColor::White && to.row == 0) ||
+                (moving.color == PieceColor::Black && to.row == 7));
+        return true;
+    }
+
+    bool ApplyCustomCheckersMove(const CheckersMove& move)
+    {
+        if (appMode_ != AppMode::CustomPlay || !move.valid())
+            return false;
+        const CheckersMove copy = move;
+        BeginCustomBoardMutation();
+        MakeCheckersMove(copy);
+        return true;
+    }
+
+    const CheckersMove* FindLegalCheckersMoveByPath(const std::vector<Square>& path) const
+    {
+        if (path.size() < 2)
+            return nullptr;
+        const std::vector<CheckersMove> legal = GenerateAllCheckersMoves(currentTurn_, board_);
+        for (const CheckersMove& move : legal)
+        {
+            if (move.path == path)
+            {
+                checkersMoveScratch_ = move;
+                return &checkersMoveScratch_;
+            }
+        }
+        return nullptr;
+    }
+
+    static void ApplyCheckersMoveToBoard(Board& state, const CheckersMove& move)
+    {
+        if (!move.valid())
+            return;
+        Piece moving = state[move.from().row][move.from().col];
+        state[move.from().row][move.from().col] = Piece{};
+        for (Square captured : move.captured)
+        {
+            if (captured.valid())
+                state[captured.row][captured.col] = Piece{};
+        }
+        if (move.promotes)
+            moving.type = PieceType::King;
+        state[move.to().row][move.to().col] = moving;
+    }
+
+    std::string BuildCheckersPdnFen(const Board& state, PieceColor turn) const
+    {
+        std::ostringstream out;
+        out << (turn == PieceColor::Black ? 'B' : 'W') << ":W";
+        bool first = true;
+        for (int number = 1; number <= 32; ++number)
+        {
+            const Square square = CheckersSquareFromNumber(number);
+            const Piece piece = state[square.row][square.col];
+            if (piece.color != PieceColor::White || !IsCheckersPiece(piece))
+                continue;
+            if (!first) out << ',';
+            if (piece.type == PieceType::King) out << 'K';
+            out << number;
+            first = false;
+        }
+        out << ":B";
+        first = true;
+        for (int number = 1; number <= 32; ++number)
+        {
+            const Square square = CheckersSquareFromNumber(number);
+            const Piece piece = state[square.row][square.col];
+            if (piece.color != PieceColor::Black || !IsCheckersPiece(piece))
+                continue;
+            if (!first) out << ',';
+            if (piece.type == PieceType::King) out << 'K';
+            out << number;
+            first = false;
+        }
+        return out.str();
+    }
+
+    static bool ParseCheckersPdnFen(const std::string& text, Board& outBoard, PieceColor& outTurn)
+    {
+        outBoard = Board{};
+        outTurn = PieceColor::Black;
+
+        const std::string fen = TrimAscii(text);
+        if (fen.size() < 2 || fen[1] != ':')
+            return false;
+
+        const char turn = static_cast<char>(std::toupper(static_cast<unsigned char>(fen[0])));
+        if (turn != 'W' && turn != 'B')
+            return false;
+        outTurn = turn == 'B' ? PieceColor::Black : PieceColor::White;
+
+        bool sawWhite = false;
+        bool sawBlack = false;
+        size_t start = 2;
+        while (start <= fen.size())
+        {
+            const size_t end = fen.find(':', start);
+            std::string field = TrimAscii(fen.substr(start,
+                end == std::string::npos ? std::string::npos : end - start));
+            if (!field.empty())
+            {
+                const char sideToken = static_cast<char>(std::toupper(static_cast<unsigned char>(field[0])));
+                if (sideToken != 'W' && sideToken != 'B')
+                    return false;
+                const PieceColor color = sideToken == 'W' ? PieceColor::White : PieceColor::Black;
+                if (color == PieceColor::White)
+                    sawWhite = true;
+                else
+                    sawBlack = true;
+
+                std::string pieces = field.substr(1);
+                size_t pieceStart = 0;
+                while (pieceStart <= pieces.size())
+                {
+                    const size_t pieceEnd = pieces.find(',', pieceStart);
+                    std::string token = TrimAscii(pieces.substr(pieceStart,
+                        pieceEnd == std::string::npos ? std::string::npos : pieceEnd - pieceStart));
+                    if (!token.empty())
+                    {
+                        bool king = false;
+                        if (token[0] == 'K' || token[0] == 'k')
+                        {
+                            king = true;
+                            token.erase(token.begin());
+                            token = TrimAscii(token);
+                        }
+                        if (token.empty())
+                            return false;
+
+                        char* numericEnd = nullptr;
+                        const long number = std::strtol(token.c_str(), &numericEnd, 10);
+                        if (!numericEnd || numericEnd == token.c_str() || *numericEnd != '\0' ||
+                            number < 1 || number > 32)
+                        {
+                            return false;
+                        }
+
+                        const Square square = CheckersSquareFromNumber(static_cast<int>(number));
+                        if (!square.valid() || outBoard[square.row][square.col].type != PieceType::None)
+                            return false;
+                        outBoard[square.row][square.col] = Piece{
+                            king ? PieceType::King : PieceType::Pawn,
+                            color
+                        };
+                    }
+
+                    if (pieceEnd == std::string::npos)
+                        break;
+                    pieceStart = pieceEnd + 1;
+                }
+            }
+
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+
+        return sawWhite && sawBlack;
+    }
+
+    void StartLivePieceAnimation(
+        const Board& finalBoard,
+        Piece piece,
+        const std::vector<Square>& path,
+        const Board* animationBaseOverride = nullptr)
+    {
+        if (!pieceAnimationsEnabled_ || path.size() < 2 || IsViewingHistory())
+            return;
+        const Square destination = path.back();
+        if (animationBaseOverride)
+        {
+            // Checkers keeps jumped pieces on the board until the complete
+            // multi-capture sequence finishes. Animate over the before-board
+            // with only the moving source removed, then reveal the final board.
+            livePieceAnimationBaseBoard_ = *animationBaseOverride;
+            const Square source = path.front();
+            if (source.valid())
+                livePieceAnimationBaseBoard_[source.row][source.col] = Piece{};
+        }
+        else
+        {
+            livePieceAnimationBaseBoard_ = finalBoard;
+            if (destination.valid())
+                livePieceAnimationBaseBoard_[destination.row][destination.col] = Piece{};
+        }
+        livePieceAnimationPiece_ = piece;
+        livePieceAnimationFrom_ = path.front();
+        livePieceAnimationTo_ = destination;
+        livePieceAnimationPath_ = path;
+        livePieceAnimationStartTick_ = GetTickCount();
+        livePieceAnimationDurationMs_ = static_cast<DWORD>(
+            ClampInt(170 + static_cast<int>(path.size() - 2) * 90, 170, 650));
+        livePieceAnimationActive_ = true;
+    }
+
+    void CancelLivePieceAnimation()
+    {
+        livePieceAnimationActive_ = false;
+        livePieceAnimationPiece_ = Piece{};
+        livePieceAnimationFrom_ = {};
+        livePieceAnimationTo_ = {};
+        livePieceAnimationPath_.clear();
+    }
+
+    FogVisibilityMask BuildFogVisibilityMask(const Board& state, PieceColor perspective) const
+    {
+        FogVisibilityMask visible{};
+        auto mark = [&](int row, int col) {
+            if (InBounds(row, col))
+                visible[static_cast<size_t>(row)][static_cast<size_t>(col)] = true;
+            };
+        auto markRay = [&](int row, int col, int dr, int dc) {
+            row += dr;
+            col += dc;
+            while (InBounds(row, col))
+            {
+                mark(row, col);
+                if (state[row][col].type != PieceType::None)
+                    break;
+                row += dr;
+                col += dc;
+            }
+            };
+
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece piece = state[row][col];
+                if (piece.color != perspective || piece.type == PieceType::None)
+                    continue;
+                mark(row, col);
+                switch (piece.type)
+                {
+                case PieceType::Pawn:
+                {
+                    const int dir = perspective == PieceColor::White ? -1 : 1;
+                    mark(row + dir, col - 1);
+                    mark(row + dir, col + 1);
+                    break;
+                }
+                case PieceType::Knight:
+                {
+                    const int offsets[8][2] = {
+                        {-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}
+                    };
+                    for (const auto& offset : offsets)
+                        mark(row + offset[0], col + offset[1]);
+                    break;
+                }
+                case PieceType::Bishop:
+                    markRay(row, col, -1, -1); markRay(row, col, -1, 1);
+                    markRay(row, col, 1, -1); markRay(row, col, 1, 1);
+                    break;
+                case PieceType::Rook:
+                    markRay(row, col, -1, 0); markRay(row, col, 1, 0);
+                    markRay(row, col, 0, -1); markRay(row, col, 0, 1);
+                    break;
+                case PieceType::Queen:
+                    markRay(row, col, -1, -1); markRay(row, col, -1, 1);
+                    markRay(row, col, 1, -1); markRay(row, col, 1, 1);
+                    markRay(row, col, -1, 0); markRay(row, col, 1, 0);
+                    markRay(row, col, 0, -1); markRay(row, col, 0, 1);
+                    break;
+                case PieceType::King:
+                    for (int dr = -1; dr <= 1; ++dr)
+                        for (int dc = -1; dc <= 1; ++dc)
+                            if (dr != 0 || dc != 0)
+                                mark(row + dr, col + dc);
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+        return visible;
+    }
+
+    Board FogMaskedBoard(const Board& state, PieceColor perspective) const
+    {
+        Board masked = state;
+        const FogVisibilityMask visible = BuildFogVisibilityMask(state, perspective);
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                if (masked[row][col].color == Opponent(perspective) &&
+                    !visible[static_cast<size_t>(row)][static_cast<size_t>(col)])
+                    masked[row][col] = Piece{};
+            }
+        }
+        return masked;
+    }
+
+    std::string MaskChessFenForFog(const std::string& fen, PieceColor perspective) const
+    {
+        Board parsed{};
+        PieceColor turn = PieceColor::White;
+        Square ep{};
+        if (!ChesskitParseFenBoard(fen, parsed, turn, ep))
+            return fen;
+
+        std::istringstream input(fen);
+        std::string placement, side, castling, epText;
+        int halfmove = 0;
+        int fullmove = 1;
+        if (!(input >> placement >> side >> castling >> epText >> halfmove >> fullmove))
+            return fen;
+        return BuildFenFromBoardFields(FogMaskedBoard(parsed, perspective), side, castling,
+            epText, halfmove, fullmove);
+    }
+
+    std::string EnginePositionForVariant(const std::string& position, BoardVariant variant, PieceColor perspective) const
+    {
+        if (variant == BoardVariant::FogOfWar)
+            return MaskChessFenForFog(position, perspective);
+        return position;
+    }
+
+    bool CustomMutationCommandsAllowed() const
+    {
+        // The configurator remains visible in every mode and legal move syntax is
+        // accepted there, but unrestricted movement/spawn/delete/turn editing is
+        // deliberately confined to Custom play. This prevents a stale engine
+        // result from being applied to a board that was structurally rewritten.
+        return appMode_ == AppMode::CustomPlay;
+    }
+
+    void BeginCustomBoardMutation()
+    {
+        // Invalidate every result that belongs to the previous board. Analysis
+        // workers are asked to stop; play-engine replies are invalidated by token
+        // and ignored if they arrive later. Engines are not destroyed, so leaving
+        // Custom play does not require a costly engine reload.
+        ++engineSearchToken_;
+        CancelAllAnalysisTokens();
+        engineThinking_ = false;
+        analysisThinking_ = false;
+        pgnMoveAnalysisActive_ = false;
+        pgnMoveAnalysisRestartPending_ = false;
+        analysisRestartPending_ = false;
+        pgnFirstPassActive_ = false;
+        pgnFirstPassDone_ = 0;
+        pgnFirstPassTotal_ = 0;
+        pgnDepthPassActive_ = false;
+        pgnDepthPassDepth_ = 0;
+        pgnDepthPassDone_ = 0;
+        pgnDepthPassTotal_ = 0;
+        pgnAnalysisEngineName_.clear();
+        fixedDepthLastPositionAnalysisKey_.clear();
+
+        evalText_.clear();
+        evalWhiteCp_ = 0;
+        evalHasMate_ = false;
+        evalWhiteMate_ = 0;
+        evalValid_ = false;
+        analysisLineTexts_.clear();
+        analysisLinePvs_.clear();
+        analysisArrowFrom_ = {};
+        analysisArrowTo_ = {};
+        analysisWhiteArrowFrom_ = {};
+        analysisWhiteArrowTo_ = {};
+        analysisBlackArrowFrom_ = {};
+        analysisBlackArrowTo_ = {};
+        ClearLiveMoveBadge();
+        ClearPendingPremove();
+        ClearSelection();
+        CancelLivePieceAnimation();
+        SnapSmoothEvalToCurrentTarget();
+    }
+
+    void RecordCustomBoardAction(
+        const Board& beforeBoard,
+        PieceColor mover,
+        Square from,
+        Square to,
+        const std::string& notation,
+        const std::string& beforePosition,
+        int materialBefore,
+        Piece animatedPiece,
+        const std::vector<Square>& animationPath)
+    {
+        MoveRecord record{};
+        record.boardVariant = boardVariant_;
+        record.san = notation;
+        record.uci = notation;
+        record.mover = mover;
+        record.from = from;
+        record.to = to;
+        record.boardAfter = board_;
+        record.turnAfter = currentTurn_;
+        record.beforeFen = beforePosition;
+        record.afterFen = BuildFen();
+        record.materialBefore = materialBefore;
+        record.materialAfter = MaterialScoreFor(mover);
+        record.hasClockSnapshot = IsClockEnabled();
+        record.whiteClockAfterMs = std::max(0, whiteClockMs_);
+        record.blackClockAfterMs = std::max(0, blackClockMs_);
+        history_.push_back(std::move(record));
+        lastMoveFromSquare_ = from;
+        lastMoveToSquare_ = to;
+        viewedPly_ = -1;
+        viewedBoard_ = board_;
+        RebuildMoveQualityStats();
+        UpdateMoveNavButtons();
+        if (animatedPiece.type != PieceType::None)
+            StartLivePieceAnimation(board_, animatedPiece, animationPath);
+        (void)beforeBoard;
+    }
+
+    bool ApplyArbitraryMove(Square from, Square to, const std::string& notation)
+    {
+        if (!CustomMutationCommandsAllowed() || !from.valid() || !to.valid())
+            return false;
+        const Piece moving = board_[from.row][from.col];
+        if (moving.type == PieceType::None)
+            return false;
+        BeginCustomBoardMutation();
+        const Board beforeBoard = board_;
+        const std::string beforePosition = BuildFen();
+        const PieceColor mover = moving.color;
+        const int materialBefore = MaterialScoreFor(mover);
+        const bool capture = board_[to.row][to.col].type != PieceType::None;
+        board_[from.row][from.col] = Piece{};
+        board_[to.row][to.col] = moving;
+        currentTurn_ = Opponent(mover);
+        enPassantTarget_ = {};
+        castlingRights_ = CastlingRights{};
+        ++halfmoveClock_;
+        if (mover == PieceColor::Black)
+            ++fullmoveNumber_;
+        gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        gameResultText_.clear();
+        RecordCustomBoardAction(beforeBoard, mover, from, to, notation,
+            beforePosition, materialBefore, moving, { from, to });
+        PlayMoveSound(capture);
+        return true;
+    }
+
+    bool ApplySpawnOrDelete(Piece piece, Square target, bool remove, const std::string& notation)
+    {
+        if (!CustomMutationCommandsAllowed() || !target.valid())
+            return false;
+        BeginCustomBoardMutation();
+        const Board beforeBoard = board_;
+        const std::string beforePosition = BuildFen();
+        const Piece old = board_[target.row][target.col];
+        const PieceColor mover = remove
+            ? (old.color == PieceColor::None ? currentTurn_ : old.color)
+            : piece.color;
+        const int materialBefore = MaterialScoreFor(mover);
+        board_[target.row][target.col] = remove ? Piece{} : piece;
+        currentTurn_ = Opponent(mover == PieceColor::None ? PieceColor::White : mover);
+        gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        gameResultText_.clear();
+        RecordCustomBoardAction(beforeBoard, mover, {}, target, notation,
+            beforePosition, materialBefore, piece, {});
+        PlayMoveSound(old.type != PieceType::None);
+        return true;
+    }
+
+    void MakeCheckersMove(const CheckersMove& move, bool recordHistory = true, bool playFeedback = true)
+    {
+        if (!move.valid())
+            return;
+        const Piece movingBefore = board_[move.from().row][move.from().col];
+        const PieceColor mover = movingBefore.color;
+        const Board beforeBoard = board_;
+        std::string beforePosition;
+        int materialBefore = 0;
+        if (recordHistory)
+        {
+            StartGameClockIfNeeded();
+            UpdateGameClockFromTick();
+            beforePosition = BuildFen();
+            materialBefore = MaterialScoreFor(mover);
+        }
+
+        ApplyCheckersMoveToBoard(board_, move);
+        if (mover == PieceColor::White)
+            ++fullmoveNumber_;
+        currentTurn_ = Opponent(mover);
+        halfmoveClock_ = move.capture ? 0 : halfmoveClock_ + 1;
+        enPassantTarget_ = {};
+        castlingRights_ = CastlingRights{};
+
+        if (recordHistory)
+        {
+            MoveRecord record{};
+            record.boardVariant = BoardVariant::Checkers;
+            record.san = CheckersMoveToPdn(move);
+            record.uci = record.san;
+            record.mover = mover;
+            record.from = move.from();
+            record.to = move.to();
+            record.boardAfter = board_;
+            record.turnAfter = currentTurn_;
+            record.beforeFen = beforePosition;
+            record.afterFen = BuildFen();
+            record.materialBefore = materialBefore;
+            record.materialAfter = MaterialScoreFor(mover);
+            record.hasClockSnapshot = IsClockEnabled();
+            record.whiteClockAfterMs = std::max(0, whiteClockMs_);
+            record.blackClockAfterMs = std::max(0, blackClockMs_);
+            history_.push_back(std::move(record));
+            lastMoveFromSquare_ = move.from();
+            lastMoveToSquare_ = move.to();
+            viewedPly_ = -1;
+            viewedBoard_ = board_;
+            RebuildMoveQualityStats();
+            UpdateMoveNavButtons();
+            StartGameClockIfNeeded();
+            CheckEnabledDrawRulesAfterMove();
+        }
+
+        if (playFeedback)
+        {
+            StartLivePieceAnimation(board_, movingBefore, move.path, &beforeBoard);
+            PlayMoveSound(move.capture);
+        }
+    }
+
+    bool ApplyTypedBoardCommand(const std::wstring& rawCommand)
+    {
+        const std::wstring command = TrimWideText(rawCommand);
+        const std::wstring lower = LowerWideText(command);
+        if (command.empty())
+            return false;
+
+        if (lower == L"turn white" || lower == L"white to move")
+        {
+            if (!CustomMutationCommandsAllowed())
+                return false;
+            BeginCustomBoardMutation();
+            currentTurn_ = PieceColor::White;
+            viewedPly_ = -1;
+            viewedBoard_ = board_;
+            gameOver_ = false;
+            gameEndedOnTime_ = false;
+            gameWinner_ = PieceColor::None;
+            gameResultText_.clear();
+            return true;
+        }
+        if (lower == L"turn black" || lower == L"black to move")
+        {
+            if (!CustomMutationCommandsAllowed())
+                return false;
+            BeginCustomBoardMutation();
+            currentTurn_ = PieceColor::Black;
+            viewedPly_ = -1;
+            viewedBoard_ = board_;
+            gameOver_ = false;
+            gameEndedOnTime_ = false;
+            gameWinner_ = PieceColor::None;
+            gameResultText_.clear();
+            return true;
+        }
+        if (lower == L"standard")
+        {
+            SetBoardVariant(BoardVariant::Standard, true);
+            return true;
+        }
+        if (lower == L"reset")
+        {
+            SetBoardVariant(boardVariant_, true);
+            return true;
+        }
+        if (lower == L"clear" || lower == L"clear board")
+        {
+            if (!CustomMutationCommandsAllowed())
+                return false;
+            BeginCustomBoardMutation();
+            for (auto& row : board_)
+                for (Piece& piece : row)
+                    piece = Piece{};
+            initialBoard_ = board_;
+            history_.clear();
+            currentTurn_ = boardVariant_ == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
+            castlingRights_ = CastlingRights{};
+            enPassantTarget_ = {};
+            halfmoveClock_ = 0;
+            fullmoveNumber_ = 1;
+            viewedPly_ = -1;
+            viewedBoard_ = board_;
+            lastMoveFromSquare_ = {};
+            lastMoveToSquare_ = {};
+            gameOver_ = false;
+            gameEndedOnTime_ = false;
+            gameWinner_ = PieceColor::None;
+            gameResultText_.clear();
+            RebuildMoveQualityStats();
+            UpdateMoveNavButtons();
+            return true;
+        }
+
+        if (lower.rfind(L"clear ", 0) == 0 || lower.rfind(L"empty ", 0) == 0)
+        {
+            if (!CustomMutationCommandsAllowed())
+                return false;
+            const size_t space = command.find(L' ');
+            const std::wstring targetText = TrimWideText(command.substr(space + 1));
+            Square target{};
+            wchar_t* end = nullptr;
+            const long number = wcstol(targetText.c_str(), &end, 10);
+            if (boardVariant_ == BoardVariant::Checkers && end && *end == L'\0' && end != targetText.c_str())
+                target = CheckersSquareFromNumber(static_cast<int>(number));
+            else if (!TryParseBoardCoordinate(targetText, target))
+                return false;
+            return ApplySpawnOrDelete(Piece{}, target, true, WideToUtf8(command));
+        }
+
+        const size_t at = command.find(L'@');
+        if (at != std::wstring::npos && at >= 2)
+        {
+            if (!CustomMutationCommandsAllowed())
+                return false;
+            const std::wstring pieceToken = LowerWideText(TrimWideText(command.substr(0, at)));
+            const std::wstring targetToken = TrimWideText(command.substr(at + 1));
+            if (pieceToken.size() < 2)
+                return false;
+            const PieceColor color = pieceToken[0] == L'w' ? PieceColor::White :
+                (pieceToken[0] == L'b' ? PieceColor::Black : PieceColor::None);
+            if (color == PieceColor::None)
+                return false;
+            PieceType type = PieceType::None;
+            switch (pieceToken[1])
+            {
+            case L'p': case L'm': type = PieceType::Pawn; break;
+            case L'n': type = PieceType::Knight; break;
+            case L'b': type = PieceType::Bishop; break;
+            case L'r': type = PieceType::Rook; break;
+            case L'q': type = PieceType::Queen; break;
+            case L'k': type = PieceType::King; break;
+            default: return false;
+            }
+            if (boardVariant_ == BoardVariant::Checkers && type != PieceType::Pawn && type != PieceType::King)
+                return false;
+            Square target{};
+            wchar_t* end = nullptr;
+            const long number = wcstol(targetToken.c_str(), &end, 10);
+            if (boardVariant_ == BoardVariant::Checkers && end && *end == L'\0' && end != targetToken.c_str())
+                target = CheckersSquareFromNumber(static_cast<int>(number));
+            else if (!TryParseBoardCoordinate(targetToken, target))
+                return false;
+            if (boardVariant_ == BoardVariant::Checkers && !IsCheckersPlayableSquare(target))
+                return false;
+            return ApplySpawnOrDelete(Piece{ type, color }, target, false, WideToUtf8(command));
+        }
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            std::vector<Square> path;
+            bool capture = false;
+            if (!TryParseCheckersPathToken(command, path, capture))
+                return false;
+            if (appMode_ == AppMode::CustomPlay)
+            {
+                if (board_[path.front().row][path.front().col].type == PieceType::None)
+                    return false;
+
+                CheckersMove arbitrary{};
+                if (!capture && path.size() == 2 &&
+                    BuildCustomCheckersJumpFromEndpoints(path.front(), path.back(), arbitrary))
+                {
+                    return ApplyCustomCheckersMove(arbitrary);
+                }
+
+                arbitrary.path = path;
+                arbitrary.capture = capture;
+                if (capture)
+                {
+                    for (size_t i = 1; i < path.size(); ++i)
+                    {
+                        const Square mid{ (path[i - 1].row + path[i].row) / 2,
+                            (path[i - 1].col + path[i].col) / 2 };
+                        if (mid.valid())
+                            arbitrary.captured.push_back(mid);
+                    }
+                }
+                const Piece moving = board_[path.front().row][path.front().col];
+                arbitrary.promotes = moving.type == PieceType::Pawn &&
+                    ((moving.color == PieceColor::White && path.back().row == 0) ||
+                        (moving.color == PieceColor::Black && path.back().row == 7));
+                return ApplyCustomCheckersMove(arbitrary);
+            }
+            if (const CheckersMove* legal = FindLegalCheckersMoveByPath(path))
+            {
+                PrepareBoardConfiguratorMoveOverride();
+                ApplyHumanChosenCheckersMove(*legal);
+                return true;
+            }
+            return false;
+        }
+
+        std::wstring compact;
+        for (wchar_t ch : command)
+            if (!iswspace(ch) && ch != L'-') compact.push_back(ch);
+        if (compact.size() >= 4)
+        {
+            Square from{}, to{};
+            if (TryParseBoardCoordinate(compact.substr(0, 2), from) &&
+                TryParseBoardCoordinate(compact.substr(2, 2), to))
+            {
+                if (appMode_ == AppMode::CustomPlay)
+                    return ApplyArbitraryMove(from, to, WideToUtf8(command));
+
+                const std::vector<Move> legalMoves = GenerateLegalMovesFrom(from);
+                PieceType requestedPromotion = PieceType::None;
+                if (compact.size() >= 5)
+                    requestedPromotion = PromotionFromUciChar(static_cast<char>(towlower(compact[4])));
+                for (const Move& move : legalMoves)
+                {
+                    if (move.to != to)
+                        continue;
+                    if (move.promotion != PieceType::None && requestedPromotion != PieceType::None &&
+                        move.promotion != requestedPromotion)
+                        continue;
+                    if (move.promotion != PieceType::None && requestedPromotion == PieceType::None &&
+                        move.promotion != PieceType::Queen)
+                        continue;
+                    PrepareBoardConfiguratorMoveOverride();
+                    ApplyHumanChosenMove(move);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    double CurrentRawEvalTargetCp() const
+    {
+        if (!evalValid_)
+            return 0.0;
+        if (evalHasMate_)
+            return static_cast<double>(MateScoreCpForDisplay(true, evalWhiteMate_, evalWhiteCp_, 6000));
+        return static_cast<double>(ClampInt(evalWhiteCp_, -6000, 6000));
+    }
+
+    void SnapSmoothEvalToCurrentTarget()
+    {
+        smoothEvalTargetCp_ = CurrentRawEvalTargetCp();
+        if (!smoothEvalEnabled_)
+        {
+            smoothEvalDisplayedCp_ = smoothEvalTargetCp_;
+            smoothEvalAnimating_ = false;
+        }
+        else if (std::abs(smoothEvalDisplayedCp_ - smoothEvalTargetCp_) > 0.5)
+        {
+            smoothEvalAnimating_ = true;
+            smoothEvalLastTick_ = GetTickCount();
+        }
+    }
+
+    void UpdateLiveAnimations()
+    {
+        const DWORD now = GetTickCount();
+        if (livePieceAnimationActive_ &&
+            now - livePieceAnimationStartTick_ >= livePieceAnimationDurationMs_)
+        {
+            CancelLivePieceAnimation();
+        }
+
+        const double newTarget = CurrentRawEvalTargetCp();
+        if (std::abs(newTarget - smoothEvalTargetCp_) > 0.5)
+        {
+            smoothEvalTargetCp_ = newTarget;
+            if (smoothEvalEnabled_)
+            {
+                smoothEvalAnimating_ = true;
+                smoothEvalLastTick_ = now;
+            }
+            else
+            {
+                smoothEvalDisplayedCp_ = smoothEvalTargetCp_;
+                smoothEvalAnimating_ = false;
+            }
+        }
+
+        if (smoothEvalAnimating_)
+        {
+            const DWORD elapsed = smoothEvalLastTick_ == 0 ? 16 : std::max<DWORD>(1, now - smoothEvalLastTick_);
+            smoothEvalLastTick_ = now;
+            const double blend = 1.0 - std::exp(-static_cast<double>(elapsed) / 120.0);
+            smoothEvalDisplayedCp_ += (smoothEvalTargetCp_ - smoothEvalDisplayedCp_) * blend;
+            if (std::abs(smoothEvalDisplayedCp_ - smoothEvalTargetCp_) < 0.75)
+            {
+                smoothEvalDisplayedCp_ = smoothEvalTargetCp_;
+                smoothEvalAnimating_ = false;
+            }
+        }
+    }
+
+    void ApplyBoardConfiguratorMoveText()
+    {
+        wchar_t buffer[256]{};
+        if (boardConfigMoveEdit_)
+            GetWindowTextW(boardConfigMoveEdit_, buffer, static_cast<int>(_countof(buffer)));
+        const std::wstring command = buffer;
+        if (command.empty())
+        {
+            engineStatusText_ = L"Board Configurator: enter a move or spawn command.";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (!ApplyBoardConfiguratorCommand(command))
+        {
+            PlayInvalidSound();
+            const std::wstring lower = LowerWideText(TrimWideText(command));
+            const bool structural = lower == L"turn white" || lower == L"white to move" ||
+                lower == L"turn black" || lower == L"black to move" ||
+                lower == L"clear" || lower == L"clear board" ||
+                lower.rfind(L"clear ", 0) == 0 || lower.rfind(L"empty ", 0) == 0 ||
+                command.find(L'@') != std::wstring::npos;
+            engineStatusText_ = structural && !CustomMutationCommandsAllowed()
+                ? L"Board Configurator: unrestricted turn/spawn/delete commands require Custom play."
+                : L"Board Configurator could not apply: " + command;
+        }
+        else if (boardConfigMoveEdit_)
+        {
+            SetWindowTextW(boardConfigMoveEdit_, L"");
+        }
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    bool ApplyBoardConfiguratorCommand(const std::wstring& command)
+    {
+        return ApplyTypedBoardCommand(command);
+    }
+
+    void SetBoardVariant(BoardVariant variant, bool resetPosition)
+    {
+        if (appMode_ == AppMode::RemotePlay && variant != BoardVariant::Standard)
+        {
+            variant = BoardVariant::Standard;
+            engineStatusText_ = L"Remote Play supports Standard boards only.";
+        }
+
+        if (boardVariant_ == variant && !resetPosition)
+            return;
+
+        ++engineSearchToken_;
+        ++positionAnalysisToken_;
+        ++moveAnalysisToken_;
+        ++pgnMoveAnalysisToken_;
+        ++variationAnalysisToken_;
+        engineThinking_ = false;
+        analysisThinking_ = false;
+        pgnMoveAnalysisActive_ = false;
+        pgnMoveAnalysisRestartPending_ = false;
+        analysisRestartPending_ = false;
+        StopActiveAnalysisSearches();
+        CancelLivePieceAnimation();
+
+        boardVariant_ = variant;
+        SendMessageW(boardVariantStandardRadio_, BM_SETCHECK,
+            variant == BoardVariant::Standard ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(boardVariantFogRadio_, BM_SETCHECK,
+            variant == BoardVariant::FogOfWar ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK,
+            variant == BoardVariant::Checkers ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        if (resetPosition)
+            ResetBoard();
+        UpdateControlEnabledState();
+
+        if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
+        {
+            evalValid_ = false;
+            analysisLineTexts_.clear();
+            analysisLinePvs_.clear();
+            analysisArrowFrom_ = {};
+            analysisArrowTo_ = {};
+            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
+                ? L"Checkers selected. Choose a 4checkers engine to play or evaluate this board."
+                : L"Chess/Fog selected. Choose a chess engine; 4checkers engines are blocked here.";
+        }
+        else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+        {
+            StartPositionAnalysis(BuildFen());
+        }
+
+        // Playing and analysing are separate responsibilities. A mismatched
+        // optional analysis selector must never suppress the primary 4checkers
+        // engine's Black opening move when the human selected White.
+        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+            ScheduleMaybeStartEngineMove();
+
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+
     void ResetBoard()
     {
         ClearBoardEditCopyMode(false);
@@ -12886,35 +14845,51 @@ private:
             for (auto& piece : row)
                 piece = Piece{};
 
-        board_[0][0] = { PieceType::Rook, PieceColor::Black };
-        board_[0][1] = { PieceType::Knight, PieceColor::Black };
-        board_[0][2] = { PieceType::Bishop, PieceColor::Black };
-        board_[0][3] = { PieceType::Queen, PieceColor::Black };
-        board_[0][4] = { PieceType::King, PieceColor::Black };
-        board_[0][5] = { PieceType::Bishop, PieceColor::Black };
-        board_[0][6] = { PieceType::Knight, PieceColor::Black };
-        board_[0][7] = { PieceType::Rook, PieceColor::Black };
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            for (int number = 1; number <= 12; ++number)
+            {
+                const Square square = CheckersSquareFromNumber(number);
+                board_[square.row][square.col] = { PieceType::Pawn, PieceColor::Black };
+            }
+            for (int number = 21; number <= 32; ++number)
+            {
+                const Square square = CheckersSquareFromNumber(number);
+                board_[square.row][square.col] = { PieceType::Pawn, PieceColor::White };
+            }
+        }
+        else
+        {
+            board_[0][0] = { PieceType::Rook, PieceColor::Black };
+            board_[0][1] = { PieceType::Knight, PieceColor::Black };
+            board_[0][2] = { PieceType::Bishop, PieceColor::Black };
+            board_[0][3] = { PieceType::Queen, PieceColor::Black };
+            board_[0][4] = { PieceType::King, PieceColor::Black };
+            board_[0][5] = { PieceType::Bishop, PieceColor::Black };
+            board_[0][6] = { PieceType::Knight, PieceColor::Black };
+            board_[0][7] = { PieceType::Rook, PieceColor::Black };
 
-        for (int col = 0; col < 8; ++col)
-            board_[1][col] = { PieceType::Pawn, PieceColor::Black };
+            for (int col = 0; col < 8; ++col)
+                board_[1][col] = { PieceType::Pawn, PieceColor::Black };
 
-        board_[7][0] = { PieceType::Rook, PieceColor::White };
-        board_[7][1] = { PieceType::Knight, PieceColor::White };
-        board_[7][2] = { PieceType::Bishop, PieceColor::White };
-        board_[7][3] = { PieceType::Queen, PieceColor::White };
-        board_[7][4] = { PieceType::King, PieceColor::White };
-        board_[7][5] = { PieceType::Bishop, PieceColor::White };
-        board_[7][6] = { PieceType::Knight, PieceColor::White };
-        board_[7][7] = { PieceType::Rook, PieceColor::White };
+            board_[7][0] = { PieceType::Rook, PieceColor::White };
+            board_[7][1] = { PieceType::Knight, PieceColor::White };
+            board_[7][2] = { PieceType::Bishop, PieceColor::White };
+            board_[7][3] = { PieceType::Queen, PieceColor::White };
+            board_[7][4] = { PieceType::King, PieceColor::White };
+            board_[7][5] = { PieceType::Bishop, PieceColor::White };
+            board_[7][6] = { PieceType::Knight, PieceColor::White };
+            board_[7][7] = { PieceType::Rook, PieceColor::White };
 
-        for (int col = 0; col < 8; ++col)
-            board_[6][col] = { PieceType::Pawn, PieceColor::White };
+            for (int col = 0; col < 8; ++col)
+                board_[6][col] = { PieceType::Pawn, PieceColor::White };
+        }
 
         initialBoard_ = board_;
         viewedBoard_ = board_;
         viewedPly_ = -1;
 
-        currentTurn_ = PieceColor::White;
+        currentTurn_ = boardVariant_ == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
         initialBoard_ = board_;
         viewedBoard_ = board_;
         viewedPly_ = -1;
@@ -12965,6 +14940,9 @@ private:
         ClearMoveQualityStats();
         ResetGameClockFromInput(false);
         ClearSelection();
+        selectedCheckersMoves_.clear();
+        CancelLivePieceAnimation();
+        SnapSmoothEvalToCurrentTarget();
         hover_ = {};
         UpdateMoveNavButtons();
     }
@@ -13071,6 +15049,7 @@ private:
             if (inCheck)
                 suffix = HasAnyLegalMoves(currentTurn_) ? "+" : "#";
             MoveRecord record{};
+            record.boardVariant = boardVariant_;
             record.san = sanPrefix + suffix;
             record.uci = uci;
             record.mover = mover;
@@ -13101,6 +15080,7 @@ private:
             UpdateMoveNavButtons();
             StartGameClockIfNeeded();
             CheckEnabledDrawRulesAfterMove();
+            StartLivePieceAnimation(board_, moving, { move.from, move.to });
         }
     }
 
@@ -13195,6 +15175,59 @@ private:
         {
             gameOver_ = true;
             statusText_ = gameResultText_.empty() ? L"Game ended on time" : gameResultText_;
+            return;
+        }
+
+        if (appMode_ == AppMode::CustomPlay)
+        {
+            gameOver_ = false;
+            statusText_ = L"Custom play | ";
+            statusText_ += currentTurn_ == PieceColor::White ? L"White to move" : L"Black to move";
+            statusText_ += boardVariant_ == BoardVariant::Checkers ? L" | PDN checkers" :
+                (boardVariant_ == BoardVariant::FogOfWar ? L" | Fog of war" : L" | Standard board");
+            return;
+        }
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            if (!DrawsEnabled())
+                ClearOptionalDrawState();
+            else if (RepetitionDrawModeApplies() && !drawByRepetition_)
+                CheckEnabledDrawRulesAfterMove();
+
+            if (drawByRepetition_)
+            {
+                gameOver_ = true;
+                gameWinner_ = PieceColor::None;
+                gameResultText_ = L"Draw by threefold repetition";
+                statusText_ = gameResultText_;
+                return;
+            }
+
+            const bool hasMoves = !GenerateAllCheckersMoves(currentTurn_, board_).empty();
+            if (!hasMoves)
+            {
+                gameOver_ = true;
+                gameWinner_ = Opponent(currentTurn_);
+                gameResultText_ = gameWinner_ == PieceColor::White
+                    ? L"White won at checkers"
+                    : L"Black won at checkers";
+                statusText_ = gameResultText_;
+                return;
+            }
+
+            gameOver_ = false;
+            gameWinner_ = PieceColor::None;
+            gameResultText_.clear();
+            if (engineThinking_)
+            {
+                const int slot = appMode_ == AppMode::EngineVsEngine ? EngineSlotForSide(currentTurn_) : 1;
+                statusText_ = L"4checkers engine thinking as ";
+                statusText_ += currentTurn_ == PieceColor::White ? L"White" : L"Black";
+                statusText_ += L" (" + SelectedEngineDisplayName(slot) + L")...";
+                return;
+            }
+            statusText_ = currentTurn_ == PieceColor::White ? L"White to move | Checkers" : L"Black to move | Checkers";
             return;
         }
 
@@ -13702,10 +15735,13 @@ private:
             {
                 if (piece.type == PieceType::None)
                     continue;
+                const int value = boardVariant_ == BoardVariant::Checkers
+                    ? CheckersMaterialValue(piece.type)
+                    : PieceValue(piece.type);
                 if (piece.color == color)
-                    mine += PieceValue(piece.type);
+                    mine += value;
                 else
-                    theirs += PieceValue(piece.type);
+                    theirs += value;
             }
         }
         return mine - theirs;
@@ -13904,6 +15940,9 @@ private:
 
     std::string BuildFen() const
     {
+        if (boardVariant_ == BoardVariant::Checkers)
+            return BuildCheckersPdnFen(board_, currentTurn_);
+
         std::ostringstream fen;
 
         for (int row = 0; row < 8; ++row)
@@ -13952,6 +15991,9 @@ private:
 
     static std::string RepetitionKeyFromFen(const std::string& fen)
     {
+        if (fen.size() >= 3 && (fen[0] == 'W' || fen[0] == 'B') && fen[1] == ':')
+            return fen;
+
         std::istringstream input(fen);
         std::string placement;
         std::string side;
@@ -16148,6 +18190,46 @@ private:
         return result;
     }
 
+    static MoveQualityResult EvaluateVariantMoveQualitySimple(
+        const StockfishAnalysisResult& before,
+        const StockfishAnalysisResult& playedResult,
+        PieceColor mover,
+        const std::string& playedMove,
+        BoardVariant variant)
+    {
+        MoveQualityResult quality{};
+        if (!before.ok || !playedResult.ok)
+        {
+            quality.kind = MoveQualityKind::AnalysisUnavailable;
+            return quality;
+        }
+
+        std::string topMove = before.bestMove;
+        if (!before.lines.empty() && !before.lines.front().pv.empty())
+        {
+            const std::string pvFirst = FirstMoveFromPv(before.lines.front().pv);
+            if (!pvFirst.empty())
+                topMove = pvFirst;
+        }
+        quality.engineTopMove = !topMove.empty() &&
+            VariantMoveTextEqual(topMove, playedMove, variant);
+
+        int bestWhiteScore = before.ScoreForComparisons();
+        if (!before.lines.empty())
+        {
+            const StockfishAnalysisLine& line = before.lines.front();
+            if (!line.pv.empty())
+                bestWhiteScore = ScoreForComparison(line.hasMate, line.whiteMate, line.whiteScoreCp);
+        }
+        const int playedWhiteScore = playedResult.ScoreForComparisons();
+        const int bestMoverScore = mover == PieceColor::White ? bestWhiteScore : -bestWhiteScore;
+        const int playedMoverScore = mover == PieceColor::White ? playedWhiteScore : -playedWhiteScore;
+        quality.lossCp = quality.engineTopMove ? 0 : std::max(0, bestMoverScore - playedMoverScore);
+        quality.winPercentageLoss = ChesskitApproxWinPercentageLossFromCpLoss(quality.lossCp);
+        quality.kind = MoveQualityKindFromLoss(quality.lossCp, quality.engineTopMove);
+        return quality;
+    }
+
     static bool IsPotentialBrilliantCandidateFromBoardOnly(const std::string& beforeFen, const std::string& afterFen, const std::string& playedUci, PieceColor mover)
     {
         return ChesskitSacrificeBaitCandidate(beforeFen, afterFen, playedUci, mover);
@@ -16248,6 +18330,10 @@ private:
 
     static char FenSideToMove(const std::string& fen)
     {
+        // Checkers engines receive PDN-FEN (for example B:W21,22:B1,2).
+        // Preserve the same side-to-move convention used by chess FEN.
+        if (fen.size() >= 2 && (fen[0] == 'W' || fen[0] == 'B') && fen[1] == ':')
+            return fen[0] == 'B' ? 'b' : 'w';
         const size_t firstSpace = fen.find(' ');
         if (firstSpace == std::string::npos || firstSpace + 1 >= fen.size())
             return 'w';
@@ -17876,10 +19962,25 @@ private:
 
     void StartPositionAnalysis(const std::string& fen)
     {
-        if (appMode_ == AppMode::NoOperation)
+        if (appMode_ == AppMode::NoOperation || appMode_ == AppMode::CustomPlay)
             return;
+        if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
+        {
+            analysisThinking_ = false;
+            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
+                ? L"Checkers analysis requires an engine whose display name contains 4checkers."
+                : L"This board requires a chess engine; 4checkers engines are reserved for Checkers mode.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
         if (!AnalysisEngineReady() || closing_.load())
             return;
+
+        const BoardVariant variantAtStart = boardVariant_;
+        const PieceColor perspectiveAtStart = playerColor_;
+        const std::string engineFen = EnginePositionForVariant(fen, variantAtStart, perspectiveAtStart);
+        const std::wstring analysisEngineName = SelectedAnalysisEngineDisplayName();
 
         if (analysisJobCount_.load(std::memory_order_relaxed) > 0 && !analysisRestartPending_)
         {
@@ -17913,7 +20014,7 @@ private:
         const bool fixedDepth = IsFixedDepthAnalysisEnabled();
         if (fixedDepth)
         {
-            const std::string fixedKey = fen + "|depth=" + std::to_string(PositiveSearchDepth(baseSettings.depth)) +
+            const std::string fixedKey = engineFen + "|depth=" + std::to_string(PositiveSearchDepth(baseSettings.depth)) +
                 "|mpv=" + std::to_string(multiPv) +
                 "|slot=" + std::to_string(UseSecondaryForAnalysisSelection() ? 2 : 1);
             if (fixedDepthLastPositionAnalysisKey_ == fixedKey)
@@ -17923,9 +20024,9 @@ private:
         const unsigned int token = ++positionAnalysisToken_;
         analysisThinking_ = true;
 
-        std::thread([this, fen, baseSettings, multiPv, token, analysisEngine, analyzeModeAtStart, fixedDepth]() {
+        std::thread([this, engineFen, baseSettings, multiPv, token, analysisEngine, analyzeModeAtStart, fixedDepth, variantAtStart, analysisEngineName]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
-            const char sideToMove = FenSideToMove(fen);
+            const char sideToMove = FenSideToMove(engineFen);
             const bool progressive = !fixedDepth &&
                 analyzeModeAtStart &&
                 baseSettings.maximumStrength &&
@@ -17965,25 +20066,17 @@ private:
                     reply->elapsedMs = result.elapsedMs + whiteResult.elapsedMs + blackResult.elapsedMs;
                     reply->evalText = FormatEvalText(result);
                     reply->bestMoveUci = result.bestMove;
+                    reply->analysisEngineName = analysisEngineName;
 
                     if (!result.bestMove.empty())
-                    {
-                        reply->arrowFrom = UciToSquare(result.bestMove, 0);
-                        reply->arrowTo = UciToSquare(result.bestMove, 2);
-                    }
+                        TryVariantMoveEndpoints(result.bestMove, variantAtStart, reply->arrowFrom, reply->arrowTo);
 
                     if (analyzeModeAtStart)
                     {
                         if (!whiteResult.bestMove.empty())
-                        {
-                            reply->whiteArrowFrom = UciToSquare(whiteResult.bestMove, 0);
-                            reply->whiteArrowTo = UciToSquare(whiteResult.bestMove, 2);
-                        }
+                            TryVariantMoveEndpoints(whiteResult.bestMove, variantAtStart, reply->whiteArrowFrom, reply->whiteArrowTo);
                         if (!blackResult.bestMove.empty())
-                        {
-                            reply->blackArrowFrom = UciToSquare(blackResult.bestMove, 0);
-                            reply->blackArrowTo = UciToSquare(blackResult.bestMove, 2);
-                        }
+                            TryVariantMoveEndpoints(blackResult.bestMove, variantAtStart, reply->blackArrowFrom, reply->blackArrowTo);
                     }
 
                     FillTopLineReplyFields(reply, result, multiPv);
@@ -18007,7 +20100,7 @@ private:
                 EngineSettings settingsForDepth = baseSettings;
                 settingsForDepth.depth = depth;
 
-                StockfishAnalysisResult result = AnalyzePositionWithPolicy(analysisEngine, fen, settingsForDepth, multiPv, fixedDepth);
+                StockfishAnalysisResult result = AnalyzePositionWithPolicy(analysisEngine, engineFen, settingsForDepth, multiPv, fixedDepth);
                 if (closing_.load() || token != positionAnalysisToken_.load())
                     break;
 
@@ -18037,9 +20130,18 @@ private:
 
     void StartMoveAnalysis(const std::string& beforeFen, const std::string& afterFen, PieceColor mover, const std::string& playedUci, int materialBefore, int materialAfter, int historyIndex, bool batchMode = false)
     {
+        if (appMode_ == AppMode::CustomPlay || appMode_ == AppMode::NoOperation)
+            return;
+        if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
+            return;
         if (!AnalysisEngineReady() || closing_.load())
             return;
 
+        const BoardVariant variantAtStart = boardVariant_;
+        const PieceColor perspectiveAtStart = playerColor_;
+        const std::string engineBefore = EnginePositionForVariant(beforeFen, variantAtStart, perspectiveAtStart);
+        const std::string engineAfter = EnginePositionForVariant(afterFen, variantAtStart, perspectiveAtStart);
+        const std::wstring analysisEngineName = SelectedAnalysisEngineDisplayName();
         StockfishEngine* analysisEngine = AnalysisEngine();
         const EngineSettings settings = ReadAnalysisEngineSettings();
         const bool fixedDepth = IsFixedDepthAnalysisEnabled();
@@ -18063,10 +20165,10 @@ private:
             history_[static_cast<size_t>(historyIndex)].analysisRequested = true;
         InvalidateRect(hwnd_, nullptr, FALSE);
 
-        std::thread([this, beforeFen, afterFen, mover, playedUci, materialBefore, materialAfter, fenTwoMovesAgo, previousUci, settings, fixedDepth, token, historyIndex, analysisEngine, batchMode, moveMultiPv]() {
+        std::thread([this, beforeFen, afterFen, engineBefore, engineAfter, mover, playedUci, materialBefore, materialAfter, fenTwoMovesAgo, previousUci, settings, fixedDepth, token, historyIndex, analysisEngine, batchMode, moveMultiPv, variantAtStart, analysisEngineName]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
-            StockfishAnalysisResult before = AnalyzePositionWithPolicy(analysisEngine, beforeFen, settings, moveMultiPv, fixedDepth);
-            StockfishAnalysisResult after = AnalyzePositionWithPolicy(analysisEngine, afterFen, settings, 1, fixedDepth);
+            StockfishAnalysisResult before = AnalyzePositionWithPolicy(analysisEngine, engineBefore, settings, moveMultiPv, fixedDepth);
+            StockfishAnalysisResult after = AnalyzePositionWithPolicy(analysisEngine, engineAfter, settings, 1, fixedDepth);
             StockfishAnalysisResult singlePassPlayed = BuildSinglePassPlayedMoveResult(before, playedUci);
             const bool afterUsableForQuality = after.ok && !after.engineError && !after.timedOut;
             bool ranAfterForQuality = afterUsableForQuality;
@@ -18093,14 +20195,14 @@ private:
             reply->terminalPosition = IsTerminalNoBestMoveResult(before) || IsTerminalNoBestMoveResult(after);
             reply->elapsedMs = before.elapsedMs + after.elapsedMs;
             reply->evalText = afterUsableForQuality ? FormatEvalText(after) : FormatEvalText(singlePassPlayed);
-            reply->moveTo = UciToSquare(playedUci, 2);
+            TryVariantMoveEndpoints(playedUci, variantAtStart, reply->arrowFrom, reply->moveTo);
             reply->historyIndex = historyIndex;
             reply->bestMoveUci = before.bestMove;
+            reply->analysisEngineName = analysisEngineName;
+            reply->arrowFrom = {};
+            reply->arrowTo = {};
             if (!before.bestMove.empty())
-            {
-                reply->arrowFrom = UciToSquare(before.bestMove, 0);
-                reply->arrowTo = UciToSquare(before.bestMove, 2);
-            }
+                TryVariantMoveEndpoints(before.bestMove, variantAtStart, reply->arrowFrom, reply->arrowTo);
             FillTopLineReplyFields(reply, before, moveMultiPv);
 
             if (reply->engineError || reply->timedOut)
@@ -18111,12 +20213,16 @@ private:
             }
             else
             {
-                MoveQualityResult quality = afterUsableForQuality
-                    ? EvaluateMoveQuality(before, after, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci)
-                    : EvaluateMoveQualityFromSinglePositionAnalysis(before, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci);
+                const StockfishAnalysisResult& playedResult = afterUsableForQuality ? after : singlePassPlayed;
+                MoveQualityResult quality = variantAtStart == BoardVariant::Standard
+                    ? (afterUsableForQuality
+                        ? EvaluateMoveQuality(before, after, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci)
+                        : EvaluateMoveQualityFromSinglePositionAnalysis(before, mover, playedUci, beforeFen, fenTwoMovesAgo, previousUci))
+                    : EvaluateVariantMoveQualitySimple(before, playedResult, mover, playedUci, variantAtStart);
                 std::wstring captureTrapNote;
                 std::wstring brilliantWhyText;
-                if (afterUsableForQuality && IsPotentialBrilliantCandidateFromBoardOnly(beforeFen, afterFen, playedUci, mover))
+                if (variantAtStart == BoardVariant::Standard && afterUsableForQuality &&
+                    IsPotentialBrilliantCandidateFromBoardOnly(beforeFen, afterFen, playedUci, mover))
                 {
                     TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after, beforeFen, afterFen, mover, playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
                 }
@@ -18410,7 +20516,7 @@ private:
                 bool storedTopMove = reply->engineTopMove;
                 std::wstring storedQualityText = reply->qualityText;
 
-                if (IsMoveByBookIndex(reply->historyIndex))
+                if (record.boardVariant == BoardVariant::Standard && IsMoveByBookIndex(reply->historyIndex))
                 {
                     storedKind = MoveQualityKind::ByTheBook;
                     storedTopMove = false;
@@ -20928,6 +23034,9 @@ private:
     {
         if (!IsMoveEvaluationEnabled() || !AnalysisEngineReady() || history_.empty())
             return;
+        if (appMode_ == AppMode::CustomPlay || appMode_ == AppMode::NoOperation ||
+            !AnalysisSelectionSupportsBoardVariant(boardVariant_))
+            return;
 
         if (analysisRestartPending_)
             return;
@@ -20938,6 +23047,8 @@ private:
         }
 
         const std::vector<MoveRecord> snapshot = history_;
+        const BoardVariant analysisVariant = snapshot.empty() ? boardVariant_ : snapshot.front().boardVariant;
+        const PieceColor analysisPerspective = playerColor_;
         StockfishEngine* analysisEngine = AnalysisEngine();
         EngineSettings baseSettings = ReadAnalysisEngineSettings();
         const bool fixedDepth = IsFixedDepthAnalysisEnabled();
@@ -21239,7 +23350,7 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
 
         const std::wstring analysisEngineName = pgnAnalysisEngineName_;
-        std::thread([this, token, snapshot, analysisEngine, baseSettings, fixedDepth, baseStartDepth, maxDepth, kProgressiveDepthStep, moveMultiPv, fullContinuous, focusedIndex, validMoves, totalSearches, workItems, analysisEngineName]() {
+        std::thread([this, token, snapshot, analysisEngine, baseSettings, fixedDepth, baseStartDepth, maxDepth, kProgressiveDepthStep, moveMultiPv, fullContinuous, focusedIndex, validMoves, totalSearches, workItems, analysisEngineName, analysisVariant, analysisPerspective]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
             struct PgnIdlePost
             {
@@ -21264,7 +23375,11 @@ private:
 
                 const MoveRecord& record = snapshot[static_cast<size_t>(item.historyIndex)];
                 if (!record.beforeFen.empty())
-                    requiredMultiPvByFen[record.beforeFen] = std::max(requiredMultiPvByFen[record.beforeFen], moveMultiPv);
+                {
+                    const std::string engineBefore = EnginePositionForVariant(
+                        record.beforeFen, analysisVariant, analysisPerspective);
+                    requiredMultiPvByFen[engineBefore] = std::max(requiredMultiPvByFen[engineBefore], moveMultiPv);
+                }
             }
 
             std::unordered_map<std::string, StockfishAnalysisResult> analysisCache;
@@ -21321,8 +23436,13 @@ private:
 
                 EngineSettings settings = baseSettings;
                 settings.depth = depth;
+                const BoardVariant recordVariant = record.boardVariant;
+                const std::string engineBefore = EnginePositionForVariant(
+                    record.beforeFen, recordVariant, analysisPerspective);
+                const std::string engineAfter = EnginePositionForVariant(
+                    record.afterFen, recordVariant, analysisPerspective);
 
-                StockfishAnalysisResult before = analyzeCached(record.beforeFen, settings, moveMultiPv);
+                StockfishAnalysisResult before = analyzeCached(engineBefore, settings, moveMultiPv);
                 const bool interruptedAfterMainSearch = cancelled() || before.abandoned;
                 bool usablePartialProgress = interruptedAfterMainSearch &&
                     before.reachedDepth > 0 &&
@@ -21341,7 +23461,7 @@ private:
                 bool ranAfterForQuality = false;
                 if (!usablePartialProgress && !cancelled())
                 {
-                    after = analyzeCached(record.afterFen, settings, 1);
+                    after = analyzeCached(engineAfter, settings, 1);
                     ranAfterForQuality = true;
                     afterUsableForQuality = after.ok && !after.engineError && !after.timedOut;
                 }
@@ -21406,14 +23526,16 @@ private:
                 reply->pgnFullAnalysisComplete = completedSearches >= totalSearches;
                 reply->elapsedMs = before.elapsedMs + after.elapsedMs;
                 reply->evalText = afterUsableForQuality ? FormatEvalText(after) : FormatEvalText(singlePassPlayed);
-                reply->moveTo = record.to.valid() ? record.to : UciToSquare(record.uci, 2);
+                reply->moveTo = record.to;
+                if (!reply->moveTo.valid())
+                {
+                    Square parsedFrom{};
+                    TryVariantMoveEndpoints(record.uci, recordVariant, parsedFrom, reply->moveTo);
+                }
                 reply->historyIndex = historyIndex;
                 reply->bestMoveUci = before.bestMove;
                 if (!before.bestMove.empty())
-                {
-                    reply->arrowFrom = UciToSquare(before.bestMove, 0);
-                    reply->arrowTo = UciToSquare(before.bestMove, 2);
-                }
+                    TryVariantMoveEndpoints(before.bestMove, recordVariant, reply->arrowFrom, reply->arrowTo);
                 FillTopLineReplyFields(reply, before, moveMultiPv);
                 reply->pgnFirstPass = firstPass;
                 reply->pgnFirstPassDone = firstPassDone;
@@ -21443,14 +23565,18 @@ private:
                         previousUci = previousRecord.uci;
                     }
 
-                    MoveQualityResult quality = afterUsableForQuality
-                        ? EvaluateMoveQuality(before, after, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci)
-                        : EvaluateMoveQualityFromSinglePositionAnalysis(before, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci);
+                    const StockfishAnalysisResult& playedResult = afterUsableForQuality ? after : singlePassPlayed;
+                    MoveQualityResult quality = recordVariant == BoardVariant::Standard
+                        ? (afterUsableForQuality
+                            ? EvaluateMoveQuality(before, after, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci)
+                            : EvaluateMoveQualityFromSinglePositionAnalysis(before, record.mover, record.uci, record.beforeFen, fenTwoMovesAgo, previousUci))
+                        : EvaluateVariantMoveQualitySimple(before, playedResult, record.mover, record.uci, recordVariant);
                     std::wstring captureTrapNote;
                     std::wstring brilliantWhyText;
-                    const bool brilliantCandidate = IsPotentialBrilliantCandidateFromBoardOnly(record.beforeFen, record.afterFen, record.uci, record.mover);
+                    const bool brilliantCandidate = recordVariant == BoardVariant::Standard &&
+                        IsPotentialBrilliantCandidateFromBoardOnly(record.beforeFen, record.afterFen, record.uci, record.mover);
                     bool brilliantVerificationFinished = false;
-                    if (afterUsableForQuality && brilliantCandidate && !cancelled())
+                    if (recordVariant == BoardVariant::Standard && afterUsableForQuality && brilliantCandidate && !cancelled())
                     {
                         TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after, record.beforeFen, record.afterFen, record.mover, record.uci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
                         brilliantVerificationFinished = true;
@@ -21639,6 +23765,14 @@ private:
         }
 
         appMode_ = mode;
+        if (appMode_ == AppMode::RemotePlay && boardVariant_ != BoardVariant::Standard)
+        {
+            boardVariant_ = BoardVariant::Standard;
+            ResetBoard();
+            SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
 
@@ -21682,6 +23816,7 @@ private:
         SendMessageW(modeAnalyzePositionRadio_, BM_SETCHECK, appMode_ == AppMode::AnalyzePosition ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeEngineVsEngineRadio_, BM_SETCHECK, appMode_ == AppMode::EngineVsEngine ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeRemotePlayRadio_, BM_SETCHECK, appMode_ == AppMode::RemotePlay ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(modeCustomPlayRadio_, BM_SETCHECK, appMode_ == AppMode::CustomPlay ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeNoOperationRadio_, BM_SETCHECK, appMode_ == AppMode::NoOperation ? BST_CHECKED : BST_UNCHECKED, 0);
         UpdateControlEnabledState();
 
@@ -21700,6 +23835,14 @@ private:
         else if (appMode_ == AppMode::RemotePlay)
         {
             engineStatusText_ = L"Remote Play mode: waiting for extension on localhost:3000.";
+            ClearSelection();
+        }
+        else if (appMode_ == AppMode::CustomPlay)
+        {
+            ++positionAnalysisToken_;
+            ++moveAnalysisToken_;
+            analysisThinking_ = false;
+            engineStatusText_ = L"Custom play: drag any actual piece anywhere or use Board Configurator syntax; every action is recorded.";
             ClearSelection();
         }
         else if (appMode_ == AppMode::NoOperation)
@@ -21723,7 +23866,7 @@ private:
             engineStatusText_ = L"Play Stockfish mode: primary engine is the opponent.";
         }
 
-        if (appMode_ != AppMode::NoOperation)
+        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
             RestartPositionAnalysisForCurrentMode();
         MaybeStartEngineMove();
         UpdateGameStatus();
@@ -21732,8 +23875,27 @@ private:
 
     void OnPlayerColorChanged(PieceColor color)
     {
-        if (color == PieceColor::None || color == playerColor_)
+        if (color == PieceColor::None)
             return;
+
+        if (color == playerColor_)
+        {
+            // Checkers starts with Black. If White is already selected, clicking
+            // Play White again must still kick the Black 4checkers opening move;
+            // the old early return could leave the game permanently waiting.
+            engineColor_ = Opponent(playerColor_);
+            if (appMode_ == AppMode::PlayStockfish &&
+                currentTurn_ == engineColor_ && !gameOver_)
+            {
+                engineStatusText_ = boardVariant_ == BoardVariant::Checkers
+                    ? L"Play White: waiting for the Black 4checkers opening move."
+                    : L"Waiting for the engine move.";
+                ScheduleMaybeStartEngineMove();
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return;
+        }
 
         playerColor_ = color;
         engineColor_ = Opponent(playerColor_);
@@ -21754,6 +23916,12 @@ private:
             if (appMode_ == AppMode::RemotePlay)
                 ClearRemoteTerminalStateForNewPosition("player color/orientation changed");
             engineStatusText_ = L"Board orientation changed.";
+            if (boardVariant_ == BoardVariant::FogOfWar &&
+                appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+            {
+                ++positionAnalysisToken_;
+                StartPositionAnalysis(BuildFen());
+            }
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
             MaybeStartEngineMove();
@@ -22085,8 +24253,76 @@ private:
         return {};
     }
 
+    bool IsStandardCheckersStartingBoard(const Board& state) const
+    {
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Square square{ row, col };
+                Piece expected{};
+                const int number = CheckersSquareNumber(square);
+                if (number >= 1 && number <= 12)
+                    expected = Piece{ PieceType::Pawn, PieceColor::Black };
+                else if (number >= 21 && number <= 32)
+                    expected = Piece{ PieceType::Pawn, PieceColor::White };
+                const Piece actual = state[row][col];
+                if (actual.type != expected.type || actual.color != expected.color)
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    std::string BuildPdnText() const
+    {
+        std::ostringstream pdn;
+        std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char date[32]{};
+        std::strftime(date, sizeof(date), "%Y.%m.%d", &local);
+
+        const std::string result = CurrentPgnResult();
+        pdn << "[Event \"DirectXChess checkers game\"]\n";
+        pdn << "[Site \"Local\"]\n";
+        pdn << "[Date \"" << date << "\"]\n";
+        pdn << "[Round \"-\"]\n";
+        pdn << "[Black \"" << PgnHeaderName(PieceColor::Black) << "\"]\n";
+        pdn << "[White \"" << PgnHeaderName(PieceColor::White) << "\"]\n";
+        pdn << "[Result \"" << result << "\"]\n";
+        pdn << "[GameType \"21,B,8,8,N1,0\"]\n";
+        if (!IsStandardCheckersStartingBoard(initialBoard_))
+        {
+            const PieceColor startTurn = history_.empty() ? currentTurn_ : history_.front().mover;
+            pdn << "[SetUp \"1\"]\n";
+            pdn << "[FEN \"" << BuildCheckersPdnFen(initialBoard_, startTurn) << "\"]\n";
+        }
+        pdn << "\n";
+
+        int moveNumber = 1;
+        bool firstCheckersMove = true;
+        for (const MoveRecord& record : history_)
+        {
+            if (record.boardVariant != BoardVariant::Checkers)
+                continue;
+            if (record.mover == PieceColor::Black)
+                pdn << moveNumber << ". ";
+            else if (firstCheckersMove)
+                pdn << moveNumber << "... ";
+            pdn << record.san << ' ';
+            if (record.mover == PieceColor::White)
+                ++moveNumber;
+            firstCheckersMove = false;
+        }
+        pdn << result << "\n";
+        return pdn.str();
+    }
+
     std::string BuildPgnText() const
     {
+        if (boardVariant_ == BoardVariant::Checkers)
+            return BuildPdnText();
         std::ostringstream pgn;
 
         std::time_t now = std::time(nullptr);
@@ -22135,6 +24371,14 @@ private:
         if (drawByRepetition_)
             return "1/2-1/2";
 
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            const bool hasMoves = !GenerateAllCheckersMoves(currentTurn_, board_).empty();
+            if (!hasMoves)
+                return currentTurn_ == PieceColor::White ? "0-1" : "1-0";
+            return "*";
+        }
+
         const bool inCheck = IsKingInCheck(board_, currentTurn_);
         const bool hasMoves = HasAnyLegalMoves(currentTurn_);
         if (!hasMoves && inCheck)
@@ -22163,7 +24407,7 @@ private:
                 GlobalUnlock(memory);
                 SetClipboardData(CF_UNICODETEXT, memory);
                 memory = nullptr;
-                engineStatusText_ = L"PGN copied to clipboard";
+                engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"PDN copied to clipboard" : L"PGN copied to clipboard";
             }
         }
         if (memory)
@@ -22175,15 +24419,18 @@ private:
 
     void SavePgnToFileDialog()
     {
-        wchar_t path[MAX_PATH] = L"game.pgn";
+        wchar_t path[MAX_PATH]{};
+        wcscpy_s(path, boardVariant_ == BoardVariant::Checkers ? L"game.pdn" : L"game.pgn");
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter = L"PGN files (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
+        ofn.lpstrFilter = boardVariant_ == BoardVariant::Checkers
+            ? L"PDN files (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0"
+            : L"PGN files (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        ofn.lpstrDefExt = L"pgn";
+        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
 
         if (!GetSaveFileNameW(&ofn))
             return;
@@ -22193,13 +24440,13 @@ private:
         _wfopen_s(&file, path, L"wb");
         if (!file)
         {
-            engineStatusText_ = L"Could not save PGN";
+            engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"Could not save PDN" : L"Could not save PGN";
         }
         else
         {
             fwrite(pgn.data(), 1, pgn.size(), file);
             fclose(file);
-            engineStatusText_ = L"PGN saved";
+            engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"PDN saved" : L"PGN saved";
         }
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -22222,33 +24469,71 @@ private:
     std::vector<GifExportFrame> BuildGifExportFrames()
     {
         std::vector<GifExportFrame> frames;
-        const std::string startFen = PgnStartingFen();
-
+        const BoardVariant exportVariant = history_.empty() ? boardVariant_ : history_.front().boardVariant;
+        std::string startPosition;
         Board initialBoard{};
-        PieceColor initialTurn = PieceColor::White;
-        Square initialEp{};
-        if (!ChesskitParseFenBoard(startFen, initialBoard, initialTurn, initialEp))
+        PieceColor initialTurn = exportVariant == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
+
+        if (exportVariant == BoardVariant::Checkers)
         {
-            initialBoard = board_;
-            initialTurn = currentTurn_;
+            initialBoard = initialBoard_;
+            if (!history_.empty())
+                initialTurn = history_.front().mover;
+            startPosition = BuildCheckersPdnFen(initialBoard, initialTurn);
         }
+        else
+        {
+            startPosition = PgnStartingFen();
+            Square initialEp{};
+            if (!ChesskitParseFenBoard(startPosition, initialBoard, initialTurn, initialEp))
+            {
+                initialBoard = initialBoard_;
+                initialTurn = history_.empty() ? currentTurn_ : history_.front().mover;
+                startPosition = BuildFenFromBoardFields(initialBoard,
+                    initialTurn == PieceColor::White ? "w" : "b", "-", "-", 0, 1);
+            }
+        }
+
+        const int initialWhiteCheckers = exportVariant == BoardVariant::Checkers
+            ? CheckersPieceCountOnBoard(initialBoard, PieceColor::White)
+            : 12;
+        const int initialBlackCheckers = exportVariant == BoardVariant::Checkers
+            ? CheckersPieceCountOnBoard(initialBoard, PieceColor::Black)
+            : 12;
 
         GifExportFrame initial;
         initial.board = initialBoard;
+        initial.boardBefore = initialBoard;
+        initial.animationBaseBoard = initialBoard;
+        initial.boardVariant = exportVariant;
+        initial.perspective = playerColor_;
+        initial.checkersInitialWhiteCount = initialWhiteCheckers;
+        initial.checkersInitialBlackCount = initialBlackCheckers;
         initial.turn = initialTurn;
-        initial.fen = startFen;
-        initial.caption = IsNormalPgnStartFen(startFen) ? L"Start position" : L"[Custom] start position";
+        initial.fen = startPosition;
+        initial.caption = exportVariant == BoardVariant::Checkers
+            ? L"Checkers start position"
+            : (IsNormalPgnStartFen(startPosition) ? L"Start position" : L"[Custom] start position");
         initial.turnStatusText = TurnStatusForColor(initial.turn);
         initial.hasClockSnapshot = IsClockEnabled();
         initial.whiteClockAfterMs = ClockInputMsNoWrite();
         initial.blackClockAfterMs = ClockInputMsNoWrite();
         frames.push_back(initial);
 
-        int fullmove = GifStartingFullmoveNumber(startFen);
+        int fullmove = 1;
+        if (exportVariant != BoardVariant::Checkers)
+            fullmove = GifStartingFullmoveNumber(startPosition);
+        Board previousBoard = initialBoard;
         for (const MoveRecord& record : history_)
         {
             GifExportFrame frame;
             frame.board = record.boardAfter;
+            frame.boardBefore = previousBoard;
+            frame.animationBaseBoard = record.boardAfter;
+            frame.boardVariant = record.boardVariant;
+            frame.perspective = playerColor_;
+            frame.checkersInitialWhiteCount = initialWhiteCheckers;
+            frame.checkersInitialBlackCount = initialBlackCheckers;
             frame.from = record.from;
             frame.to = record.to;
             frame.turn = record.turnAfter;
@@ -22269,6 +24554,7 @@ private:
             frame.suggestedArrowFrom = record.suggestedArrowFrom;
             frame.suggestedArrowTo = record.suggestedArrowTo;
             frame.qualityKind = record.qualityKind;
+            frame.timingQualityKind = record.qualityKind;
             frame.engineTopMove = record.engineTopMove;
             frame.hasQualityMarker = record.hasQualityMarker;
             frame.hasAccuracyLoss = record.hasAccuracyLoss;
@@ -22288,15 +24574,24 @@ private:
             frame.brilliantWhyText = record.brilliantWhyText;
 
             std::wstring prefix;
-            if (record.mover == PieceColor::White)
+            if (record.boardVariant == BoardVariant::Checkers)
+            {
+                if (record.mover == PieceColor::Black)
+                    prefix = std::to_wstring(fullmove) + L". ";
+                else
+                    prefix = std::to_wstring(fullmove) + L"... ";
+            }
+            else if (record.mover == PieceColor::White)
                 prefix = std::to_wstring(fullmove) + L". ";
             else
                 prefix = std::to_wstring(fullmove) + L"... ";
 
             frame.caption = prefix + Utf8ToWide(record.san);
             frames.push_back(std::move(frame));
+            previousBoard = record.boardAfter;
 
-            if (record.mover == PieceColor::Black)
+            if ((record.boardVariant == BoardVariant::Checkers && record.mover == PieceColor::White) ||
+                (record.boardVariant != BoardVariant::Checkers && record.mover == PieceColor::Black))
                 ++fullmove;
         }
 
@@ -22313,6 +24608,139 @@ private:
             }
         }
         return frames;
+    }
+
+    static int ExportFrameDisplayScoreCp(const GifExportFrame& frame, int limit = 6000)
+    {
+        if (!frame.hasEval)
+            return 0;
+        if (frame.evalHasMate)
+            return MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, limit);
+        return ClampInt(frame.evalWhiteCp, -limit, limit);
+    }
+
+    void ExpandExportAnimationFrames(
+        std::vector<GifExportFrame>& frames,
+        bool pieceAnimations,
+        bool smoothEval,
+        int tweenSteps) const
+    {
+        if (frames.size() <= 1 || (!pieceAnimations && !smoothEval))
+            return;
+
+        tweenSteps = ClampInt(tweenSteps, 3, 18);
+        std::vector<GifExportFrame> expanded;
+        expanded.reserve(frames.size() * static_cast<size_t>(tweenSteps + 1));
+
+        bool previousEvalValid = false;
+        int previousEvalCp = 0;
+        for (size_t index = 0; index < frames.size(); ++index)
+        {
+            GifExportFrame finalFrame = frames[index];
+            if (index == 0)
+            {
+                expanded.push_back(finalFrame);
+                previousEvalValid = finalFrame.hasEval;
+                previousEvalCp = ExportFrameDisplayScoreCp(finalFrame);
+                continue;
+            }
+
+            std::vector<Square> path;
+            bool pathCapture = false;
+            const bool havePath = !finalFrame.playedUci.empty() &&
+                TryVariantMovePath(finalFrame.playedUci, finalFrame.boardVariant, path, &pathCapture);
+            Piece moving{};
+            if (havePath && path.front().valid())
+                moving = finalFrame.boardBefore[path.front().row][path.front().col];
+            const bool animatePiece = pieceAnimations && havePath &&
+                moving.type != PieceType::None && path.size() >= 2;
+            const bool animateEval = smoothEval && finalFrame.hasEval &&
+                (previousEvalValid || index > 0);
+
+            if (animatePiece || animateEval)
+            {
+                const int currentEvalCp = ExportFrameDisplayScoreCp(finalFrame);
+                const int evalStartCp = previousEvalValid ? previousEvalCp : 0;
+                const int segmentCount = animatePiece
+                    ? std::max(1, static_cast<int>(path.size()) - 1)
+                    : 1;
+
+                for (int step = 1; step <= tweenSteps; ++step)
+                {
+                    const float linear = static_cast<float>(step) /
+                        static_cast<float>(tweenSteps + 1);
+                    const float eased = linear * linear * (3.0f - 2.0f * linear);
+                    GifExportFrame tween = finalFrame;
+                    tween.finalGameFrame = false;
+                    tween.resultStatusText.clear();
+                    tween.playedUci.clear(); // prevents duplicate MP4 audio on tween frames
+                    tween.qualityKind = MoveQualityKind::None;
+                    tween.engineTopMove = false;
+                    tween.hasQualityMarker = false;
+                    tween.holdMultiplier = 0.055;
+                    tween.timingHoldMultiplier = tween.holdMultiplier;
+                    tween.timingQualityKind = MoveQualityKind::None;
+
+                    if (animatePiece)
+                    {
+                        const float pathPosition = eased * static_cast<float>(segmentCount);
+                        int segment = static_cast<int>(std::floor(pathPosition));
+                        segment = ClampInt(segment, 0, segmentCount - 1);
+                        float local = pathPosition - static_cast<float>(segment);
+                        if (step == tweenSteps)
+                            local = std::min(0.96f, std::max(local, 0.80f));
+
+                        tween.animationActive = true;
+                        tween.animationPiece = moving;
+                        tween.animationPath = path;
+                        tween.animationSegmentIndex = segment;
+                        tween.animationSegmentCount = segmentCount;
+                        tween.animationFrom = path[static_cast<size_t>(segment)];
+                        tween.animationTo = path[static_cast<size_t>(segment + 1)];
+                        tween.animationProgress = local * local * (3.0f - 2.0f * local);
+                        tween.animationBaseBoard = finalFrame.boardBefore;
+                        if (path.front().valid())
+                            tween.animationBaseBoard[path.front().row][path.front().col] = Piece{};
+
+                        // In English/American checkers, jumped discs remain visible
+                        // until the complete multi-capture sequence has finished.
+                        // boardBefore already contains them; the final frame removes
+                        // every captured disc at once.
+                        (void)pathCapture;
+                    }
+
+                    if (animateEval)
+                    {
+                        tween.smoothEvalTween = true;
+                        tween.smoothEvalFromCp = evalStartCp;
+                        tween.smoothEvalToCp = currentEvalCp;
+                        tween.hasEval = true;
+                        tween.evalHasMate = false;
+                        tween.evalWhiteMate = 0;
+                        tween.evalWhiteCp = static_cast<int>(std::llround(
+                            static_cast<double>(evalStartCp) +
+                            (static_cast<double>(currentEvalCp - evalStartCp) * eased)));
+                        tween.evalText = FormatSearchEvalText(true, false, 0, tween.evalWhiteCp);
+                    }
+                    else if (!finalFrame.hasEval)
+                    {
+                        tween.hasEval = false;
+                        tween.evalText.clear();
+                    }
+
+                    expanded.push_back(std::move(tween));
+                }
+            }
+
+            finalFrame.animationActive = false;
+            finalFrame.animationPath.clear();
+            finalFrame.smoothEvalTween = false;
+            expanded.push_back(std::move(finalFrame));
+            previousEvalValid = frames[index].hasEval;
+            previousEvalCp = ExportFrameDisplayScoreCp(frames[index]);
+        }
+
+        frames.swap(expanded);
     }
 
     static std::string ExportLowerAscii(std::string value)
@@ -22719,6 +25147,7 @@ private:
             const Square from = UciToSquare(move, 0);
             const Square to = UciToSquare(move, 2);
             const PieceColor movingSide = turn;
+            const Board beforeBoard = board;
             const std::string beforeFen = ChesskitBuildFenFromBoard(board, turn, enPassant, 0, 1);
 
             ChesskitApplyUciMoveToBoard(board, move, enPassant);
@@ -22726,6 +25155,8 @@ private:
 
             GifExportFrame pathway = source;
             pathway.board = board;
+            pathway.boardBefore = beforeBoard;
+            pathway.animationBaseBoard = beforeBoard;
             pathway.turn = turn;
             pathway.fen = ChesskitBuildFenFromBoard(board, turn, enPassant, 0, 1);
             pathway.beforeFen = beforeFen;
@@ -22878,242 +25309,6 @@ private:
         return found >= 0
             ? found
             : ClampInt(ply, 0, static_cast<int>(frames.size()) - 1);
-    }
-
-    EngineSettings GifExportAnalysisSettings()
-    {
-        EngineSettings settings = ReadAnalysisEngineSettings();
-        settings.maximumStrength = true;
-        settings.retryLowerDepth = false;
-        settings.clockEnabled = false;
-        settings.humanMove = false;
-        settings.humanTime = false;
-        settings.instantReply = false;
-        settings.moveDelayMs = 0;
-        return settings;
-    }
-
-    bool PopulateGifFrameFromAnalysisResult(GifExportFrame& frame, const StockfishAnalysisResult& result) const
-    {
-        if (!result.ok)
-            return false;
-
-        frame.hasEval = true;
-        frame.evalWhiteCp = result.whiteScoreCp;
-        frame.evalHasMate = result.hasMate;
-        frame.evalWhiteMate = result.whiteMate;
-        frame.evalDepth = result.reachedDepth > 0 ? result.reachedDepth : result.requestedDepth;
-        frame.evalText = FormatEvalText(result);
-
-        frame.hasSuggestedArrow = false;
-        if (!result.bestMove.empty() && result.bestMove != "(none)")
-        {
-            Square from = UciToSquare(result.bestMove, 0);
-            Square to = UciToSquare(result.bestMove, 2);
-            if (from.valid() && to.valid())
-            {
-                frame.hasSuggestedArrow = true;
-                frame.suggestedArrowFrom = from;
-                frame.suggestedArrowTo = to;
-            }
-        }
-        else if (!result.lines.empty() && !result.lines[0].pv.empty())
-        {
-            const std::string topMove = FirstMoveFromPv(result.lines[0].pv);
-            Square from = UciToSquare(topMove, 0);
-            Square to = UciToSquare(topMove, 2);
-            if (from.valid() && to.valid())
-            {
-                frame.hasSuggestedArrow = true;
-                frame.suggestedArrowFrom = from;
-                frame.suggestedArrowTo = to;
-            }
-        }
-
-        if (frame.topLineTexts.empty())
-        {
-            for (const StockfishAnalysisLine& line : result.lines)
-            {
-                if (!line.pv.empty())
-                {
-                    frame.topLineTexts.push_back(FormatAnalysisLineText(line));
-                    frame.topLinePvs.push_back(line.pv);
-                }
-            }
-        }
-        else if (frame.topLinePvs.empty())
-        {
-            for (const StockfishAnalysisLine& line : result.lines)
-            {
-                if (!line.pv.empty())
-                    frame.topLinePvs.push_back(line.pv);
-            }
-        }
-        return true;
-    }
-
-    bool EnsureExportFrameEvaluationData(
-        std::vector<GifExportFrame>& frames,
-        bool evaluatePositions,
-        bool ensureLines,
-        bool ensureArrows)
-    {
-        if (!evaluatePositions || frames.empty())
-            return true;
-
-        bool needsAnyAnalysis = false;
-        for (const GifExportFrame& frame : frames)
-        {
-            if (frame.fen.empty())
-                continue;
-
-            const bool canInventQuality =
-                frame.historyIndex >= 0 &&
-                !frame.beforeFen.empty() &&
-                !frame.playedUci.empty() &&
-                frame.mover != PieceColor::None;
-            const bool missingDecorations =
-                (ensureLines && (frame.topLineTexts.empty() || frame.topLinePvs.empty())) ||
-                (ensureArrows && !frame.hasSuggestedArrow);
-            if (!frame.hasEval || (canInventQuality && !frame.hasQualityMarker) || missingDecorations)
-            {
-                needsAnyAnalysis = true;
-                break;
-            }
-        }
-        if (!needsAnyAnalysis)
-            return true;
-
-        const std::wstring enginePath = SelectedAnalysisEnginePath();
-        if (enginePath.empty())
-            return false;
-
-        const int slot = UseSecondaryForAnalysisSelection() ? 2 : 1;
-        const auto extraOptions = UciConfigOptionsForSlot(slot);
-        const EngineSettings settings = GifExportAnalysisSettings();
-        const bool fixedDepth = IsFixedDepthAnalysisEnabled();
-        const int moveMultiPv = AnalysisLineCount();
-
-        StockfishEngine tempEngine;
-        if (!tempEngine.Start(enginePath))
-            return false;
-        tempEngine.ClearStopSearchRequest();
-        if (!extraOptions.empty())
-            tempEngine.ApplyUciOptions(extraOptions);
-
-        std::unordered_map<std::string, StockfishAnalysisResult> cache1;
-        auto analyzeCached = [&](const std::string& fen, int multiPv) -> const StockfishAnalysisResult& {
-            const std::string key = fen + "\nmpv=" + std::to_string(multiPv);
-            auto it = cache1.find(key);
-            if (it == cache1.end())
-            {
-                StockfishAnalysisResult analyzed = tempEngine.AnalyzePosition(fen, settings, multiPv, 0);
-                it = cache1.emplace(key, std::move(analyzed)).first;
-            }
-            return it->second;
-            };
-
-        for (GifExportFrame& frame : frames)
-        {
-            if (frame.fen.empty())
-                continue;
-
-            bool anyFilled = false;
-            const bool missingDecorations =
-                (ensureLines && (frame.topLineTexts.empty() || frame.topLinePvs.empty())) ||
-                (ensureArrows && !frame.hasSuggestedArrow);
-            if (!frame.hasEval || missingDecorations)
-            {
-                const int currentPositionMultiPv = ensureLines
-                    ? std::max(1, moveMultiPv)
-                    : 1;
-                const StockfishAnalysisResult& analyzed = analyzeCached(frame.fen, currentPositionMultiPv);
-                anyFilled = PopulateGifFrameFromAnalysisResult(frame, analyzed) || anyFilled;
-            }
-
-            const bool canInventQuality = frame.historyIndex >= 0 && !frame.beforeFen.empty() && !frame.playedUci.empty() && frame.mover != PieceColor::None;
-            if (!frame.hasQualityMarker && canInventQuality)
-            {
-                const StockfishAnalysisResult& before = analyzeCached(frame.beforeFen, std::max(1, moveMultiPv));
-                const StockfishAnalysisResult& after = analyzeCached(frame.fen, 1);
-                const bool afterUsableForQuality = after.ok && !after.engineError && !after.timedOut && !after.abandoned;
-
-                if ((before.ok && !before.engineError && !before.timedOut && !before.abandoned) && afterUsableForQuality)
-                {
-                    MoveQualityResult quality = EvaluateMoveQuality(before, after, frame.mover, frame.playedUci, frame.beforeFen, frame.fenTwoMovesAgo, frame.previousUci);
-                    std::wstring captureTrapNote;
-                    std::wstring brilliantWhyText;
-                    if (IsPotentialBrilliantCandidateFromBoardOnly(frame.beforeFen, frame.fen, frame.playedUci, frame.mover))
-                    {
-                        TryClassifyHangingAllCaptureTrapBrilliant(&tempEngine, before, after, frame.beforeFen, frame.fen, frame.mover, frame.playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
-                    }
-
-                    MoveQualityKind storedKind = quality.kind;
-                    bool storedTopMove = quality.engineTopMove;
-                    if (IsMoveByBookIndex(frame.historyIndex))
-                    {
-                        storedKind = MoveQualityKind::ByTheBook;
-                        storedTopMove = false;
-                    }
-
-                    const bool realKind = storedKind != MoveQualityKind::None && storedKind != MoveQualityKind::AnalysisUnavailable;
-                    frame.qualityKind = storedKind;
-                    frame.engineTopMove = storedTopMove;
-                    frame.hasQualityMarker = realKind;
-                    if (storedKind == MoveQualityKind::Brilliant)
-                    {
-                        if (!brilliantWhyText.empty())
-                            frame.brilliantWhyText = brilliantWhyText;
-                        else if (!captureTrapNote.empty())
-                            frame.brilliantWhyText = captureTrapNote;
-                    }
-                    frame.hasAccuracyLoss = realKind;
-                    frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
-                        ? 0
-                        : AccuracySummaryLossCp(quality.lossCp);
-                    frame.hasAccuracyWinPercentage = realKind;
-                    frame.accuracyWinPercentageLoss = storedKind == MoveQualityKind::ByTheBook
-                        ? 0.0
-                        : std::max(0.0, quality.winPercentageLoss);
-                    frame.moveAccuracyPercent = storedKind == MoveQualityKind::ByTheBook
-                        ? 100.0
-                        : MoveAccuracyFromWinPercentageLoss(frame.accuracyWinPercentageLoss);
-                    anyFilled = anyFilled || realKind;
-                }
-                else if (before.ok && !before.engineError && !before.timedOut && !before.abandoned)
-                {
-                    MoveQualityResult quality = EvaluateMoveQualityFromSinglePositionAnalysis(before, frame.mover, frame.playedUci, frame.beforeFen, frame.fenTwoMovesAgo, frame.previousUci);
-                    MoveQualityKind storedKind = quality.kind;
-                    bool storedTopMove = quality.engineTopMove;
-                    if (IsMoveByBookIndex(frame.historyIndex))
-                    {
-                        storedKind = MoveQualityKind::ByTheBook;
-                        storedTopMove = false;
-                    }
-                    const bool realKind = storedKind != MoveQualityKind::None && storedKind != MoveQualityKind::AnalysisUnavailable;
-                    frame.qualityKind = storedKind;
-                    frame.engineTopMove = storedTopMove;
-                    frame.hasQualityMarker = realKind;
-                    frame.hasAccuracyLoss = realKind;
-                    frame.accuracyLossCp = storedKind == MoveQualityKind::ByTheBook
-                        ? 0
-                        : AccuracySummaryLossCp(quality.lossCp);
-                    frame.hasAccuracyWinPercentage = realKind;
-                    frame.accuracyWinPercentageLoss = storedKind == MoveQualityKind::ByTheBook
-                        ? 0.0
-                        : std::max(0.0, quality.winPercentageLoss);
-                    frame.moveAccuracyPercent = storedKind == MoveQualityKind::ByTheBook
-                        ? 100.0
-                        : MoveAccuracyFromWinPercentageLoss(frame.accuracyWinPercentageLoss);
-                    anyFilled = anyFilled || realKind;
-                }
-            }
-
-            (void)anyFilled;
-        }
-
-        tempEngine.Stop();
-        return true;
     }
 
     void PopulateGifFrameAccuracySummaries(std::vector<GifExportFrame>& frames) const
@@ -23369,6 +25564,268 @@ private:
         ExportDrawPiece(dc, piece, squareRect, pieceFont, gifExportUseAssetPieces_);
     }
 
+    static PieceColor ExportPerspective(const GifExportFrame& frame)
+    {
+        return frame.perspective == PieceColor::Black ? PieceColor::Black : PieceColor::White;
+    }
+
+    static void ExportDisplayRowCol(Square square, PieceColor perspective, int& displayRow, int& displayCol)
+    {
+        displayRow = perspective == PieceColor::Black ? 7 - square.row : square.row;
+        displayCol = perspective == PieceColor::Black ? 7 - square.col : square.col;
+    }
+
+    static RECT ExportSquareRect(
+        Square square,
+        PieceColor perspective,
+        int boardLeft,
+        int boardTop,
+        int squareSize)
+    {
+        int displayRow = 0;
+        int displayCol = 0;
+        ExportDisplayRowCol(square, perspective, displayRow, displayCol);
+        return RECT{
+            boardLeft + displayCol * squareSize,
+            boardTop + displayRow * squareSize,
+            boardLeft + (displayCol + 1) * squareSize,
+            boardTop + (displayRow + 1) * squareSize
+        };
+    }
+
+    void ExportDrawCheckersPiece(HDC dc, const Piece& piece, const RECT& squareRect) const
+    {
+        if (!dc || !IsCheckersPiece(piece))
+            return;
+
+        const int width = std::max(1, static_cast<int>(squareRect.right - squareRect.left));
+        const int height = std::max(1, static_cast<int>(squareRect.bottom - squareRect.top));
+        const int diameter = std::max(10, static_cast<int>(std::min(width, height) * 0.76));
+        const int left = (squareRect.left + squareRect.right - diameter) / 2;
+        const int top = (squareRect.top + squareRect.bottom - diameter) / 2;
+        const RECT outer{ left, top, left + diameter, top + diameter };
+
+        const COLORREF fillColor = piece.color == PieceColor::White
+            ? RGB(242, 242, 242)
+            : RGB(28, 28, 28);
+        const COLORREF edgeColor = piece.color == PieceColor::White
+            ? RGB(43, 43, 43)
+            : RGB(218, 218, 218);
+        HBRUSH fill = CreateSolidBrush(fillColor);
+        HPEN edge = CreatePen(PS_SOLID, std::max(1, diameter / 18), edgeColor);
+        HGDIOBJ oldBrush = fill ? SelectObject(dc, fill) : nullptr;
+        HGDIOBJ oldPen = edge ? SelectObject(dc, edge) : nullptr;
+        Ellipse(dc, outer.left, outer.top, outer.right, outer.bottom);
+
+        const int inset = std::max(3, diameter / 7);
+        Arc(dc, outer.left + inset, outer.top + inset, outer.right - inset, outer.bottom - inset,
+            outer.left + inset, (outer.top + outer.bottom) / 2,
+            outer.left + inset, (outer.top + outer.bottom) / 2);
+        if (oldBrush)
+            SelectObject(dc, oldBrush);
+        if (oldPen)
+            SelectObject(dc, oldPen);
+        if (fill)
+            DeleteObject(fill);
+        if (edge)
+            DeleteObject(edge);
+
+        if (piece.type == PieceType::King)
+        {
+            HFONT crownFont = CreateFontW(-std::max(12, diameter * 9 / 20), 0, 0, 0,
+                FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            GifDrawCenteredText(dc, L"K", outer, crownFont,
+                piece.color == PieceColor::White ? RGB(178, 126, 20) : RGB(244, 207, 97),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (crownFont)
+                DeleteObject(crownFont);
+        }
+    }
+
+    void ExportDrawVariantPiece(
+        HDC dc,
+        const Piece& piece,
+        const RECT& squareRect,
+        HFONT pieceFont,
+        bool useAssetPieces,
+        BoardVariant variant) const
+    {
+        if (variant == BoardVariant::Checkers)
+            ExportDrawCheckersPiece(dc, piece, squareRect);
+        else
+            ExportDrawPiece(dc, piece, squareRect, pieceFont, useAssetPieces);
+    }
+
+    void ExportDrawBoard(
+        HDC dc,
+        const GifExportFrame& frame,
+        int boardLeft,
+        int boardTop,
+        int squareSize,
+        HFONT pieceFont,
+        HFONT coordinateFont,
+        bool useAssetPieces,
+        bool showArrow,
+        bool showQuality,
+        bool greenPalette) const
+    {
+        if (!dc || squareSize <= 0)
+            return;
+
+        const PieceColor perspective = ExportPerspective(frame);
+        const Board& drawBoard = frame.animationActive ? frame.animationBaseBoard : frame.board;
+        const bool grayBoard = frame.brilliantPathway;
+        const bool fogMode = frame.boardVariant == BoardVariant::FogOfWar;
+        FogVisibilityMask fogVisible{};
+        if (fogMode)
+            fogVisible = BuildFogVisibilityMask(frame.board, perspective);
+
+        Square checkedKing{};
+        if (frame.boardVariant != BoardVariant::Checkers && IsKingInCheck(frame.board, frame.turn))
+            checkedKing = FindKing(frame.board, frame.turn);
+
+        for (int displayRow = 0; displayRow < 8; ++displayRow)
+        {
+            for (int displayCol = 0; displayCol < 8; ++displayCol)
+            {
+                const int boardRow = perspective == PieceColor::Black ? 7 - displayRow : displayRow;
+                const int boardCol = perspective == PieceColor::Black ? 7 - displayCol : displayCol;
+                const Square square{ boardRow, boardCol };
+                const bool light = ((boardRow + boardCol) % 2) == 0;
+
+                COLORREF squareColor{};
+                if (grayBoard)
+                    squareColor = light ? RGB(207, 210, 213) : RGB(103, 108, 113);
+                else if (greenPalette)
+                    squareColor = light ? RGB(238, 238, 210) : RGB(118, 150, 86);
+                else
+                    squareColor = light ? RGB(240, 217, 181) : RGB(181, 136, 99);
+
+                if ((frame.from.valid() && square == frame.from) ||
+                    (frame.to.valid() && square == frame.to))
+                {
+                    if (grayBoard)
+                        squareColor = light ? RGB(171, 176, 181) : RGB(69, 75, 81);
+                    else if (greenPalette)
+                        squareColor = light ? RGB(246, 246, 105) : RGB(186, 202, 68);
+                    else
+                        squareColor = light ? RGB(240, 202, 109) : RGB(202, 151, 73);
+                }
+                if (checkedKing.valid() && square == checkedKing)
+                    squareColor = grayBoard ? RGB(148, 91, 91) : (greenPalette ? RGB(225, 78, 69) : RGB(205, 92, 84));
+
+                const int left = boardLeft + displayCol * squareSize;
+                const int top = boardTop + displayRow * squareSize;
+                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
+                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
+
+                if (fogMode && !fogVisible[static_cast<size_t>(boardRow)][static_cast<size_t>(boardCol)])
+                {
+                    const COLORREF fogColor = grayBoard ? RGB(50, 53, 56) : RGB(16, 20, 23);
+                    GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, fogColor);
+                }
+
+                const COLORREF coordinateColor = grayBoard
+                    ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
+                    : (greenPalette
+                        ? (light ? RGB(118, 150, 86) : RGB(238, 238, 210))
+                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181)));
+
+                if (frame.boardVariant == BoardVariant::Checkers)
+                {
+                    if (IsCheckersPlayableSquare(square))
+                    {
+                        RECT numberRect{ left + 3, top + 1,
+                            left + std::max(22, squareSize / 3),
+                            top + std::max(20, squareSize / 4) };
+                        GifDrawCenteredText(dc, std::to_wstring(CheckersSquareNumber(square)),
+                            numberRect, coordinateFont, coordinateColor,
+                            DT_LEFT | DT_TOP | DT_SINGLELINE);
+                    }
+                }
+                else
+                {
+                    if (displayRow == 7)
+                    {
+                        const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
+                        RECT coordRect{ left + squareSize - std::max(18, squareSize / 4),
+                            top + squareSize - std::max(18, squareSize / 4),
+                            left + squareSize - 2, top + squareSize - 1 };
+                        GifDrawCenteredText(dc, fileText, coordRect, coordinateFont,
+                            coordinateColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                    if (displayCol == 0)
+                    {
+                        const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
+                        RECT coordRect{ left + 2, top + 1,
+                            left + std::max(18, squareSize / 4),
+                            top + std::max(18, squareSize / 4) };
+                        GifDrawCenteredText(dc, rankText, coordRect, coordinateFont,
+                            coordinateColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    }
+                }
+            }
+        }
+
+        if (showArrow && frame.hasSuggestedArrow &&
+            frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
+        {
+            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo,
+                boardLeft, boardTop, squareSize, perspective);
+        }
+
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = drawBoard[row][col];
+                if (piece.type == PieceType::None)
+                    continue;
+                if (fogMode && piece.color == Opponent(perspective) &&
+                    !fogVisible[static_cast<size_t>(row)][static_cast<size_t>(col)])
+                    continue;
+                const RECT squareRect = ExportSquareRect(Square{ row, col }, perspective,
+                    boardLeft, boardTop, squareSize);
+                ExportDrawVariantPiece(dc, piece, squareRect, pieceFont,
+                    useAssetPieces, frame.boardVariant);
+            }
+        }
+
+        if (frame.animationActive && frame.animationPiece.type != PieceType::None &&
+            frame.animationFrom.valid() && frame.animationTo.valid())
+        {
+            bool drawAnimatedPiece = true;
+            if (fogMode && frame.animationPiece.color == Opponent(perspective))
+            {
+                drawAnimatedPiece = fogVisible[static_cast<size_t>(frame.animationFrom.row)]
+                    [static_cast<size_t>(frame.animationFrom.col)] ||
+                    fogVisible[static_cast<size_t>(frame.animationTo.row)]
+                    [static_cast<size_t>(frame.animationTo.col)];
+            }
+            if (drawAnimatedPiece)
+            {
+                const RECT fromRect = ExportSquareRect(frame.animationFrom, perspective,
+                    boardLeft, boardTop, squareSize);
+                const RECT toRect = ExportSquareRect(frame.animationTo, perspective,
+                    boardLeft, boardTop, squareSize);
+                const float progress = std::max(0.0f, std::min(1.0f, frame.animationProgress));
+                RECT tweenRect{
+                    static_cast<LONG>(std::lround(fromRect.left + (toRect.left - fromRect.left) * progress)),
+                    static_cast<LONG>(std::lround(fromRect.top + (toRect.top - fromRect.top) * progress)),
+                    static_cast<LONG>(std::lround(fromRect.right + (toRect.right - fromRect.right) * progress)),
+                    static_cast<LONG>(std::lround(fromRect.bottom + (toRect.bottom - fromRect.bottom) * progress))
+                };
+                ExportDrawVariantPiece(dc, frame.animationPiece, tweenRect, pieceFont,
+                    useAssetPieces, frame.boardVariant);
+            }
+        }
+
+        if (showQuality && frame.hasQualityMarker)
+            GifDrawMoveQualityBadge(dc, frame, boardLeft, boardTop, squareSize);
+    }
+
     static std::wstring ExportFrameTurnOrResultText(const GifExportFrame& frame)
     {
         if (frame.finalGameFrame && !frame.resultStatusText.empty())
@@ -23406,15 +25863,17 @@ private:
     void ExportDrawCapturedMaterialRow(
         HDC dc,
         const Board& board,
+        BoardVariant variant,
         PieceColor capturedColor,
         int rowAdvantage,
+        int checkersInitialCount,
         const RECT& rowRect,
         HFONT countFont,
         HFONT pieceFont,
         HFONT advantageFont,
         bool useAssetPieces) const
     {
-        (void)countFont; // retained in the signature for the shared GIF/MP4 call sites
+        (void)countFont; // retained in the signature for shared GIF/MP4 call sites
         if (!dc || capturedColor == PieceColor::None ||
             rowRect.right <= rowRect.left || rowRect.bottom <= rowRect.top)
         {
@@ -23427,38 +25886,75 @@ private:
             static_cast<int>(rowRect.right - rowRect.left) - advantageWidth -
             (advantageWidth > 0 ? 6 : 0));
 
-        const PieceType types[] = {
-            PieceType::Queen, PieceType::Rook, PieceType::Bishop,
-            PieceType::Knight, PieceType::Pawn
-        };
-        int capturedCount = 0;
-        for (PieceType type : types)
-            capturedCount += CapturedPieceCountOnBoard(board, capturedColor, type);
-
-        int iconSize = std::max(12, rowH - 1);
-        double advance = iconSize * 0.76;
-        if (capturedCount > 0 && advance * capturedCount > availableWidth)
+        if (variant == BoardVariant::Checkers)
         {
-            advance = std::max(7.0,
-                static_cast<double>(availableWidth) / static_cast<double>(capturedCount));
-            iconSize = std::max(10,
-                std::min(iconSize, static_cast<int>(std::floor(advance / 0.76))));
-        }
+            int remaining = 0;
+            for (const auto& boardRow : board)
+            {
+                for (const Piece& piece : boardRow)
+                {
+                    if (piece.color == capturedColor && IsCheckersPiece(piece))
+                        ++remaining;
+                }
+            }
+            const int capturedCount = std::max(0, checkersInitialCount - remaining);
+            int iconSize = std::max(12, rowH - 1);
+            double advance = iconSize * 0.76;
+            if (capturedCount > 0 && advance * capturedCount > availableWidth)
+            {
+                advance = std::max(7.0,
+                    static_cast<double>(availableWidth) / static_cast<double>(capturedCount));
+                iconSize = std::max(10,
+                    std::min(iconSize, static_cast<int>(std::floor(advance / 0.76))));
+            }
 
-        double x = static_cast<double>(rowRect.left);
-        for (PieceType type : types)
-        {
-            const int count = CapturedPieceCountOnBoard(board, capturedColor, type);
-            for (int i = 0; i < count; ++i)
+            double x = static_cast<double>(rowRect.left);
+            for (int i = 0; i < capturedCount; ++i)
             {
                 if (x + iconSize > rowRect.left + availableWidth + 1)
                     break;
                 const int left = static_cast<int>(std::lround(x));
                 const int top = rowRect.top + std::max(0, (rowH - iconSize) / 2);
                 const RECT iconRect{ left, top, left + iconSize, top + iconSize };
-                ExportDrawPiece(dc, Piece{ type, capturedColor }, iconRect,
-                    pieceFont, useAssetPieces);
+                ExportDrawCheckersPiece(dc, Piece{ PieceType::Pawn, capturedColor }, iconRect);
                 x += advance;
+            }
+        }
+        else
+        {
+            const PieceType types[] = {
+                PieceType::Queen, PieceType::Rook, PieceType::Bishop,
+                PieceType::Knight, PieceType::Pawn
+            };
+            int capturedCount = 0;
+            for (PieceType type : types)
+                capturedCount += CapturedPieceCountOnBoard(board, capturedColor, type);
+
+            int iconSize = std::max(12, rowH - 1);
+            double advance = iconSize * 0.76;
+            if (capturedCount > 0 && advance * capturedCount > availableWidth)
+            {
+                advance = std::max(7.0,
+                    static_cast<double>(availableWidth) / static_cast<double>(capturedCount));
+                iconSize = std::max(10,
+                    std::min(iconSize, static_cast<int>(std::floor(advance / 0.76))));
+            }
+
+            double x = static_cast<double>(rowRect.left);
+            for (PieceType type : types)
+            {
+                const int count = CapturedPieceCountOnBoard(board, capturedColor, type);
+                for (int i = 0; i < count; ++i)
+                {
+                    if (x + iconSize > rowRect.left + availableWidth + 1)
+                        break;
+                    const int left = static_cast<int>(std::lround(x));
+                    const int top = rowRect.top + std::max(0, (rowH - iconSize) / 2);
+                    const RECT iconRect{ left, top, left + iconSize, top + iconSize };
+                    ExportDrawPiece(dc, Piece{ type, capturedColor }, iconRect,
+                        pieceFont, useAssetPieces);
+                    x += advance;
+                }
             }
         }
 
@@ -23533,14 +26029,13 @@ private:
         if (smallFont) DeleteObject(smallFont);
     }
 
-    void GifDrawArrow(HDC dc, Square fromSquare, Square toSquare, int boardLeft, int boardTop, int squareSize) const
+    void GifDrawArrow(HDC dc, Square fromSquare, Square toSquare, int boardLeft, int boardTop, int squareSize, PieceColor perspective) const
     {
         if (!fromSquare.valid() || !toSquare.valid() || squareSize <= 0)
             return;
 
         auto displayRowCol = [&](Square sq, int& displayRow, int& displayCol) {
-            displayRow = playerColor_ == PieceColor::Black ? 7 - sq.row : sq.row;
-            displayCol = playerColor_ == PieceColor::Black ? 7 - sq.col : sq.col;
+            ExportDisplayRowCol(sq, perspective, displayRow, displayCol);
             };
 
         int fr = 0, fc = 0, tr = 0, tc = 0;
@@ -23595,8 +26090,10 @@ private:
         if (!frame.hasQualityMarker || !frame.to.valid())
             return;
 
-        int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
-        int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
+        const PieceColor perspective = ExportPerspective(frame);
+        int displayRow = 0;
+        int displayCol = 0;
+        ExportDisplayRowCol(frame.to, perspective, displayRow, displayCol);
         RECT squareRect{ boardLeft + displayCol * squareSize, boardTop + displayRow * squareSize,
             boardLeft + (displayCol + 1) * squareSize, boardTop + (displayRow + 1) * squareSize };
         const int size = std::max(18, static_cast<int>(squareSize * 0.32f));
@@ -23823,7 +26320,7 @@ private:
             : 0;
         const int footerBaseHeight = frame.hasClockSnapshot ? 76 : 58;
         const int footerHeight = footerBaseHeight + extraLinesHeight + bottomMaterialReserve;
-        const int evalReserve = gifExportEvaluatePosition_ ? 56 : 0;
+        const int evalReserve = 56;
         const int boardSize = std::min<int>(
             static_cast<int>(width) - margin * 2 - evalReserve,
             static_cast<int>(height) - headerHeight - topMaterialReserve - footerHeight - margin);
@@ -23889,15 +26386,15 @@ private:
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
 
-        if (gifExportEvaluatePosition_)
+        if (frame.hasEval)
             GifDrawEvalBar(dc, frame, evalBarRect);
 
-        const PieceColor bottomSide = playerColor_;
+        const PieceColor bottomSide = ExportPerspective(frame);
         const PieceColor topSide = Opponent(bottomSide);
         const int topSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, topSide));
+            BoardMaterialAdvantageForSide(frame.board, topSide, frame.boardVariant));
         const int bottomSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+            BoardMaterialAdvantageForSide(frame.board, bottomSide, frame.boardVariant));
         const RECT topMaterialRect{
             boardLeft,
             boardTop - materialGap - materialRowHeight,
@@ -23905,85 +26402,14 @@ private:
             boardTop - materialGap
         };
         ExportDrawCapturedMaterialRow(
-            dc, frame.board, bottomSide, topSideAdvantage,
+            dc, frame.board, frame.boardVariant, bottomSide, topSideAdvantage,
+            bottomSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             topMaterialRect, materialCountFont, materialPieceFont,
             materialAdvantageFont, gifExportUseAssetPieces_);
 
-        Square checkedKing{};
-        if (IsKingInCheck(frame.board, frame.turn))
-            checkedKing = FindKing(frame.board, frame.turn);
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Square square{ boardRow, boardCol };
-                const bool light = ((boardRow + boardCol) % 2) == 0;
-
-                COLORREF squareColor = frame.brilliantPathway
-                    ? (light ? RGB(211, 213, 215) : RGB(112, 116, 120))
-                    : (light ? RGB(238, 238, 210) : RGB(118, 150, 86));
-                if ((frame.from.valid() && square == frame.from) || (frame.to.valid() && square == frame.to))
-                {
-                    squareColor = frame.brilliantPathway
-                        ? (light ? RGB(177, 181, 185) : RGB(76, 81, 86))
-                        : (light ? RGB(246, 246, 105) : RGB(186, 202, 68));
-                }
-                if (checkedKing.valid() && square == checkedKing)
-                    squareColor = frame.brilliantPathway ? RGB(152, 94, 94) : RGB(225, 78, 69);
-
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
-
-                if (displayRow == 7)
-                {
-                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
-                    RECT coordRect{ left + squareSize - 18, top + squareSize - 18, left + squareSize - 2, top + squareSize - 1 };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(95, 99, 103) : RGB(224, 226, 228))
-                        : (light ? RGB(118, 150, 86) : RGB(238, 238, 210));
-                    GifDrawCenteredText(dc, fileText, coordRect, smallFont,
-                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-
-                if (displayCol == 0)
-                {
-                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
-                    RECT coordRect{ left + 2, top + 1, left + 18, top + 19 };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(95, 99, 103) : RGB(224, 226, 228))
-                        : (light ? RGB(118, 150, 86) : RGB(238, 238, 210));
-                    GifDrawCenteredText(dc, rankText, coordRect, smallFont,
-                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-        }
-
-        if ((gifExportEvaluatePosition_ || frame.brilliantPathway) && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
-            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo, boardLeft, boardTop, squareSize);
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Piece& piece = frame.board[boardRow][boardCol];
-                if (piece.type == PieceType::None)
-                    continue;
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                GifDrawPiece(dc, piece, squareRect, pieceFont);
-            }
-        }
-
-        if (gifExportEvaluatePosition_ && frame.hasQualityMarker)
-            GifDrawMoveQualityBadge(dc, frame, boardLeft, boardTop, squareSize);
+        ExportDrawBoard(dc, frame, boardLeft, boardTop, squareSize,
+            pieceFont, smallFont, gifExportUseAssetPieces_,
+            true, true, true);
 
         RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + exactBoardSize + 1, boardTop + exactBoardSize + 1 };
         FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -23995,7 +26421,8 @@ private:
             boardTop + exactBoardSize + materialGap + materialRowHeight
         };
         ExportDrawCapturedMaterialRow(
-            dc, frame.board, topSide, bottomSideAdvantage,
+            dc, frame.board, frame.boardVariant, topSide, bottomSideAdvantage,
+            topSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             bottomMaterialRect, materialCountFont, materialPieceFont,
             materialAdvantageFont, gifExportUseAssetPieces_);
 
@@ -24062,11 +26489,14 @@ private:
 
         RECT counterRect{ static_cast<int>(width) - 128, footerCursorY,
             static_cast<int>(width) - margin, captionBottom };
+        const int activePly = frame.historyIndex >= 0 ? frame.historyIndex + 1 : 0;
         const std::wstring gifCounterText = frame.brilliantPathway
             ? (frame.brilliantPathwayStep > 0
                 ? (L"Line " + std::to_wstring(frame.brilliantPathwayStep) + L"/" + std::to_wstring(frame.brilliantPathwayStepCount))
                 : L"Best line preview")
-            : (std::to_wstring(frameIndex + 1) + L"/" + std::to_wstring(frameCount));
+            : (std::to_wstring(activePly) + L"/" + std::to_wstring(history_.size()));
+        (void)frameIndex;
+        (void)frameCount;
         GifDrawCenteredText(dc, gifCounterText, counterRect,
             smallFont, RGB(185, 185, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
@@ -24130,7 +26560,7 @@ private:
     static std::wstring Mp4FrameEvalText(const GifExportFrame& frame)
     {
         if (!frame.hasEval)
-            return L"0.00";
+            return L"";
         if (frame.evalHasMate)
             return FormatMateEvaluationText(frame.evalWhiteMate, frame.evalWhiteCp);
         if (!frame.evalText.empty())
@@ -24143,17 +26573,20 @@ private:
 
     void Mp4DrawEvalBar(HDC dc, const GifExportFrame& frame, const RECT& barRect, int fontPx) const
     {
-        GifFillRect(dc, barRect.left, barRect.top, barRect.right, barRect.bottom, RGB(18, 20, 22));
+        GifFillRect(dc, barRect.left, barRect.top, barRect.right, barRect.bottom,
+            frame.hasEval ? RGB(18, 20, 22) : RGB(52, 56, 60));
 
-        float whiteFraction = 0.5f;
-        if (frame.hasEval)
+        if (!frame.hasEval)
         {
-            const int cp = frame.evalHasMate
-                ? MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, 6000)
-                : ClampInt(frame.evalWhiteCp, -3000, 3000);
-            whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
-            whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
+            FrameRect(dc, const_cast<RECT*>(&barRect), static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
+            return;
         }
+
+        const int cp = frame.evalHasMate
+            ? MateScoreCpForDisplay(true, frame.evalWhiteMate, frame.evalWhiteCp, 6000)
+            : ClampInt(frame.evalWhiteCp, -3000, 3000);
+        float whiteFraction = static_cast<float>(1.0 / (1.0 + std::exp(-static_cast<double>(cp) / 520.0)));
+        whiteFraction = std::max(0.02f, std::min(0.98f, whiteFraction));
 
         const int barHeight = std::max(1, static_cast<int>(barRect.bottom - barRect.top));
         const int whiteHeight = static_cast<int>(barHeight * whiteFraction + 0.5f);
@@ -24164,13 +26597,16 @@ private:
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
             DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
         const std::wstring evalText = Mp4FrameEvalText(frame);
-        const int labelW = std::max(58, static_cast<int>(barRect.right - barRect.left) + 42);
-        const int centerY = (barRect.top + barRect.bottom) / 2;
-        RECT labelRect{ (barRect.left + barRect.right - labelW) / 2, centerY - 18,
-            (barRect.left + barRect.right + labelW) / 2, centerY + 18 };
-        Mp4DrawPanel(dc, labelRect, RGB(10, 12, 14), RGB(86, 92, 98), 8);
-        GifDrawCenteredText(dc, evalText, labelRect, evalFont, RGB(248, 249, 250),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (!evalText.empty())
+        {
+            const int labelW = std::max(58, static_cast<int>(barRect.right - barRect.left) + 42);
+            const int centerY = (barRect.top + barRect.bottom) / 2;
+            RECT labelRect{ (barRect.left + barRect.right - labelW) / 2, centerY - 18,
+                (barRect.left + barRect.right + labelW) / 2, centerY + 18 };
+            Mp4DrawPanel(dc, labelRect, RGB(10, 12, 14), RGB(86, 92, 98), 8);
+            GifDrawCenteredText(dc, evalText, labelRect, evalFont, RGB(248, 249, 250),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
         if (evalFont)
             DeleteObject(evalFont);
     }
@@ -24222,17 +26658,18 @@ private:
         graphFrames.reserve(frames.size());
         for (const GifExportFrame& frame : frames)
         {
-            // Gray-board pathway frames are an explanatory branch, not extra
-            // plies in the real game. Keep the graph's x-axis on game positions
-            // while the cursor remains parked on the source brilliant move.
-            if (!frame.brilliantPathway)
+            // Explanatory Brilliant branches and synthetic animation frames do not
+            // create extra x-axis plies. A smooth-eval tween instead moves the
+            // active point at the real move's existing x coordinate.
+            if (!frame.brilliantPathway && !frame.animationActive)
                 graphFrames.push_back(&frame);
         }
         if (graphFrames.empty())
             return;
 
         activeFrameIndex = ClampInt(activeFrameIndex, 0, static_cast<int>(frames.size()) - 1);
-        const int activeHistoryIndex = frames[static_cast<size_t>(activeFrameIndex)].historyIndex;
+        const GifExportFrame& activeFrame = frames[static_cast<size_t>(activeFrameIndex)];
+        const int activeHistoryIndex = activeFrame.historyIndex;
         int activeGraphIndex = 0;
         for (int i = 0; i < static_cast<int>(graphFrames.size()); ++i)
         {
@@ -24246,39 +26683,75 @@ private:
         }
 
         std::vector<POINT> points(graphFrames.size());
-        int carriedCp = 0;
+        std::vector<bool> pointValid(graphFrames.size(), false);
+        bool anyStoredEval = false;
         for (size_t i = 0; i < graphFrames.size(); ++i)
         {
             const GifExportFrame& graphFrame = *graphFrames[i];
-            if (graphFrame.hasEval)
-                carriedCp = Mp4FrameScoreCp(graphFrame);
-            const double normalized = std::tanh(static_cast<double>(carriedCp) / 420.0);
+            int cp = 0;
+            bool valid = graphFrame.hasEval;
+            if (static_cast<int>(i) == activeGraphIndex && activeFrame.hasEval)
+            {
+                cp = Mp4FrameScoreCp(activeFrame);
+                valid = true;
+            }
+            else if (valid)
+            {
+                cp = Mp4FrameScoreCp(graphFrame);
+            }
+
             const int x = graphFrames.size() <= 1
                 ? (plot.left + plot.right) / 2
                 : plot.left + static_cast<int>((plot.right - plot.left - 1) * i / (graphFrames.size() - 1));
-            const int y = midY - static_cast<int>(normalized * (plot.bottom - plot.top) * 0.45);
-            points[i] = POINT{ x, ClampInt(y, plot.top + 2, plot.bottom - 2) };
+            int y = midY;
+            if (valid)
+            {
+                const double normalized = std::tanh(static_cast<double>(cp) / 420.0);
+                y = midY - static_cast<int>(normalized * (plot.bottom - plot.top) * 0.45);
+                y = ClampInt(y, plot.top + 2, plot.bottom - 2);
+                anyStoredEval = true;
+            }
+            points[i] = POINT{ x, y };
+            pointValid[i] = valid;
         }
 
         HPEN linePen = CreatePen(PS_SOLID, 3, RGB(234, 237, 240));
         oldPen = SelectObject(dc, linePen);
-        MoveToEx(dc, points.front().x, points.front().y, nullptr);
-        for (size_t i = 1; i < points.size(); ++i)
-            LineTo(dc, points[i].x, points[i].y);
+        bool lineStarted = false;
+        for (size_t i = 0; i < points.size(); ++i)
+        {
+            if (!pointValid[i])
+            {
+                lineStarted = false;
+                continue;
+            }
+            if (!lineStarted)
+            {
+                MoveToEx(dc, points[i].x, points[i].y, nullptr);
+                lineStarted = true;
+            }
+            else
+            {
+                LineTo(dc, points[i].x, points[i].y);
+            }
+        }
         SelectObject(dc, oldPen);
         DeleteObject(linePen);
 
         HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
         HGDIOBJ oldDotPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        for (size_t i = 1; i < graphFrames.size(); ++i)
+        for (size_t i = 0; i < graphFrames.size(); ++i)
         {
-            const GifExportFrame& frame = *graphFrames[i];
-            COLORREF color = frame.hasQualityMarker
-                ? GifColorRefFromBadgeColor(frame.qualityKind, frame.engineTopMove)
+            if (!pointValid[i])
+                continue;
+            const GifExportFrame& graphFrame = *graphFrames[i];
+            const COLORREF color = graphFrame.hasQualityMarker
+                ? GifColorRefFromBadgeColor(graphFrame.qualityKind, graphFrame.engineTopMove)
                 : RGB(116, 190, 150);
             SetDCBrushColor(dc, color);
             const int radius = static_cast<int>(i) == activeGraphIndex ? 6 : 4;
-            Ellipse(dc, points[i].x - radius, points[i].y - radius, points[i].x + radius + 1, points[i].y + radius + 1);
+            Ellipse(dc, points[i].x - radius, points[i].y - radius,
+                points[i].x + radius + 1, points[i].y + radius + 1);
         }
         SelectObject(dc, oldDotPen);
         SelectObject(dc, oldBrush);
@@ -24290,11 +26763,20 @@ private:
         SelectObject(dc, oldPen);
         DeleteObject(cursorPen);
 
-        const std::wstring label = Mp4FrameEvalText(frames[static_cast<size_t>(activeFrameIndex)]);
-        RECT labelRect{ plot.left + 8, plot.top + 8, plot.left + 82, plot.top + 34 };
-        Mp4DrawPanel(dc, labelRect, RGB(238, 240, 242), RGB(96, 101, 106), 7);
-        GifDrawCenteredText(dc, label, labelRect, textFont, RGB(22, 25, 28),
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const std::wstring label = Mp4FrameEvalText(activeFrame);
+        if (!label.empty())
+        {
+            RECT labelRect{ plot.left + 8, plot.top + 8, plot.left + 82, plot.top + 34 };
+            Mp4DrawPanel(dc, labelRect, RGB(238, 240, 242), RGB(96, 101, 106), 7);
+            GifDrawCenteredText(dc, label, labelRect, textFont, RGB(22, 25, 28),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        else if (!anyStoredEval)
+        {
+            RECT unavailableRect{ plot.left + 8, plot.top + 8, plot.right - 8, plot.top + 34 };
+            GifDrawCenteredText(dc, L"No stored evaluation", unavailableRect, textFont,
+                RGB(132, 139, 145), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        }
     }
 
     void Mp4DrawQualitySummary(
@@ -24313,7 +26795,8 @@ private:
         int blackCounts[kMoveQualityCount]{};
         for (const GifExportFrame& frame : frames)
         {
-            if (frame.historyIndex < 0 || !frame.hasQualityMarker)
+            if (frame.historyIndex < 0 || frame.animationActive || frame.brilliantPathway ||
+                !frame.hasQualityMarker)
                 continue;
             const int index = QualityStatsIndex(frame.qualityKind);
             if (index < 0 || index >= kMoveQualityCount)
@@ -24435,7 +26918,8 @@ private:
                 const GifExportFrame* exportFrame = nullptr;
                 for (const GifExportFrame& candidate : frames)
                 {
-                    if (!candidate.brilliantPathway && candidate.historyIndex == historyIndex)
+                    if (!candidate.brilliantPathway && !candidate.animationActive &&
+                        candidate.historyIndex == historyIndex)
                     {
                         exportFrame = &candidate;
                         break;
@@ -24616,112 +27100,23 @@ private:
         };
         Mp4DrawPanel(dc, boardCard, RGB(27, 31, 35), RGB(67, 73, 79), 14);
 
-        const PieceColor bottomSide = playerColor_;
+        const PieceColor bottomSide = ExportPerspective(frame);
         const PieceColor topSide = Opponent(bottomSide);
         const int topSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, topSide));
+            BoardMaterialAdvantageForSide(frame.board, topSide, frame.boardVariant));
         const int bottomSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+            BoardMaterialAdvantageForSide(frame.board, bottomSide, frame.boardVariant));
         RECT topMaterialRect{ boardLeft, boardTop - materialGap - materialRowH,
             boardLeft + boardSize, boardTop - materialGap };
-        ExportDrawCapturedMaterialRow(dc, frame.board, bottomSide, topSideAdvantage,
+        ExportDrawCapturedMaterialRow(dc, frame.board, frame.boardVariant, bottomSide, topSideAdvantage,
+            bottomSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             topMaterialRect, materialCountFont, materialPieceFont, materialAdvantageFont,
             mp4ExportUseAssetPieces_);
 
-        Square checkedKing{};
-        if (IsKingInCheck(frame.board, frame.turn))
-            checkedKing = FindKing(frame.board, frame.turn);
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Square square{ boardRow, boardCol };
-                const bool light = ((boardRow + boardCol) % 2) == 0;
-                COLORREF squareColor = frame.brilliantPathway
-                    ? (light ? RGB(207, 210, 213) : RGB(103, 108, 113))
-                    : (light ? RGB(240, 217, 181) : RGB(181, 136, 99));
-                if ((frame.from.valid() && square == frame.from) ||
-                    (frame.to.valid() && square == frame.to))
-                {
-                    squareColor = frame.brilliantPathway
-                        ? (light ? RGB(171, 176, 181) : RGB(69, 75, 81))
-                        : (light ? RGB(240, 202, 109) : RGB(202, 151, 73));
-                }
-                if (checkedKing.valid() && square == checkedKing)
-                    squareColor = frame.brilliantPathway ? RGB(148, 91, 91) : RGB(205, 92, 84);
-
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
-
-                if (displayRow == 7)
-                {
-                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
-                    RECT coordRect{ left + squareSize - std::max(18, squareSize / 4),
-                        top + squareSize - std::max(18, squareSize / 4),
-                        left + squareSize - 2, top + squareSize - 1 };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
-                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
-                    GifDrawCenteredText(dc, fileText, coordRect, smallFont, coordColor,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-                if (displayCol == 0)
-                {
-                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
-                    RECT coordRect{ left + 2, top + 1,
-                        left + std::max(18, squareSize / 4), top + std::max(18, squareSize / 4) };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
-                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
-                    GifDrawCenteredText(dc, rankText, coordRect, smallFont, coordColor,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-        }
-
-        if ((mp4ExportShowArrows_ || frame.brilliantPathway) && frame.hasSuggestedArrow &&
-            frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
-        {
-            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo,
-                boardLeft, boardTop, squareSize);
-        }
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Piece& piece = frame.board[boardRow][boardCol];
-                if (piece.type == PieceType::None)
-                    continue;
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                ExportDrawPiece(dc, piece, squareRect, pieceFont, mp4ExportUseAssetPieces_);
-            }
-        }
-
-        if (frame.hasQualityMarker && frame.to.valid())
-        {
-            const int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
-            const int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
-            const int badgeSize = std::max(24, squareSize / 3);
-            RECT badgeRect{
-                boardLeft + (displayCol + 1) * squareSize - badgeSize - 5,
-                boardTop + displayRow * squareSize + 5,
-                boardLeft + (displayCol + 1) * squareSize - 5,
-                boardTop + displayRow * squareSize + 5 + badgeSize
-            };
-            const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(frame.qualityKind, frame.engineTopMove);
-            if (sprite && sprite->valid())
-                GifDrawSpriteRect(dc, *sprite, badgeRect, 0);
-        }
+        ExportDrawBoard(dc, frame, boardLeft, boardTop, squareSize,
+            pieceFont, smallFont, mp4ExportUseAssetPieces_,
+            mp4ExportShowArrows_ || frame.brilliantPathway,
+            true, false);
 
         RECT boardBorder{ boardLeft - 1, boardTop - 1,
             boardLeft + boardSize + 1, boardTop + boardSize + 1 };
@@ -24729,7 +27124,8 @@ private:
 
         RECT bottomMaterialRect{ boardLeft, boardTop + boardSize + materialGap,
             boardLeft + boardSize, boardTop + boardSize + materialGap + materialRowH };
-        ExportDrawCapturedMaterialRow(dc, frame.board, topSide, bottomSideAdvantage,
+        ExportDrawCapturedMaterialRow(dc, frame.board, frame.boardVariant, topSide, bottomSideAdvantage,
+            topSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             bottomMaterialRect, materialCountFont, materialPieceFont, materialAdvantageFont,
             mp4ExportUseAssetPieces_);
 
@@ -25005,12 +27401,12 @@ private:
         };
         Mp4DrawPanel(dc, boardCard, RGB(27, 31, 35), RGB(67, 73, 79), 12);
 
-        const PieceColor bottomSide = playerColor_;
+        const PieceColor bottomSide = ExportPerspective(frame);
         const PieceColor topSide = Opponent(bottomSide);
         const int topSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, topSide));
+            BoardMaterialAdvantageForSide(frame.board, topSide, frame.boardVariant));
         const int bottomSideAdvantage = std::max(0,
-            BoardMaterialAdvantageForSide(frame.board, bottomSide));
+            BoardMaterialAdvantageForSide(frame.board, bottomSide, frame.boardVariant));
         const RECT topMaterialRect{
             boardLeft,
             boardTop - materialGap - materialRowH,
@@ -25018,104 +27414,15 @@ private:
             boardTop - materialGap
         };
         ExportDrawCapturedMaterialRow(
-            dc, frame.board, bottomSide, topSideAdvantage,
+            dc, frame.board, frame.boardVariant, bottomSide, topSideAdvantage,
+            bottomSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             topMaterialRect, materialCountFont, materialPieceFont,
             materialAdvantageFont, mp4ExportUseAssetPieces_);
 
-        Square checkedKing{};
-        if (IsKingInCheck(frame.board, frame.turn))
-            checkedKing = FindKing(frame.board, frame.turn);
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Square square{ boardRow, boardCol };
-                const bool light = ((boardRow + boardCol) % 2) == 0;
-                COLORREF squareColor = frame.brilliantPathway
-                    ? (light ? RGB(207, 210, 213) : RGB(103, 108, 113))
-                    : (light ? RGB(240, 217, 181) : RGB(181, 136, 99));
-                if ((frame.from.valid() && square == frame.from) || (frame.to.valid() && square == frame.to))
-                {
-                    squareColor = frame.brilliantPathway
-                        ? (light ? RGB(171, 176, 181) : RGB(69, 75, 81))
-                        : (light ? RGB(240, 202, 109) : RGB(202, 151, 73));
-                }
-                if (checkedKing.valid() && square == checkedKing)
-                    squareColor = frame.brilliantPathway ? RGB(148, 91, 91) : RGB(205, 92, 84);
-
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                GifFillRect(dc, squareRect.left, squareRect.top, squareRect.right, squareRect.bottom, squareColor);
-
-                if (displayRow == 7)
-                {
-                    const wchar_t fileText[2] = { static_cast<wchar_t>(L'a' + boardCol), 0 };
-                    RECT coordRect{ left + squareSize - std::max(18, squareSize / 4), top + squareSize - std::max(18, squareSize / 4),
-                        left + squareSize - 2, top + squareSize - 1 };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
-                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
-                    GifDrawCenteredText(dc, fileText, coordRect, smallFont,
-                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-                if (displayCol == 0)
-                {
-                    const wchar_t rankText[2] = { static_cast<wchar_t>(L'8' - boardRow), 0 };
-                    RECT coordRect{ left + 2, top + 1, left + std::max(18, squareSize / 4), top + std::max(18, squareSize / 4) };
-                    const COLORREF coordColor = frame.brilliantPathway
-                        ? (light ? RGB(88, 94, 100) : RGB(224, 227, 230))
-                        : (light ? RGB(181, 136, 99) : RGB(240, 217, 181));
-                    GifDrawCenteredText(dc, rankText, coordRect, smallFont,
-                        coordColor, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
-        }
-
-        if ((mp4ExportShowArrows_ || frame.brilliantPathway) && frame.hasSuggestedArrow && frame.suggestedArrowFrom.valid() && frame.suggestedArrowTo.valid())
-            GifDrawArrow(dc, frame.suggestedArrowFrom, frame.suggestedArrowTo, boardLeft, boardTop, squareSize);
-
-        for (int displayRow = 0; displayRow < 8; ++displayRow)
-        {
-            for (int displayCol = 0; displayCol < 8; ++displayCol)
-            {
-                const int boardRow = playerColor_ == PieceColor::Black ? 7 - displayRow : displayRow;
-                const int boardCol = playerColor_ == PieceColor::Black ? 7 - displayCol : displayCol;
-                const Piece& piece = frame.board[boardRow][boardCol];
-                if (piece.type == PieceType::None)
-                    continue;
-                const int left = boardLeft + displayCol * squareSize;
-                const int top = boardTop + displayRow * squareSize;
-                const RECT squareRect{ left, top, left + squareSize, top + squareSize };
-                ExportDrawPiece(dc, piece, squareRect, pieceFont, mp4ExportUseAssetPieces_);
-            }
-        }
-
-        if (frame.hasQualityMarker && frame.to.valid())
-        {
-            int displayRow = playerColor_ == PieceColor::Black ? 7 - frame.to.row : frame.to.row;
-            int displayCol = playerColor_ == PieceColor::Black ? 7 - frame.to.col : frame.to.col;
-            const int badgeSize = std::max(22, squareSize / 3);
-            RECT badgeRect{ boardLeft + (displayCol + 1) * squareSize - badgeSize - 5,
-                boardTop + displayRow * squareSize + 5,
-                boardLeft + (displayCol + 1) * squareSize - 5,
-                boardTop + displayRow * squareSize + 5 + badgeSize };
-            const GifPieceSprite* sprite = GifQualitySpriteForMoveQuality(frame.qualityKind, frame.engineTopMove);
-            if (sprite && sprite->valid())
-                GifDrawSpriteRect(dc, *sprite, badgeRect, 0);
-            else
-            {
-                HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-                HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-                SetDCBrushColor(dc, GifColorRefFromBadgeColor(frame.qualityKind, frame.engineTopMove));
-                Ellipse(dc, badgeRect.left, badgeRect.top, badgeRect.right, badgeRect.bottom);
-                SelectObject(dc, oldPen);
-                SelectObject(dc, oldBrush);
-            }
-        }
+        ExportDrawBoard(dc, frame, boardLeft, boardTop, squareSize,
+            pieceFont, smallFont, mp4ExportUseAssetPieces_,
+            mp4ExportShowArrows_ || frame.brilliantPathway,
+            true, false);
 
         RECT boardBorder{ boardLeft - 1, boardTop - 1, boardLeft + boardSize + 1, boardTop + boardSize + 1 };
         FrameRect(dc, &boardBorder, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -25127,7 +27434,8 @@ private:
             boardTop + boardSize + materialGap + materialRowH
         };
         ExportDrawCapturedMaterialRow(
-            dc, frame.board, topSide, bottomSideAdvantage,
+            dc, frame.board, frame.boardVariant, topSide, bottomSideAdvantage,
+            topSide == PieceColor::White ? frame.checkersInitialWhiteCount : frame.checkersInitialBlackCount,
             bottomMaterialRect, materialCountFont, materialPieceFont,
             materialAdvantageFont, mp4ExportUseAssetPieces_);
 
@@ -26054,25 +28362,20 @@ private:
         EnableWindow(exportGifButton_, FALSE);
         HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
 
-        engineStatusText_ = L"Preparing MP4 analysis frames...";
+        engineStatusText_ = L"Preparing MP4 frames from stored move analysis...";
         UpdateGameStatus();
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 
-        bool analysisOk = true;
-        const bool mp4NeedsAnalysis = mp4ExportEvaluatePosition_ || mp4ExportShowBrilliantPathway_;
-        if (mp4NeedsAnalysis)
-        {
-            analysisOk = EnsureExportFrameEvaluationData(
-                frames,
-                true,
-                mp4ExportShowLines_ || mp4ExportShowBrilliantPathway_,
-                mp4ExportShowArrows_ || mp4ExportShowBrilliantPathway_);
-        }
         if (mp4ExportShowEloAccuracy_)
             PopulateGifFrameAccuracySummaries(frames);
         BrilliantPathwayInsertStats pathwayStats;
         if (mp4ExportShowBrilliantPathway_)
             pathwayStats = InsertBrilliantPathwayFrames(frames);
+        ExpandExportAnimationFrames(
+            frames,
+            mp4ExportPieceAnimations_,
+            mp4ExportSmoothEval_,
+            ClampInt(mp4ExportFps_ / 8, 5, 12));
 
         const int maxPly = static_cast<int>(history_.size());
         const int selectedStartPly = ClampInt(mp4ExportStartPly_, 0, maxPly);
@@ -26162,8 +28465,6 @@ private:
                         L" without a complete verified continuation";
                 }
             }
-            if (mp4NeedsAnalysis && !analysisOk)
-                engineStatusText_ += L" (some missing evaluations/pathways could not be generated)";
             if (mp4ExportEmbedPgn_ && !metadataOk)
                 engineStatusText_ += L" (PGN metadata could not be embedded)";
         }
@@ -26485,19 +28786,16 @@ private:
 
         EnableWindow(exportGifButton_, FALSE);
         HCURSOR previousCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
-        bool analysisOk = true;
-        const bool gifNeedsAnalysis = gifExportEvaluatePosition_ || gifExportShowBrilliantPathway_;
-        if (gifNeedsAnalysis)
-            analysisOk = EnsureExportFrameEvaluationData(
-                frames,
-                true,
-                gifExportShowLines_ || gifExportShowBrilliantPathway_,
-                gifExportEvaluatePosition_ || gifExportShowBrilliantPathway_);
         if (gifExportShowEloAccuracy_)
             PopulateGifFrameAccuracySummaries(frames);
         BrilliantPathwayInsertStats pathwayStats;
         if (gifExportShowBrilliantPathway_)
             pathwayStats = InsertBrilliantPathwayFrames(frames);
+        ExpandExportAnimationFrames(
+            frames,
+            gifExportPieceAnimations_,
+            gifExportSmoothEval_,
+            6);
         const bool ok = WriteAnimatedGif(path, frames);
         SetCursor(previousCursor);
         EnableWindow(exportGifButton_, TRUE);
@@ -26514,8 +28812,6 @@ private:
                         L" skipped because the game completed the line";
                 }
             }
-            if (gifNeedsAnalysis && !analysisOk)
-                engineStatusText_ += L" (eval fallback unavailable for some positions)";
         }
         else
         {
@@ -26567,7 +28863,7 @@ private:
 
         if (TrimAscii(pgnText).empty())
         {
-            engineStatusText_ = L"Clipboard does not contain PGN text";
+            engineStatusText_ = L"Clipboard does not contain PGN / PDN text";
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -27642,7 +29938,8 @@ private:
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter = L"PGN files (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
+        ofn.lpstrFilter = L"PGN / PDN files (*.pgn;*.pdn)\0*.pgn;*.pdn\0PGN files (*.pgn)\0*.pgn\0PDN files (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0";
+        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -27654,7 +29951,7 @@ private:
         _wfopen_s(&file, path, L"rb");
         if (!file)
         {
-            engineStatusText_ = L"Could not open PGN";
+            engineStatusText_ = L"Could not open PGN / PDN";
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -27851,8 +30148,168 @@ private:
         return true;
     }
 
+    static std::vector<std::string> TokenizePdnMoves(const std::string& pdn)
+    {
+        std::vector<std::string> tokens = TokenizePgnMoves(pdn);
+        for (std::string& token : tokens)
+        {
+            token = TrimAscii(token);
+            while (!token.empty() && (token.back() == '!' || token.back() == '?'))
+                token.pop_back();
+            token = TrimAscii(token);
+        }
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [](const std::string& token) {
+            return token.empty();
+            }), tokens.end());
+        return tokens;
+    }
+
+    static bool LooksLikePdnText(const std::string& text)
+    {
+        if (!PgnTagValue(text, "GameType").empty())
+            return true;
+
+        const std::string fen = TrimAscii(PgnTagValue(text, "FEN"));
+        if (fen.size() >= 2 && (fen[0] == 'W' || fen[0] == 'w' || fen[0] == 'B' || fen[0] == 'b') && fen[1] == ':')
+            return true;
+
+        const std::vector<std::string> tokens = TokenizePdnMoves(text);
+        for (const std::string& token : tokens)
+        {
+            std::vector<Square> path;
+            bool capture = false;
+            if (TryParseCheckersPathToken(Utf8ToWide(token), path, capture))
+                return true;
+            // The first actual non-checkers move token indicates ordinary PGN.
+            if (!token.empty())
+                return false;
+        }
+        return false;
+    }
+
+    void LoadPdnText(const std::string& pdn)
+    {
+        if (appMode_ == AppMode::RemotePlay)
+        {
+            engineStatusText_ = L"Remote Play supports Standard chess only. Exit Remote Play before loading PDN.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        ++engineSearchToken_;
+        ++positionAnalysisToken_;
+        ++moveAnalysisToken_;
+        ++pgnMoveAnalysisToken_;
+        ++variationAnalysisToken_;
+        StopActiveAnalysisSearches();
+        engineThinking_ = false;
+        analysisThinking_ = false;
+        pgnMoveAnalysisActive_ = false;
+        pgnMoveAnalysisRestartPending_ = false;
+        analysisRestartPending_ = false;
+
+        boardVariant_ = BoardVariant::Checkers;
+        SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+        SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_CHECKED, 0);
+        ResetBoard();
+
+        const std::string setup = PgnTagValue(pdn, "SetUp");
+        const std::string startFen = PgnTagValue(pdn, "FEN");
+        if (!startFen.empty() && (setup.empty() || setup == "1"))
+        {
+            Board parsed{};
+            PieceColor turn = PieceColor::Black;
+            if (!ParseCheckersPdnFen(startFen, parsed, turn))
+            {
+                engineStatusText_ = L"PDN custom start/FEN was invalid; loading from the standard checkers start instead.";
+            }
+            else
+            {
+                board_ = parsed;
+                initialBoard_ = parsed;
+                viewedBoard_ = parsed;
+                currentTurn_ = turn;
+                viewedPly_ = -1;
+                castlingRights_ = CastlingRights{};
+                enPassantTarget_ = {};
+                halfmoveClock_ = 0;
+                fullmoveNumber_ = 1;
+                history_.clear();
+                lastMoveFromSquare_ = {};
+                lastMoveToSquare_ = {};
+                ClearMoveQualityStats();
+            }
+        }
+
+        const std::vector<std::string> tokens = TokenizePdnMoves(pdn);
+        int loaded = 0;
+        for (const std::string& token : tokens)
+        {
+            std::vector<Square> path;
+            bool capture = false;
+            if (!TryParseCheckersPathToken(Utf8ToWide(token), path, capture))
+            {
+                engineStatusText_ = L"PDN load stopped at move token: " + Utf8ToWide(token);
+                break;
+            }
+
+            const CheckersMove* legal = FindLegalCheckersMoveByPath(path);
+            if (!legal)
+            {
+                engineStatusText_ = L"PDN load stopped at illegal checkers move: " + Utf8ToWide(token);
+                break;
+            }
+
+            MakeCheckersMove(*legal, true, false);
+            ++loaded;
+        }
+
+        if (loaded == static_cast<int>(tokens.size()))
+        {
+            engineStatusText_ = L"Loaded PDN: " + std::to_wstring(loaded) + L" ply";
+        }
+
+        boardEditedPosition_ = false;
+        viewedPly_ = -1;
+        viewedBoard_ = board_;
+        ClearSelection();
+        ClearLiveMoveBadge();
+        UpdateMoveNavButtons();
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        RebuildMoveQualityStats();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+
+        if (WantsMoveReviewAnalysis())
+        {
+            ++positionAnalysisToken_;
+            AnalyzeAllUnanalyzedMoves();
+        }
+        else
+        {
+            StartPositionAnalysis(BuildFen());
+        }
+        MaybeStartEngineMove();
+    }
+
     void LoadPgnText(const std::string& pgn)
     {
+        if (LooksLikePdnText(pgn))
+        {
+            LoadPdnText(pgn);
+            return;
+        }
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            boardVariant_ = BoardVariant::Standard;
+            SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+        }
+
         const std::vector<std::string> tokens = TokenizePgnMoves(pgn);
         const std::string customStartFen = PgnCustomStartFen(pgn);
         const bool hasCustomStart = !customStartFen.empty() && !IsNormalPgnStartFen(customStartFen);
@@ -28025,7 +30482,8 @@ private:
             ~StartGuard() { flag = false; }
         } guard(maybeStartEngineMoveActive_);
 
-        if (appMode_ == AppMode::AnalyzePosition || appMode_ == AppMode::NoOperation)
+        if (appMode_ == AppMode::AnalyzePosition || appMode_ == AppMode::NoOperation ||
+            appMode_ == AppMode::CustomPlay)
             return;
         UpdateGameClockFromTick();
         if (gameOver_ || engineThinking_)
@@ -28089,6 +30547,16 @@ private:
             slot = EngineSlotForSide(currentTurn_);
         }
 
+        if (!EngineSlotSupportsBoardVariant(slot, boardVariant_))
+        {
+            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
+                ? L"Checkers play requires a selected engine whose display name contains 4checkers."
+                : L"A 4checkers engine cannot play or evaluate a chess/fog board.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
         StockfishEngine* searchEngine = slot == 2 ? &secondaryEngine_ : &engine_;
         const bool ready = slot == 2 ? secondaryEngineReady_ : engineReady_;
         if (!ready || !searchEngine->IsRunning())
@@ -28099,8 +30567,18 @@ private:
             return;
         }
 
-        const std::string fen = BuildFen();
-        const EngineSettings settings = slot == 2 ? ReadSecondaryEngineSettings() : ReadPrimaryEngineSettings();
+        const BoardVariant variantAtStart = boardVariant_;
+        const std::string fen = EnginePositionForVariant(BuildFen(), variantAtStart, playerColor_);
+        EngineSettings settings = slot == 2 ? ReadSecondaryEngineSettings() : ReadPrimaryEngineSettings();
+        if (variantAtStart != BoardVariant::Standard)
+        {
+            // Human-move heuristics inspect normal chess geometry and must not
+            // reinterpret fog-masked or PDN-FEN positions. The selected engine's
+            // native best move / MultiPV output remains fully supported.
+            settings.humanMove = false;
+            settings.humanTime = false;
+            settings.instantReply = false;
+        }
         EngineSettings instantProbeSettings = ReadSecondaryEngineSettings();
         instantProbeSettings.maximumStrength = true;
         instantProbeSettings.depth = 8;
@@ -28115,7 +30593,8 @@ private:
         Board instantReplyBoard{};
         PieceColor instantReplyTurn = PieceColor::None;
         Square instantReplyEp{};
-        const bool instantReplyBoardParsed = ChesskitParseFenBoard(fen, instantReplyBoard, instantReplyTurn, instantReplyEp);
+        const bool instantReplyBoardParsed = variantAtStart == BoardVariant::Standard &&
+            ChesskitParseFenBoard(fen, instantReplyBoard, instantReplyTurn, instantReplyEp);
         const bool instantReplyPositionInCheck = instantReplyBoardParsed && IsKingInCheck(instantReplyBoard, instantReplyTurn);
 
         Square instantReplyTarget{};
@@ -28124,7 +30603,9 @@ private:
         const bool instantPromotionEnabled = settings.instantReply && settings.instantReplyConditions[kInstantReplyConditionPromotion];
         const bool instantReplyRecaptureCandidate = instantRecaptureEnabled && LastMoveWasOpponentCaptureOfCurrentSide(&instantReplyTarget);
         const bool instantProbeHasEnabledCheck = instantRecaptureEnabled || instantMateEnabled || instantPromotionEnabled;
-        const bool instantProbeAvailable = settings.instantReply && instantProbeHasEnabledCheck && secondaryEngineReady_ && secondaryEngine_.IsRunning();
+        const bool instantProbeAvailable = variantAtStart == BoardVariant::Standard && settings.instantReply &&
+            instantProbeHasEnabledCheck && secondaryEngineReady_ && secondaryEngine_.IsRunning() &&
+            EngineSlotSupportsBoardVariant(2, variantAtStart);
         const unsigned int token = ++engineSearchToken_;
 
         engineThinking_ = true;
@@ -28139,7 +30620,8 @@ private:
         else if (slot == 1 && (settings.humanMove || settings.humanTime))
             moveMultiPv = HumanMultiPvForElo(settings.humanElo);
 
-        std::thread([this, fen, settings, instantProbeSettings, token, searchEngine, slot, moveMultiPv, instantProbeAvailable, instantReplyRecaptureCandidate, instantReplyTarget, instantReplyBoard, instantReplyTurn, instantReplyPositionInCheck]() {
+        std::thread([this, fen, settings, instantProbeSettings, token, searchEngine, slot, moveMultiPv, instantProbeAvailable, instantReplyRecaptureCandidate, instantReplyTarget, instantReplyBoard, instantReplyTurn, instantReplyPositionInCheck, variantAtStart]() {
+            (void)variantAtStart;
             StockfishSearchResult search;
             bool instantReplyUsed = false;
             bool instantProbeSkipHumanTime = false;
@@ -28390,7 +30872,11 @@ private:
 
         MoveRecord& record = history_[static_cast<size_t>(historyIndex)];
         if (!record.to.valid())
-            record.to = UciToSquare(record.uci, 2);
+        {
+            Square parsedFrom{};
+            TryVariantMoveEndpoints(record.uci, record.boardVariant, parsedFrom, record.to);
+        }
+        record.analysisEngineName = SelectedEngineDisplayName(reply->engineSlot);
 
         if (reply->hasScore)
         {
@@ -28432,15 +30918,16 @@ private:
         if (!topMove.empty())
             record.bestMoveUci = topMove;
 
-        if (!topMove.empty() && topMove != record.uci)
+        if (!topMove.empty() && !VariantMoveTextEqual(topMove, record.uci, record.boardVariant))
         {
-            record.hasSuggestedArrow = true;
-            record.suggestedArrowDepth = std::max(record.suggestedArrowDepth, reply->reachedDepth);
-            record.suggestedArrowFrom = UciToSquare(topMove, 0);
-            record.suggestedArrowTo = UciToSquare(topMove, 2);
+            record.hasSuggestedArrow = TryVariantMoveEndpoints(
+                topMove, record.boardVariant, record.suggestedArrowFrom, record.suggestedArrowTo);
+            record.suggestedArrowDepth = record.hasSuggestedArrow
+                ? std::max(record.suggestedArrowDepth, reply->reachedDepth)
+                : 0;
         }
 
-        if (IsMoveByBookIndex(historyIndex))
+        if (record.boardVariant == BoardVariant::Standard && IsMoveByBookIndex(historyIndex))
         {
             record.qualityKind = MoveQualityKind::ByTheBook;
             record.engineTopMove = false;
@@ -28455,7 +30942,7 @@ private:
 
             if (!topMove.empty())
             {
-                engineTopMove = topMove == record.uci;
+                engineTopMove = VariantMoveTextEqual(topMove, record.uci, record.boardVariant);
                 comparedAgainstSearchLines = !reply->lines.empty() && !reply->lines[0].pv.empty();
 
                 if (!engineTopMove && comparedAgainstSearchLines)
@@ -28467,7 +30954,8 @@ private:
 
                     for (const StockfishSearchLine& line : reply->lines)
                     {
-                        if (line.pv.empty() || FirstMoveFromPv(line.pv) != record.uci)
+                        if (line.pv.empty() || !VariantMoveTextEqual(
+                            FirstMoveFromPv(line.pv), record.uci, record.boardVariant))
                             continue;
 
                         playedWhiteScore = ScoreForComparison(line.hasMate, line.whiteMate, line.whiteScoreCp);
@@ -28521,9 +31009,15 @@ private:
             }
 
             record.hasQualityMarker = record.qualityKind != MoveQualityKind::None && record.qualityKind != MoveQualityKind::AnalysisUnavailable;
+            record.hasAccuracyLoss = record.hasQualityMarker;
+            record.accuracyLossCp = AccuracySummaryLossCp(lossCp);
+            record.hasAccuracyWinPercentage = record.hasQualityMarker;
+            record.accuracyWinPercentageLoss = ChesskitApproxWinPercentageLossFromCpLoss(lossCp);
+            record.moveAccuracyPercent = MoveAccuracyFromWinPercentageLoss(record.accuracyWinPercentageLoss);
         }
 
         RebuildMoveQualityStats();
+        RecalculateGameAccuracySummary();
 
         if (!IsViewingHistory() && historyIndex == static_cast<int>(history_.size()) - 1)
         {
@@ -28613,6 +31107,54 @@ private:
 
         if (appMode_ == AppMode::RemotePlay && IsRemotePlayAsEngineEnabled() && RemoteShouldEvaluate())
             ApplyRemoteEngineMoveSearchToCurrentAnalysis(reply);
+
+        if (boardVariant_ == BoardVariant::Checkers)
+        {
+            std::vector<Square> path;
+            bool capture = false;
+            if (reply->uciMove.empty() ||
+                !TryParseCheckersPathToken(Utf8ToWide(reply->uciMove), path, capture))
+            {
+                engineStatusText_ = L"4checkers engine returned an invalid PDN move: " +
+                    Utf8ToWide(reply->uciMove);
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+
+            const CheckersMove* legal = FindLegalCheckersMoveByPath(path);
+            if (!legal)
+            {
+                engineStatusText_ = L"4checkers engine move is not legal in the current PDN position: " +
+                    Utf8ToWide(reply->uciMove);
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+
+            const CheckersMove chosen = *legal;
+            MakeCheckersMove(chosen);
+            const int historyIndex = static_cast<int>(history_.size()) - 1;
+            MarkEngineMoveQualityFast(historyIndex, reply);
+            ClearSelection();
+
+            if (appMode_ == AppMode::PlayStockfish)
+                StartPositionAnalysis(BuildFen());
+
+            engineStatusText_ = reply->engineSlot == 2
+                ? L"Secondary 4checkers engine played "
+                : L"Primary 4checkers engine played ";
+            engineStatusText_ += Utf8ToWide(reply->uciMove);
+            if (reply->reachedDepth > 0)
+            {
+                engineStatusText_ += L" | depth ";
+                engineStatusText_ += std::to_wstring(reply->reachedDepth);
+            }
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            MaybeStartEngineMove();
+            return;
+        }
 
         Move move;
         if (!reply->uciMove.empty() && FindLegalMoveFromUci(reply->uciMove, move))
@@ -28899,11 +31441,12 @@ private:
     std::array<HWND, kInstantReplyConditionCount> instantReplyConditionChecks_{};
     std::array<HWND, kGifExportSettingEditCount> gifExportSettingEdits_{};
     HWND gifExportUseAssetPiecesCheck_ = nullptr;
-    HWND gifExportEvaluatePositionCheck_ = nullptr;
     HWND gifExportShowLinesCheck_ = nullptr;
     HWND gifExportEmbedPgnCheck_ = nullptr;
     HWND gifExportShowEloAccuracyCheck_ = nullptr;
     HWND gifExportShowBrilliantPathwayCheck_ = nullptr;
+    HWND gifExportPieceAnimationsCheck_ = nullptr;
+    HWND gifExportSmoothEvalCheck_ = nullptr;
     int gifExportWidth_ = 640;
     int gifExportHeight_ = 720;
     int gifExportMoveDelayMs_ = 650;
@@ -28912,16 +31455,16 @@ private:
     double gifExportBrilliantPauseMultiplier_ = 2.0;
     double gifExportBlunderPauseMultiplier_ = 1.0;
     bool gifExportUseAssetPieces_ = true;
-    bool gifExportEvaluatePosition_ = false;
     bool gifExportShowLines_ = false;
     bool gifExportEmbedPgn_ = true;
     bool gifExportShowEloAccuracy_ = true;
     bool gifExportShowBrilliantPathway_ = false;
+    bool gifExportPieceAnimations_ = true;
+    bool gifExportSmoothEval_ = true;
 
     // MP4 exporter mirrors every GIF setting and adds video/layout controls.
     std::array<HWND, kMp4ExportSettingEditCount> mp4ExportSettingEdits_{};
     HWND mp4ExportUseAssetPiecesCheck_ = nullptr;
-    HWND mp4ExportEvaluatePositionCheck_ = nullptr;
     HWND mp4ExportShowLinesCheck_ = nullptr;
     HWND mp4ExportEmbedPgnCheck_ = nullptr;
     HWND mp4ExportShowEloAccuracyCheck_ = nullptr;
@@ -28933,6 +31476,8 @@ private:
     HWND mp4ExportShowBrilliantPathwayCheck_ = nullptr;
     HWND mp4ExportIncludeAudioCheck_ = nullptr;
     HWND mp4ExportYoutubeShortsCheck_ = nullptr;
+    HWND mp4ExportPieceAnimationsCheck_ = nullptr;
+    HWND mp4ExportSmoothEvalCheck_ = nullptr;
     int mp4ExportWidth_ = 1920;
     int mp4ExportHeight_ = 1080;
     int mp4ExportFps_ = 60;
@@ -28947,7 +31492,6 @@ private:
     int mp4ExportStartPly_ = 0;
     int mp4ExportEndPly_ = -1;
     bool mp4ExportUseAssetPieces_ = true;
-    bool mp4ExportEvaluatePosition_ = true;
     bool mp4ExportShowLines_ = true;
     bool mp4ExportEmbedPgn_ = true;
     bool mp4ExportShowEloAccuracy_ = true;
@@ -28959,6 +31503,8 @@ private:
     bool mp4ExportShowBrilliantPathway_ = false;
     bool mp4ExportIncludeAudio_ = true;
     bool mp4ExportYoutubeShorts_ = false;
+    bool mp4ExportPieceAnimations_ = true;
+    bool mp4ExportSmoothEval_ = true;
 
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
@@ -28968,7 +31514,16 @@ private:
     HWND modeAnalyzePositionRadio_ = nullptr;
     HWND modeEngineVsEngineRadio_ = nullptr;
     HWND modeRemotePlayRadio_ = nullptr;
+    HWND modeCustomPlayRadio_ = nullptr;
     HWND modeNoOperationRadio_ = nullptr;
+    HWND boardConfigMoveLabel_ = nullptr;
+    HWND boardConfigMoveEdit_ = nullptr;
+    HWND boardConfigApplyButton_ = nullptr;
+    HWND boardVariantStandardRadio_ = nullptr;
+    HWND boardVariantFogRadio_ = nullptr;
+    HWND boardVariantCheckersRadio_ = nullptr;
+    HWND pieceAnimationsCheck_ = nullptr;
+    HWND smoothEvalCheck_ = nullptr;
     HWND showLinesCheck_ = nullptr;
     HWND linesCountEdit_ = nullptr;
     HWND randomizeLinesCheck_ = nullptr;
@@ -29174,6 +31729,8 @@ private:
     Move pendingPromotionMove_{};
     PieceColor pendingPromotionColor_ = PieceColor::None;
     std::vector<Move> selectedMoves_;
+    std::vector<CheckersMove> selectedCheckersMoves_;
+    mutable CheckersMove checkersMoveScratch_{};
     std::vector<MoveRecord> history_;
     std::vector<OpeningEntry> openingBook_;
     std::wstring statusText_ = L"White to move";
@@ -29184,6 +31741,22 @@ private:
     MoveQualityKind lastMoveQualityKind_ = MoveQualityKind::None;
     bool lastMoveWasEngineTopChoice_ = false;
     AppMode appMode_ = AppMode::PlayStockfish;
+    BoardVariant boardVariant_ = BoardVariant::Standard;
+    bool pieceAnimationsEnabled_ = true;
+    bool smoothEvalEnabled_ = true;
+    bool livePieceAnimationActive_ = false;
+    DWORD livePieceAnimationStartTick_ = 0;
+    DWORD livePieceAnimationDurationMs_ = 220;
+    Board livePieceAnimationBaseBoard_{};
+    Piece livePieceAnimationPiece_{};
+    Square livePieceAnimationFrom_{};
+    Square livePieceAnimationTo_{};
+    std::vector<Square> livePieceAnimationPath_;
+    bool smoothEvalAnimating_ = false;
+    double smoothEvalDisplayedCp_ = 0.0;
+    double smoothEvalTargetCp_ = 0.0;
+    DWORD smoothEvalLastTick_ = 0;
+    Square forcedCheckersContinuation_{};
     bool remoteEvalEnabled_ = false;
     bool remoteExtensionConnected_ = false;
     DWORD remoteLastPollTick_ = 0;
@@ -29345,6 +31918,11 @@ private:
     float consolePanelWidth_ = 0.0f;
     float consolePanelHeight_ = 0.0f;
     bool consolePanelVisible_ = false;
+    float boardConfiguratorLeft_ = 0.0f;
+    float boardConfiguratorTop_ = 0.0f;
+    float boardConfiguratorWidth_ = 0.0f;
+    float boardConfiguratorHeight_ = 0.0f;
+    bool boardConfiguratorVisible_ = false;
     bool interactiveResize_ = false;
 
     static constexpr int bishopDirections_[4][2] = {
