@@ -64,20 +64,18 @@
 #pragma comment(lib, "mfuuid.lib")
 #pragma comment(lib, "Evr.lib")
 
-// v83 update, deliberately based on the distortion-free v73 dashboard/UI source:
-// - preserves every v82 Board Configurator, animation, Fog, Checkers, PDN, GIF, and MP4 feature
-// - fixes Play White in Checkers/Play Stockfish by always scheduling Black's opening engine move
-//   independently of whether the separately selected analysis engine supports the board variant
-// - shows every checker landing square in a capture chain and lets any shown landing trigger the
-//   corresponding complete legal chain; normal destinations and single captures remain clickable
-// - makes Custom play remove an opposing checker when a dragged/clicked move jumps over it, while
-//   still allowing unrestricted checker relocation to any playable square
-// - renders captured checker discs on the live material rails and in GIF/MP4 output, and counts
-//   every remaining checker (man or king) as one point for the displayed +N material advantage
+// v84 update, deliberately based on the distortion-free v73 dashboard/UI source:
+// - preserves every v83 Board Configurator, animation, Fog, Checkers, PDN, GIF, and MP4 feature
+// - adds a Board Configurator "Force Jump" Checkers toggle, enabled by default for standard
+//   compulsory-capture play and optionally disabled for the house-rule variant
+// - when Force Jump is off, legal move generation exposes both complete capture chains and normal
+//   checker moves; once a capture is chosen, its complete multi-jump path is still mandatory
+// - advertises the rule to compatible 4checkers engines through the UCI check option ForceJump
+//   and records/restores the rule in PDN with a ForceJump tag
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v83_CheckersPlayMaterialHints_20260718";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v84_CheckersForceJump_20260718";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -162,6 +160,7 @@ static constexpr int ID_BOARD_VARIANT_FOG_RADIO = 1067;
 static constexpr int ID_BOARD_VARIANT_CHECKERS_RADIO = 1068;
 static constexpr int ID_PIECE_ANIMATIONS_CHECK = 1069;
 static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
+static constexpr int ID_FORCE_JUMP_CHECK = 1071;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
@@ -350,6 +349,14 @@ static std::string TrimAscii(const std::string& text)
     while (last > first && std::isspace(static_cast<unsigned char>(text[last - 1])))
         --last;
     return text.substr(first, last - first);
+}
+
+static std::string LowerAsciiText(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+        });
+    return text;
 }
 
 static std::string ReadUtf8TextFile(const std::wstring& path)
@@ -629,6 +636,8 @@ struct EngineSettings
     bool randomizeLines = false;
     int randomizeLineCount = 1;
     std::string eloOptionName = "UCI_Elo";
+    bool forceJump = true;
+    bool sendForceJumpOption = false;
     int humanElo = 2400;
     int humanDepthOffset = 0;
 };
@@ -660,6 +669,7 @@ struct EngineCandidate
     int eloMin = 0;
     int eloMax = 0;
     std::string eloOptionName = "UCI_Elo";
+    bool hasForceJumpOption = false;
     std::vector<CustomUciOption> customOptions;
     bool startupReady = true;
 };
@@ -751,7 +761,8 @@ static bool IsKnownAutomatedUciOptionName(const std::string& name)
         lower == "move overhead" ||
         lower == "slow mover" ||
         lower == "minimum thinking time" ||
-        lower == "skill level";
+        lower == "skill level" ||
+        lower == "forcejump";
 }
 
 static bool TryParseUciEloRangeLine(const std::string& line, int& minElo, int& maxElo, std::string& eloOptionName)
@@ -858,13 +869,14 @@ static bool ReadPipeAvailable(HANDLE pipe, std::string& out)
     return true;
 }
 
-static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& displayName, bool& hasEloRange, int& eloMin, int& eloMax, std::string& eloOptionName, std::vector<CustomUciOption>& customOptions, DWORD timeoutMs = kUciEngineLoadTimeoutMs)
+static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& displayName, bool& hasEloRange, int& eloMin, int& eloMax, std::string& eloOptionName, bool& hasForceJumpOption, std::vector<CustomUciOption>& customOptions, DWORD timeoutMs = kUciEngineLoadTimeoutMs)
 {
     displayName.clear();
     hasEloRange = false;
     eloMin = 0;
     eloMax = 0;
     eloOptionName = "UCI_Elo";
+    hasForceJumpOption = false;
     customOptions.clear();
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -976,32 +988,47 @@ static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& display
                 idName = TrimAscii(line.substr(8));
             else
             {
-                int parsedMin = eloMin;
-                int parsedMax = eloMax;
-                std::string parsedEloOption = eloOptionName;
-                if (TryParseUciEloRangeLine(line, parsedMin, parsedMax, parsedEloOption))
+                std::string parsedOptionName;
+                std::string parsedOptionType;
+                std::string parsedOptionDefault;
+                const bool parsedOption = TryParseUciOptionLineParts(
+                    line, parsedOptionName, parsedOptionType, parsedOptionDefault);
+                if (parsedOption && _stricmp(parsedOptionName.c_str(), "ForceJump") == 0)
                 {
-                    hasEloRange = true;
-                    eloMin = parsedMin;
-                    eloMax = parsedMax;
-                    eloOptionName = parsedEloOption;
+                    // ForceJump is a client-managed Checkers rule option. Keep it out
+                    // of the generic custom-option editor so the Board Configurator is
+                    // the single source of truth. Engines should advertise it as check.
+                    hasForceJumpOption = _stricmp(parsedOptionType.c_str(), "check") == 0;
                 }
                 else
                 {
-                    CustomUciOption customOption;
-                    if (TryParseCustomUciOptionLine(line, customOption))
+                    int parsedMin = eloMin;
+                    int parsedMax = eloMax;
+                    std::string parsedEloOption = eloOptionName;
+                    if (TryParseUciEloRangeLine(line, parsedMin, parsedMax, parsedEloOption))
                     {
-                        bool duplicate = false;
-                        for (const CustomUciOption& existing : customOptions)
+                        hasEloRange = true;
+                        eloMin = parsedMin;
+                        eloMax = parsedMax;
+                        eloOptionName = parsedEloOption;
+                    }
+                    else
+                    {
+                        CustomUciOption customOption;
+                        if (TryParseCustomUciOptionLine(line, customOption))
                         {
-                            if (_stricmp(existing.name.c_str(), customOption.name.c_str()) == 0)
+                            bool duplicate = false;
+                            for (const CustomUciOption& existing : customOptions)
                             {
-                                duplicate = true;
-                                break;
+                                if (_stricmp(existing.name.c_str(), customOption.name.c_str()) == 0)
+                                {
+                                    duplicate = true;
+                                    break;
+                                }
                             }
+                            if (!duplicate && customOptions.size() < static_cast<size_t>(kMaxCustomOptionInputs))
+                                customOptions.push_back(customOption);
                         }
-                        if (!duplicate && customOptions.size() < static_cast<size_t>(kMaxCustomOptionInputs))
-                            customOptions.push_back(customOption);
                     }
                 }
             }
@@ -1113,9 +1140,10 @@ static void AddDetectedUciExeMatches(const std::wstring& directory, const std::w
         int eloMin = 0;
         int eloMax = 0;
         std::string eloOptionName = "UCI_Elo";
+        bool hasForceJumpOption = false;
         std::vector<CustomUciOption> customOptions;
-        if (TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, customOptions))
-            out.push_back(EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, customOptions });
+        if (TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions))
+            out.push_back(EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions });
     } while (FindNextFileW(find, &data));
 
     FindClose(find);
@@ -1495,7 +1523,7 @@ public:
         return WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs);
     }
 
-    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, const std::string& eloOptionName = "UCI_Elo")
+    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, const std::string& eloOptionName = "UCI_Elo", bool sendForceJumpOption = false, bool forceJump = true)
     {
         std::lock_guard<std::mutex> lock(ioMutex_);
         StockfishSearchResult result;
@@ -1543,6 +1571,8 @@ public:
         threads = ClampInt(threads, 1, 512);
         SendLineUnlocked("setoption name Threads value " + std::to_string(threads));
         SendLineUnlocked("setoption name MultiPV value " + std::to_string(multiPv));
+        if (sendForceJumpOption)
+            SendLineUnlocked(std::string("setoption name ForceJump value ") + (forceJump ? "true" : "false"));
         SendLineUnlocked("isready");
         if (!WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs))
             return result;
@@ -1691,6 +1721,8 @@ public:
         const int threads = ClampInt(settings.threads, 1, 512);
         SendLineUnlocked("setoption name Threads value " + std::to_string(threads));
         SendLineUnlocked("setoption name MultiPV value " + std::to_string(multiPv));
+        if (settings.sendForceJumpOption)
+            SendLineUnlocked(std::string("setoption name ForceJump value ") + (settings.forceJump ? "true" : "false"));
         SendLineUnlocked("isready");
         if (!WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs))
             return result;
@@ -3361,6 +3393,40 @@ private:
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (id == ID_FORCE_JUMP_CHECK)
+            {
+                forceJumpEnabled_ = forceJumpCheck_ &&
+                    SendMessageW(forceJumpCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                ClearSelection();
+
+                // Invalidate any move selected under the previous rule. The old
+                // worker result is discarded by token, while the next queued search
+                // receives the new ForceJump option when the engine advertises it.
+                ++engineSearchToken_;
+                engineThinking_ = false;
+                engine_.RequestStopSearch();
+                secondaryEngine_.RequestStopSearch();
+                // Clear only the boolean request for the replacement search. The
+                // generation increment remains visible to the old worker, so it
+                // still stops while the new worker starts with a clean request.
+                engine_.ClearStopSearchRequest();
+                secondaryEngine_.ClearStopSearchRequest();
+                engineStatusText_ = forceJumpEnabled_
+                    ? L"Force Jump enabled: a capture is compulsory whenever one exists."
+                    : L"Force Jump disabled: normal checker moves remain legal when captures exist.";
+
+                if (boardVariant_ == BoardVariant::Checkers &&
+                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+                {
+                    RequestAnalysisRestartDeferred(L"Force Jump rule changed", true);
+                    ScheduleMaybeStartEngineMove();
+                }
+
+                UpdateControlEnabledState();
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (id == ID_LINES_COUNT_EDIT)
             {
                 if (HIWORD(wParam) == EN_CHANGE)
@@ -4328,6 +4394,7 @@ private:
         boardVariantCheckersRadio_ = CreateWindowExW(0, L"BUTTON", L"Checkers", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_CHECKERS_RADIO), instance_, nullptr);
         pieceAnimationsCheck_ = CreateWindowExW(0, L"BUTTON", L"Piece animations", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_PIECE_ANIMATIONS_CHECK), instance_, nullptr);
         smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
+        forceJumpCheck_ = CreateWindowExW(0, L"BUTTON", L"Force Jump", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_FORCE_JUMP_CHECK), instance_, nullptr);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(secondaryMaxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -4337,6 +4404,7 @@ private:
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(pieceAnimationsCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(smoothEvalCheck_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(forceJumpCheck_, BM_SETCHECK, BST_CHECKED, 0);
         LoadUciConfigFiles();
         LoadUciConfigEditorText();
         UpdateUciConfigSwitchButtonText();
@@ -6033,6 +6101,9 @@ private:
             EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardConfigApplyButton_)
             EnableWindow(boardConfigApplyButton_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (forceJumpCheck_)
+            EnableWindow(forceJumpCheck_,
+                (appMode_ != AppMode::RemotePlay && boardVariant_ == BoardVariant::Checkers) ? TRUE : FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -7731,6 +7802,9 @@ private:
         FillClockSettings(settings);
         settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(primaryEngineCombo_);
+        settings.forceJump = forceJumpEnabled_;
+        settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
+            SelectedEngineSupportsForceJump(primaryEngineCombo_);
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
         settings.humanMove = IsHumanMoveEnabled();
@@ -7754,6 +7828,9 @@ private:
         FillClockSettings(settings);
         settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(secondaryEngineCombo_);
+        settings.forceJump = forceJumpEnabled_;
+        settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
+            SelectedEngineSupportsForceJump(secondaryEngineCombo_);
         settings.moveDelayMs = ReadMoveDelayMs();
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
@@ -8090,6 +8167,16 @@ private:
         return ContainsCaseInsensitive(candidate->displayName, L"4checkers");
     }
 
+    static bool CandidateSupportsForceJump(const EngineCandidate* candidate)
+    {
+        return candidate && candidate->hasForceJumpOption;
+    }
+
+    bool SelectedEngineSupportsForceJump(HWND combo) const
+    {
+        return CandidateSupportsForceJump(SelectedEngineCandidate(combo));
+    }
+
     bool EngineSlotSupportsBoardVariant(int slot, BoardVariant variant) const
     {
         HWND combo = slot == 2 ? secondaryEngineCombo_ : primaryEngineCombo_;
@@ -8097,7 +8184,15 @@ private:
         if (!candidate)
             return false;
         const bool checkersEngine = CandidateIs4Checkers(candidate);
-        return variant == BoardVariant::Checkers ? checkersEngine : !checkersEngine;
+        if (variant == BoardVariant::Checkers)
+        {
+            // Standard compulsory-capture Checkers remains compatible with older
+            // 4checkers engines. The optional-capture house rule requires an engine
+            // that explicitly advertises the ForceJump check option.
+            return checkersEngine &&
+                (forceJumpEnabled_ || CandidateSupportsForceJump(candidate));
+        }
+        return !checkersEngine;
     }
 
     bool AnalysisSelectionSupportsBoardVariant(BoardVariant variant) const
@@ -8107,7 +8202,10 @@ private:
         if (!candidate)
             return false;
         const bool checkersEngine = CandidateIs4Checkers(candidate);
-        return variant == BoardVariant::Checkers ? checkersEngine : !checkersEngine;
+        if (variant == BoardVariant::Checkers)
+            return checkersEngine &&
+            (forceJumpEnabled_ || CandidateSupportsForceJump(candidate));
+        return !checkersEngine;
     }
 
     const EngineCandidate* SelectedEngineCandidate(HWND combo) const
@@ -8972,14 +9070,15 @@ private:
                 int eloMin = 0;
                 int eloMax = 0;
                 std::string eloOptionName = "UCI_Elo";
+                bool hasForceJumpOption = false;
                 std::vector<CustomUciOption> customOptions;
 
                 // A startup row stays named "(loading...)" until the engine has
                 // completed both UCI discovery and the final isready/readyok gate.
-                const bool ok = TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, customOptions, 0);
+                const bool ok = TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions, 0);
                 if (ok && !closing_.load() && hwnd_)
                 {
-                    EngineCandidate* candidate = new EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, customOptions };
+                    EngineCandidate* candidate = new EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions };
                     candidate->startupReady = true;
                     PostMessageW(hwnd_, WM_STARTUP_ENGINE_READY, static_cast<WPARAM>(token), reinterpret_cast<LPARAM>(candidate));
                 }
@@ -9498,7 +9597,7 @@ private:
         for (HWND control : {
             boardConfigMoveLabel_, boardConfigMoveEdit_, boardConfigApplyButton_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
-                pieceAnimationsCheck_, smoothEvalCheck_ })
+                forceJumpCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
         {
             SetBoardConfiguratorControlVisible(control, visible);
         }
@@ -9525,7 +9624,11 @@ private:
         int y = top + 64;
         move(boardVariantStandardRadio_, left, y, width, 22); y += 25;
         move(boardVariantFogRadio_, left, y, width, 22); y += 25;
-        move(boardVariantCheckersRadio_, left, y, width, 22); y += 35;
+        const int checkersLabelW = std::min(width, std::max(92, width / 2));
+        move(boardVariantCheckersRadio_, left, y, checkersLabelW, 22);
+        move(forceJumpCheck_, left + checkersLabelW, y,
+            std::max(1, width - checkersLabelW), 22);
+        y += 35;
         move(pieceAnimationsCheck_, left, y, width, 22); y += 25;
         move(smoothEvalCheck_, left, y, width, 22);
     }
@@ -9584,7 +9687,9 @@ private:
             std::wstring help;
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                help = L"Checkers input: 9-13, 22x15, or board coordinates. Only engines whose name contains 4checkers may evaluate or play.";
+                help = forceJumpEnabled_
+                    ? L"Checkers input: 9-13 or 22x15. Force Jump is on, so a capture is compulsory. Compatible engines receive ForceJump=true."
+                    : L"House-rule Checkers: quiet moves remain legal during a capture. Compatible engines receive ForceJump=false.";
             }
             else if (appMode_ == AppMode::CustomPlay)
             {
@@ -13825,7 +13930,7 @@ private:
                 CollectCheckersCapturesRecursive(state, from, piece, { from }, {}, captures);
             }
         }
-        if (!captures.empty())
+        if (!captures.empty() && forceJumpEnabled_)
             return captures;
 
         std::vector<CheckersMove> normal;
@@ -13856,6 +13961,14 @@ private:
                     normal.push_back(std::move(move));
                 }
             }
+        }
+        if (!forceJumpEnabled_ && !captures.empty())
+        {
+            // House-rule mode: preserve complete capture chains, but also expose
+            // ordinary moves for every checker. A selected capture still carries
+            // its entire forced continuation in one CheckersMove path.
+            captures.insert(captures.end(), normal.begin(), normal.end());
+            return captures;
         }
         return normal;
     }
@@ -14819,9 +14932,16 @@ private:
             analysisLinePvs_.clear();
             analysisArrowFrom_ = {};
             analysisArrowTo_ = {};
-            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
-                ? L"Checkers selected. Choose a 4checkers engine to play or evaluate this board."
-                : L"Chess/Fog selected. Choose a chess engine; 4checkers engines are blocked here.";
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                engineStatusText_ = forceJumpEnabled_
+                    ? L"Checkers selected. Choose a 4checkers engine to play or evaluate this board."
+                    : L"Optional-capture Checkers requires a 4checkers engine that advertises option name ForceJump type check.";
+            }
+            else
+            {
+                engineStatusText_ = L"Chess/Fog selected. Choose a chess engine; 4checkers engines are blocked here.";
+            }
         }
         else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
         {
@@ -19770,7 +19890,9 @@ private:
                 settings.clockEnabled,
                 settings.whiteTimeMs,
                 settings.blackTimeMs,
-                settings.eloOptionName
+                settings.eloOptionName,
+                settings.sendForceJumpOption,
+                settings.forceJump
             );
             result.retryAttempts = attempts - 1;
 
@@ -19967,9 +20089,16 @@ private:
         if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
         {
             analysisThinking_ = false;
-            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
-                ? L"Checkers analysis requires an engine whose display name contains 4checkers."
-                : L"This board requires a chess engine; 4checkers engines are reserved for Checkers mode.";
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                engineStatusText_ = forceJumpEnabled_
+                    ? L"Checkers analysis requires an engine whose display name contains 4checkers."
+                    : L"Optional-capture analysis requires a 4checkers engine that advertises the ForceJump check option.";
+            }
+            else
+            {
+                engineStatusText_ = L"This board requires a chess engine; 4checkers engines are reserved for Checkers mode.";
+            }
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -24292,6 +24421,7 @@ private:
         pdn << "[White \"" << PgnHeaderName(PieceColor::White) << "\"]\n";
         pdn << "[Result \"" << result << "\"]\n";
         pdn << "[GameType \"21,B,8,8,N1,0\"]\n";
+        pdn << "[ForceJump \"" << (forceJumpEnabled_ ? "1" : "0") << "\"]\n";
         if (!IsStandardCheckersStartingBoard(initialBoard_))
         {
             const PieceColor startTurn = history_.empty() ? currentTurn_ : history_.front().mover;
@@ -30213,6 +30343,14 @@ private:
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_CHECKED, 0);
+
+        const std::string forceJumpTag = LowerAsciiText(TrimAscii(PgnTagValue(pdn, "ForceJump")));
+        forceJumpEnabled_ = forceJumpTag.empty() ||
+            (forceJumpTag != "0" && forceJumpTag != "false" &&
+                forceJumpTag != "off" && forceJumpTag != "no");
+        if (forceJumpCheck_)
+            SendMessageW(forceJumpCheck_, BM_SETCHECK,
+                forceJumpEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
         ResetBoard();
 
         const std::string setup = PgnTagValue(pdn, "SetUp");
@@ -30549,9 +30687,16 @@ private:
 
         if (!EngineSlotSupportsBoardVariant(slot, boardVariant_))
         {
-            engineStatusText_ = boardVariant_ == BoardVariant::Checkers
-                ? L"Checkers play requires a selected engine whose display name contains 4checkers."
-                : L"A 4checkers engine cannot play or evaluate a chess/fog board.";
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                engineStatusText_ = forceJumpEnabled_
+                    ? L"Checkers play requires a selected engine whose display name contains 4checkers."
+                    : L"Optional-capture play requires a 4checkers engine that advertises option name ForceJump type check.";
+            }
+            else
+            {
+                engineStatusText_ = L"A 4checkers engine cannot play or evaluate a chess/fog board.";
+            }
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
@@ -30641,7 +30786,9 @@ private:
                     false,
                     0,
                     0,
-                    instantProbeSettings.eloOptionName);
+                    instantProbeSettings.eloOptionName,
+                    instantProbeSettings.sendForceJumpOption,
+                    instantProbeSettings.forceJump);
                 instantProbeElapsedMs = quick.elapsedMs;
 
                 if (!quick.engineError && !quick.timedOut && !quick.abandoned)
@@ -31524,6 +31671,7 @@ private:
     HWND boardVariantCheckersRadio_ = nullptr;
     HWND pieceAnimationsCheck_ = nullptr;
     HWND smoothEvalCheck_ = nullptr;
+    HWND forceJumpCheck_ = nullptr;
     HWND showLinesCheck_ = nullptr;
     HWND linesCountEdit_ = nullptr;
     HWND randomizeLinesCheck_ = nullptr;
@@ -31744,6 +31892,7 @@ private:
     BoardVariant boardVariant_ = BoardVariant::Standard;
     bool pieceAnimationsEnabled_ = true;
     bool smoothEvalEnabled_ = true;
+    bool forceJumpEnabled_ = true;
     bool livePieceAnimationActive_ = false;
     DWORD livePieceAnimationStartTick_ = 0;
     DWORD livePieceAnimationDurationMs_ = 220;
