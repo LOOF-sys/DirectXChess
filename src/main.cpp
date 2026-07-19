@@ -129,10 +129,22 @@
 // - immediately schedules Black's engine opening when the human swaps to White
 // - keeps the old Primary/Secondary color swap exclusively for Engine 1v1
 // - makes primary-engine side labels reflect the actual Play Engine opponent color
+// v93 Board Edit side-to-move preservation:
+// - treats Board Edit mutations as setup operations rather than played moves
+// - preserves the existing side to move across copy, drag-swap, placement, deletion, and clear
+// - keeps Black to move after editing a freshly reset Checkers board
+// - keeps the actual next mover when editing an in-progress/custom position
+// - documents in the Board Edit status that edits do not consume or flip a turn
+// v94 Complex Checkers variant:
+// - adds a separate Complex Checkers mode that uses the existing Checkers rules and 4checkers protocol
+// - starts each side with 16 ordinary checkers filling the complete back two ranks
+// - keeps Black as the opening side regardless of player color or board orientation
+// - preserves the variant through PDN tags, history, navigation, Board Edit, GIF, and MP4 export
+// - retains Force Jump, Majority wins, 64-square movement, captures, and promotion behavior
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v92_CheckersSwapTurnFix_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v94_ComplexCheckers_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -221,6 +233,7 @@ static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
 static constexpr int ID_FORCE_JUMP_CHECK = 1071;
 static constexpr int ID_MAJORITY_CHECK = 1072;
 static constexpr int ID_SAVE_POSITION_BUTTON = 1073;
+static constexpr int ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO = 1074;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -2299,8 +2312,16 @@ enum class BoardVariant
 {
     Standard,
     FogOfWar,
-    Checkers
+    Checkers,
+    ComplexCheckers
 };
+
+static bool IsCheckersVariant(BoardVariant variant)
+{
+    return variant == BoardVariant::Checkers ||
+        variant == BoardVariant::ComplexCheckers;
+}
+
 
 enum class AppMode
 {
@@ -3472,13 +3493,16 @@ private:
             }
             if (id == ID_BOARD_VARIANT_STANDARD_RADIO ||
                 id == ID_BOARD_VARIANT_FOG_RADIO ||
-                id == ID_BOARD_VARIANT_CHECKERS_RADIO)
+                id == ID_BOARD_VARIANT_CHECKERS_RADIO ||
+                id == ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO)
             {
                 BoardVariant variant = BoardVariant::Standard;
                 if (id == ID_BOARD_VARIANT_FOG_RADIO)
                     variant = BoardVariant::FogOfWar;
                 else if (id == ID_BOARD_VARIANT_CHECKERS_RADIO)
                     variant = BoardVariant::Checkers;
+                else if (id == ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO)
+                    variant = BoardVariant::ComplexCheckers;
                 SetBoardVariant(variant, true);
                 return 0;
             }
@@ -3509,14 +3533,14 @@ private:
                 // A rule change invalidates the move currently being calculated.
                 // Start its replacement only after the old UCI worker has exited.
                 RequestPlayEngineRestartDeferred(L"Force Jump rule changed", 50,
-                    boardVariant_ == BoardVariant::Checkers &&
+                    IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation &&
                     appMode_ != AppMode::CustomPlay);
                 engineStatusText_ = forceJumpEnabled_
                     ? L"Force Jump enabled: a capture is compulsory whenever one exists."
                     : L"Force Jump disabled: normal checker moves remain legal when captures exist.";
 
-                if (boardVariant_ == BoardVariant::Checkers &&
+                if (IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
                 {
                     RequestAnalysisRestartDeferred(L"Force Jump rule changed", true);
@@ -3538,14 +3562,14 @@ private:
                 // repetition and disconnected square-colour complexes. Any
                 // in-flight result belongs to the previous ruleset.
                 RequestPlayEngineRestartDeferred(L"Majority rule changed", 50,
-                    boardVariant_ == BoardVariant::Checkers &&
+                    IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation &&
                     appMode_ != AppMode::CustomPlay);
                 engineStatusText_ = majorityEnabled_
                     ? L"Majority wins enabled: a Checkers draw is won by the side with more checkers; equal material remains drawn."
                     : L"Majority wins disabled: Checkers draws remain draws.";
 
-                if (boardVariant_ == BoardVariant::Checkers &&
+                if (IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
                 {
                     RequestAnalysisRestartDeferred(L"Majority rule changed", true);
@@ -4557,6 +4581,7 @@ private:
         boardVariantStandardRadio_ = CreateWindowExW(0, L"BUTTON", L"Standard", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_STANDARD_RADIO), instance_, nullptr);
         boardVariantFogRadio_ = CreateWindowExW(0, L"BUTTON", L"Fog of war", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_FOG_RADIO), instance_, nullptr);
         boardVariantCheckersRadio_ = CreateWindowExW(0, L"BUTTON", L"Checkers", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_CHECKERS_RADIO), instance_, nullptr);
+        boardVariantComplexCheckersRadio_ = CreateWindowExW(0, L"BUTTON", L"Complex Checkers", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO), instance_, nullptr);
         pieceAnimationsCheck_ = CreateWindowExW(0, L"BUTTON", L"Piece animations", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_PIECE_ANIMATIONS_CHECK), instance_, nullptr);
         smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
         forceJumpCheck_ = CreateWindowExW(0, L"BUTTON", L"Force Jump", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_FORCE_JUMP_CHECK), instance_, nullptr);
@@ -4568,6 +4593,7 @@ private:
         SendMessageW(playWhiteRadio_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(fullContinuousAnalysisCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(boardVariantComplexCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(pieceAnimationsCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(smoothEvalCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(forceJumpCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -5322,11 +5348,11 @@ private:
             // human or which direction the board is viewed. Keep that invariant
             // explicit here so a future orientation change cannot leak White-to-move
             // state into a freshly swapped Play Engine game.
-            if (boardVariant_ == BoardVariant::Checkers && history_.empty())
+            if (IsCheckersVariant(boardVariant_) && history_.empty())
                 currentTurn_ = PieceColor::Black;
 
             UpdateEngineSideLabels();
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 engineStatusText_ = playerColor_ == PieceColor::Black
                     ? L"Play Engine sides swapped: you are Black and move first; the primary engine is White."
@@ -6709,16 +6735,18 @@ private:
             EnableWindow(boardVariantFogRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardVariantCheckersRadio_)
             EnableWindow(boardVariantCheckersRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (boardVariantComplexCheckersRadio_)
+            EnableWindow(boardVariantComplexCheckersRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardConfigMoveEdit_)
             EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardConfigApplyButton_)
             EnableWindow(boardConfigApplyButton_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (forceJumpCheck_)
             EnableWindow(forceJumpCheck_,
-                (appMode_ != AppMode::RemotePlay && boardVariant_ == BoardVariant::Checkers) ? TRUE : FALSE);
+                (appMode_ != AppMode::RemotePlay && IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
         if (majorityCheck_)
             EnableWindow(majorityCheck_,
-                (appMode_ != AppMode::RemotePlay && boardVariant_ == BoardVariant::Checkers) ? TRUE : FALSE);
+                (appMode_ != AppMode::RemotePlay && IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -8680,10 +8708,10 @@ private:
         settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(primaryEngineCombo_);
         settings.forceJump = forceJumpEnabled_;
-        settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
+        settings.sendForceJumpOption = IsCheckersVariant(boardVariant_) &&
             SelectedEngineSupportsForceJump(primaryEngineCombo_);
         settings.majority = majorityEnabled_;
-        settings.sendMajorityOption = boardVariant_ == BoardVariant::Checkers &&
+        settings.sendMajorityOption = IsCheckersVariant(boardVariant_) &&
             SelectedEngineSupportsMajority(primaryEngineCombo_);
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
@@ -8709,10 +8737,10 @@ private:
         settings.retryLowerDepth = false;
         settings.eloOptionName = SelectedEngineEloOptionName(secondaryEngineCombo_);
         settings.forceJump = forceJumpEnabled_;
-        settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
+        settings.sendForceJumpOption = IsCheckersVariant(boardVariant_) &&
             SelectedEngineSupportsForceJump(secondaryEngineCombo_);
         settings.majority = majorityEnabled_;
-        settings.sendMajorityOption = boardVariant_ == BoardVariant::Checkers &&
+        settings.sendMajorityOption = IsCheckersVariant(boardVariant_) &&
             SelectedEngineSupportsMajority(secondaryEngineCombo_);
         settings.moveDelayMs = ReadMoveDelayMs();
         settings.randomizeLines = IsRandomizeLinesEnabled();
@@ -9099,7 +9127,7 @@ private:
         if (!candidate)
             return false;
         const bool checkersEngine = CandidateIs4Checkers(candidate);
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
         {
             // Standard compulsory-capture Checkers remains compatible with older
             // 4checkers engines. The optional-capture house rule requires an engine
@@ -9118,7 +9146,7 @@ private:
         if (!candidate)
             return false;
         const bool checkersEngine = CandidateIs4Checkers(candidate);
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
             return checkersEngine &&
             (forceJumpEnabled_ || CandidateSupportsForceJump(candidate)) &&
             (!majorityEnabled_ || CandidateSupportsMajority(candidate));
@@ -10630,7 +10658,7 @@ private:
         for (HWND control : {
             boardConfigMoveLabel_, boardConfigMoveEdit_, boardConfigApplyButton_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
-                forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
+                boardVariantComplexCheckersRadio_, forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
         {
             SetBoardConfiguratorControlVisible(control, visible);
         }
@@ -10655,9 +10683,15 @@ private:
         move(boardConfigApplyButton_, right - buttonW, top + 21, buttonW, 24);
 
         int y = top + 64;
-        move(boardVariantStandardRadio_, left, y, width, 22); y += 25;
-        move(boardVariantFogRadio_, left, y, width, 22); y += 25;
-        move(boardVariantCheckersRadio_, left, y, width, 22);
+        // Standard and Fog share one row so adding Complex Checkers does not push
+        // the animation controls below the configurator on compact windows.
+        const int variantGap = 6;
+        const int variantHalf = std::max(70, (width - variantGap) / 2);
+        move(boardVariantStandardRadio_, left, y, variantHalf, 22);
+        move(boardVariantFogRadio_, left + variantHalf + variantGap, y,
+            std::max(1, width - variantHalf - variantGap), 22); y += 25;
+        move(boardVariantCheckersRadio_, left, y, width, 22); y += 25;
+        move(boardVariantComplexCheckersRadio_, left, y, width, 22);
         y += 25;
         // Keep the two rule labels full-width. "Majority wins" was truncated when
         // the configurator was narrow and both checkboxes shared one row.
@@ -10719,9 +10753,12 @@ private:
         if (helpTop + 34.0f <= panel.bottom - 10.0f)
         {
             std::wstring help;
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
-                help = forceJumpEnabled_
+                help = boardVariant_ == BoardVariant::ComplexCheckers
+                    ? L"Complex Checkers starts with 16 checkers per side on the full back two ranks. "
+                    : L"";
+                help += forceJumpEnabled_
                     ? L"Checkers input: 9-13 or 22x15. Force Jump is on."
                     : L"House-rule Checkers: quiet moves remain legal during a capture.";
                 help += majorityEnabled_
@@ -10953,7 +10990,7 @@ private:
     {
         if (side == PieceColor::None)
             return 0;
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
         {
             // The visible material rail treats every checker as one point. A king
             // remains more valuable to engines, but it is still one physical piece
@@ -10998,7 +11035,7 @@ private:
         const float availableWidth = std::max(1.0f,
             boardSize_ - advantageReserve - (advantageReserve > 0.0f ? 6.0f : 0.0f));
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             const Board& displayed = DisplayBoardForDrawing();
             const int initialCount = CheckersPieceCountOnBoard(initialBoard_, capturedColor);
@@ -12490,7 +12527,7 @@ private:
         const Board& drawBoard = DisplayBoardForDrawing();
         const PieceColor drawTurn = DisplayTurnForDrawing();
         Square checkedKing{};
-        if (boardVariant_ != BoardVariant::Checkers && IsKingInCheck(drawBoard, drawTurn))
+        if (!IsCheckersVariant(boardVariant_) && IsKingInCheck(drawBoard, drawTurn))
             checkedKing = FindKing(drawBoard, drawTurn);
         const bool fogMode = boardVariant_ == BoardVariant::FogOfWar;
         FogVisibilityMask fogVisible{};
@@ -12573,7 +12610,7 @@ private:
         if (uiTextBrush_)
             uiTextBrush_->SetOpacity(0.78f);
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             coordFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             coordFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
@@ -12692,7 +12729,7 @@ private:
 
     void DrawMoveHints()
     {
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             ComPtr<IDWriteTextFormat> stepFormat;
             if (dwriteFactory_)
@@ -13021,7 +13058,7 @@ private:
     {
         if (piece.type == PieceType::None)
             return;
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             DrawCheckersPieceAtRect(piece, rect, opacity);
             return;
@@ -13649,7 +13686,7 @@ private:
             return true;
 
         if (appMode_ == AppMode::AnalyzePosition && variationActive_)
-            return boardVariant_ != BoardVariant::Checkers && piece.color == currentTurn_;
+            return !IsCheckersVariant(boardVariant_) && piece.color == currentTurn_;
 
         if (variationActive_)
             return false;
@@ -13821,7 +13858,7 @@ private:
 
         if (appMode_ == AppMode::CustomPlay)
         {
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 selected_ = playableDragFrom_;
                 selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
@@ -13846,7 +13883,7 @@ private:
                 SquareToUci(playableDragFrom_) + SquareToUci(destination));
         }
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             if (variationActive_)
             {
@@ -14025,7 +14062,7 @@ private:
 
     void ApplyVariationChosenCheckersMove(const CheckersMove& chosen)
     {
-        if (!variationActive_ || variationBaseVariant_ != BoardVariant::Checkers || !chosen.valid())
+        if (!variationActive_ || !IsCheckersVariant(variationBaseVariant_) || !chosen.valid())
             return;
 
         const std::string beforeFen = BuildCheckersPdnFen(board_, currentTurn_);
@@ -14111,7 +14148,7 @@ private:
             }
 
             selected_ = source;
-            if (variationBaseVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(variationBaseVariant_))
             {
                 selectedMoves_.clear();
                 selectedCheckersMoves_ = GenerateCheckersMovesFrom(source);
@@ -14191,7 +14228,7 @@ private:
             return;
         }
 
-        if (variationBaseVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(variationBaseVariant_))
         {
             const CheckersMove* chosen = FindSelectedCheckersMove(clicked);
             if (chosen)
@@ -14326,7 +14363,7 @@ private:
         {
             const Square from = selected_;
             bool applied = false;
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (const CheckersMove* shown = FindSelectedCheckersMove(clicked))
                 {
@@ -14376,7 +14413,7 @@ private:
             return;
         }
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             const CheckersMove* chosenCheckers = FindSelectedCheckersMove(clicked);
             if (chosenCheckers)
@@ -14445,7 +14482,18 @@ private:
         analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         ClearPlayableDrag();
         ClearPendingPremove();
-        currentTurn_ = PieceColor::White;
+
+        // Board Edit changes the position layout; it is not a played move. The old
+        // code forced White to move after every copy, drag-swap, placement, delete,
+        // or clear operation. That silently changed a freshly reset Checkers board
+        // from Black-to-move to White-to-move and made Play Engine start the wrong
+        // side. Preserve the current side exactly. The fallback is only defensive
+        // for malformed imported state where no side was assigned.
+        if (currentTurn_ == PieceColor::None)
+            currentTurn_ = IsCheckersVariant(boardVariant_)
+            ? PieceColor::Black
+            : PieceColor::White;
+
         castlingRights_ = CastlingRights{};
         enPassantTarget_ = {};
         halfmoveClock_ = 0;
@@ -14727,7 +14775,7 @@ private:
         {
             selected_ = square;
             selectedMoves_.clear();
-            selectedCheckersMoves_ = boardVariant_ == BoardVariant::Checkers && IsCheckersPiece(piece)
+            selectedCheckersMoves_ = IsCheckersVariant(boardVariant_) && IsCheckersPiece(piece)
                 ? GenerateCheckersMovesFrom(square)
                 : std::vector<CheckersMove>{};
             return;
@@ -14737,7 +14785,7 @@ private:
             return;
 
         selected_ = square;
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             selectedMoves_.clear();
             selectedCheckersMoves_ = GenerateCheckersMovesFrom(square);
@@ -15054,7 +15102,7 @@ private:
     {
         path.clear();
         bool capture = false;
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
         {
             if (!TryParseCheckersPathToken(Utf8ToWide(moveText), path, capture))
                 return false;
@@ -15088,7 +15136,7 @@ private:
 
     static bool VariantMoveTextEqual(const std::string& a, const std::string& b, BoardVariant variant)
     {
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
         {
             std::vector<Square> pathA;
             std::vector<Square> pathB;
@@ -15760,7 +15808,7 @@ private:
             ? SquareToUci(from) + SquareToUci(to)
             : std::string{};
         record.mover = mover;
-        record.customAction = boardVariant_ != BoardVariant::Checkers;
+        record.customAction = !IsCheckersVariant(boardVariant_);
         record.from = from;
         record.to = to;
         record.boardAfter = board_;
@@ -15867,7 +15915,7 @@ private:
         if (recordHistory)
         {
             MoveRecord record{};
-            record.boardVariant = BoardVariant::Checkers;
+            record.boardVariant = boardVariant_;
             record.san = CheckersMoveToPdn(move);
             record.uci = record.san;
             record.mover = mover;
@@ -15940,6 +15988,16 @@ private:
             SetBoardVariant(BoardVariant::Standard, true);
             return true;
         }
+        if (lower == L"checkers")
+        {
+            SetBoardVariant(BoardVariant::Checkers, true);
+            return true;
+        }
+        if (lower == L"complex-checkers" || lower == L"complex checkers")
+        {
+            SetBoardVariant(BoardVariant::ComplexCheckers, true);
+            return true;
+        }
         if (lower == L"reset")
         {
             SetBoardVariant(boardVariant_, true);
@@ -15955,7 +16013,7 @@ private:
                     piece = Piece{};
             initialBoard_ = board_;
             history_.clear();
-            currentTurn_ = boardVariant_ == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
+            currentTurn_ = IsCheckersVariant(boardVariant_) ? PieceColor::Black : PieceColor::White;
             castlingRights_ = CastlingRights{};
             enPassantTarget_ = {};
             halfmoveClock_ = 0;
@@ -15980,7 +16038,7 @@ private:
             const size_t space = command.find(L' ');
             const std::wstring targetText = TrimWideText(command.substr(space + 1));
             Square target{};
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (!TryParseCheckersPlacementToken(targetText, target))
                     return false;
@@ -16016,10 +16074,10 @@ private:
             case L'k': type = PieceType::King; break;
             default: return false;
             }
-            if (boardVariant_ == BoardVariant::Checkers && type != PieceType::Pawn && type != PieceType::King)
+            if (IsCheckersVariant(boardVariant_) && type != PieceType::Pawn && type != PieceType::King)
                 return false;
             Square target{};
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (!TryParseCheckersPlacementToken(targetToken, target))
                     return false;
@@ -16031,7 +16089,7 @@ private:
             return ApplySpawnOrDelete(Piece{ type, color }, target, false, WideToUtf8(command));
         }
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             std::vector<Square> path;
             bool capture = false;
@@ -16243,6 +16301,8 @@ private:
             variant == BoardVariant::FogOfWar ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK,
             variant == BoardVariant::Checkers ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(boardVariantComplexCheckersRadio_, BM_SETCHECK,
+            variant == BoardVariant::ComplexCheckers ? BST_CHECKED : BST_UNCHECKED, 0);
 
         if (resetPosition)
             ResetBoard();
@@ -16255,14 +16315,16 @@ private:
             analysisLinePvs_.clear();
             analysisArrowFrom_ = {};
             analysisArrowTo_ = {};
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (!forceJumpEnabled_)
                     engineStatusText_ = L"Optional-capture Checkers requires a 4checkers engine that advertises option name ForceJump type check.";
                 else if (majorityEnabled_)
                     engineStatusText_ = L"Majority Checkers requires a 4checkers engine that advertises option name Majority type check.";
                 else
-                    engineStatusText_ = L"Checkers selected. Choose a 4checkers engine to play or evaluate this board.";
+                    engineStatusText_ = boardVariant_ == BoardVariant::ComplexCheckers
+                    ? L"Complex Checkers selected: 16 checkers per side across the back two ranks. Choose a 4checkers engine."
+                    : L"Checkers selected. Choose a 4checkers engine to play or evaluate this board.";
             }
             else
             {
@@ -16299,7 +16361,19 @@ private:
             for (auto& piece : row)
                 piece = Piece{};
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (boardVariant_ == BoardVariant::ComplexCheckers)
+        {
+            // Chess-like density with checker movement: every square on each side's
+            // back two ranks contains a normal checker. Black still moves first.
+            for (int col = 0; col < 8; ++col)
+            {
+                board_[0][col] = { PieceType::Pawn, PieceColor::Black };
+                board_[1][col] = { PieceType::Pawn, PieceColor::Black };
+                board_[6][col] = { PieceType::Pawn, PieceColor::White };
+                board_[7][col] = { PieceType::Pawn, PieceColor::White };
+            }
+        }
+        else if (boardVariant_ == BoardVariant::Checkers)
         {
             for (int number = 1; number <= 12; ++number)
             {
@@ -16343,7 +16417,7 @@ private:
         viewedBoard_ = board_;
         viewedPly_ = -1;
 
-        currentTurn_ = boardVariant_ == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
+        currentTurn_ = IsCheckersVariant(boardVariant_) ? PieceColor::Black : PieceColor::White;
         initialBoard_ = board_;
         viewedBoard_ = board_;
         viewedPly_ = -1;
@@ -16637,12 +16711,13 @@ private:
             gameOver_ = false;
             statusText_ = L"Custom play | piece color chooses the mover | next stored turn: ";
             statusText_ += currentTurn_ == PieceColor::White ? L"White" : L"Black";
-            statusText_ += boardVariant_ == BoardVariant::Checkers ? L" | PDN checkers" :
+            statusText_ += IsCheckersVariant(boardVariant_)
+                ? (boardVariant_ == BoardVariant::ComplexCheckers ? L" | PDN complex-checkers" : L" | PDN checkers") :
                 (boardVariant_ == BoardVariant::FogOfWar ? L" | Fog of war" : L" | Standard board");
             return;
         }
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             if (!DrawsEnabled())
                 ClearOptionalDrawState();
@@ -17196,7 +17271,7 @@ private:
             {
                 if (piece.type == PieceType::None)
                     continue;
-                const int value = boardVariant_ == BoardVariant::Checkers
+                const int value = IsCheckersVariant(boardVariant_)
                     ? CheckersMaterialValue(piece.type)
                     : PieceValue(piece.type);
                 if (piece.color == color)
@@ -17863,7 +17938,7 @@ private:
 
     std::string BuildFen() const
     {
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
             return BuildCheckersPdnFen(board_, currentTurn_);
 
         std::ostringstream fen;
@@ -18016,7 +18091,7 @@ private:
             RequestPlayEngineRestartDeferred(L"game ended by repetition", 0, false);
             ClearRemoteMoveInFlight();
 
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 SetCheckersDrawOutcome(L"threefold repetition");
                 engineStatusText_ += L" Position repeated " + std::to_wstring(count) + L" times.";
@@ -21905,7 +21980,7 @@ private:
         if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
         {
             analysisThinking_ = false;
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (!forceJumpEnabled_)
                     engineStatusText_ = L"Optional-capture analysis requires a 4checkers engine that advertises the ForceJump check option.";
@@ -23185,14 +23260,16 @@ private:
         // Checkers uses PDN-FEN rather than chess FEN. Supporting it here makes
         // saved PV rows, history positions, and manually played what-if moves use
         // the same gray-board workflow as chess.
-        if (boardVariant_ == BoardVariant::Checkers ||
+        if (IsCheckersVariant(boardVariant_) ||
             (fen.size() >= 2 && (fen[0] == 'B' || fen[0] == 'W' || fen[0] == 'b' || fen[0] == 'w') && fen[1] == ':'))
         {
             Board parsed{};
             PieceColor turn = PieceColor::Black;
             if (!ParseCheckersPdnFen(fen, parsed, turn))
                 return false;
-            variationBaseVariant_ = BoardVariant::Checkers;
+            variationBaseVariant_ = IsCheckersVariant(boardVariant_)
+                ? boardVariant_
+                : BoardVariant::Checkers;
             variationBaseBoard_ = parsed;
             variationBaseTurn_ = turn;
             variationBaseCastling_ = CastlingRights{};
@@ -24339,7 +24416,7 @@ private:
         {
             Square from{};
             Square to{};
-            if (variationBaseVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(variationBaseVariant_))
             {
                 std::vector<Square> path;
                 bool capture = false;
@@ -24384,7 +24461,7 @@ private:
                 variationLastMoveSquare_ = to;
                 variationLastMoveKind_ = MoveQualityKind::Best;
                 variationLastMoveTop_ = true;
-                variationLastMoveText_ = variationBaseVariant_ == BoardVariant::Checkers
+                variationLastMoveText_ = IsCheckersVariant(variationBaseVariant_)
                     ? L"Checkers what-if move" : L"What-if move";
             }
         }
@@ -25805,6 +25882,7 @@ private:
             SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(boardVariantComplexCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         }
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
@@ -25898,7 +25976,7 @@ private:
             analysisWhiteArrowTo_ = {};
             analysisBlackArrowFrom_ = {};
             analysisBlackArrowTo_ = {};
-            engineStatusText_ = L"Board edit mode: right-click to place/delete pieces, or drag pieces to swap squares.";
+            engineStatusText_ = L"Board edit mode: right-click to place/delete pieces, or drag pieces to swap squares. Editing does not consume or change the side to move.";
             ClearSelection();
         }
         else
@@ -25928,7 +26006,7 @@ private:
             if (appMode_ == AppMode::PlayStockfish &&
                 currentTurn_ == engineColor_ && !gameOver_)
             {
-                engineStatusText_ = boardVariant_ == BoardVariant::Checkers
+                engineStatusText_ = IsCheckersVariant(boardVariant_)
                     ? L"Play White: waiting for the Black 4checkers opening move."
                     : L"Waiting for the engine move.";
                 ScheduleMaybeStartEngineMove();
@@ -26574,6 +26652,26 @@ private:
         return true;
     }
 
+
+    bool IsComplexCheckersStartingBoard(const Board& state) const
+    {
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                Piece expected{};
+                if (row <= 1)
+                    expected = Piece{ PieceType::Pawn, PieceColor::Black };
+                else if (row >= 6)
+                    expected = Piece{ PieceType::Pawn, PieceColor::White };
+                const Piece actual = state[row][col];
+                if (actual.type != expected.type || actual.color != expected.color)
+                    return false;
+            }
+        }
+        return true;
+    }
+
     std::string BuildPdnText() const
     {
         std::ostringstream pdn;
@@ -26584,7 +26682,9 @@ private:
         std::strftime(date, sizeof(date), "%Y.%m.%d", &local);
 
         const std::string result = CurrentPgnResult();
-        pdn << "[Event \"DirectXChess checkers game\"]\n";
+        pdn << (boardVariant_ == BoardVariant::ComplexCheckers
+            ? "[Event \"DirectXChess complex-checkers game\"]\n"
+            : "[Event \"DirectXChess checkers game\"]\n");
         pdn << "[Site \"Local\"]\n";
         pdn << "[Date \"" << date << "\"]\n";
         pdn << "[Round \"-\"]\n";
@@ -26592,9 +26692,16 @@ private:
         pdn << "[White \"" << PgnHeaderName(PieceColor::White) << "\"]\n";
         pdn << "[Result \"" << result << "\"]\n";
         pdn << "[GameType \"21,B,8,8,N1,0\"]\n";
+        pdn << "[Variant \"" << (boardVariant_ == BoardVariant::ComplexCheckers ? "Complex Checkers" : "Checkers") << "\"]\n";
+        pdn << "[ComplexCheckers \"" << (boardVariant_ == BoardVariant::ComplexCheckers ? "1" : "0") << "\"]\n";
         pdn << "[ForceJump \"" << (forceJumpEnabled_ ? "1" : "0") << "\"]\n";
         pdn << "[Majority \"" << (majorityEnabled_ ? "1" : "0") << "\"]\n";
-        if (!IsStandardCheckersStartingBoard(initialBoard_))
+        const bool standardStart = boardVariant_ == BoardVariant::ComplexCheckers
+            ? IsComplexCheckersStartingBoard(initialBoard_)
+            : IsStandardCheckersStartingBoard(initialBoard_);
+        // Complex Checkers is nonstandard PDN, so always embed its exact 64-square
+        // initial position even when it matches this client's default complex setup.
+        if (boardVariant_ == BoardVariant::ComplexCheckers || !standardStart)
         {
             const PieceColor startTurn = history_.empty() ? currentTurn_ : history_.front().mover;
             pdn << "[SetUp \"1\"]\n";
@@ -26606,7 +26713,7 @@ private:
         bool firstCheckersMove = true;
         for (const MoveRecord& record : history_)
         {
-            if (record.boardVariant != BoardVariant::Checkers)
+            if (!IsCheckersVariant(record.boardVariant))
                 continue;
             if (record.mover == PieceColor::Black)
                 pdn << moveNumber << ". ";
@@ -26623,7 +26730,7 @@ private:
 
     std::string BuildPgnText() const
     {
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
             return BuildPdnText();
         std::ostringstream pgn;
 
@@ -26634,7 +26741,7 @@ private:
         std::strftime(date, sizeof(date), "%Y.%m.%d", &local);
 
         const bool explicitCustomHistory = std::any_of(history_.begin(), history_.end(), [](const MoveRecord& record) {
-            return record.boardVariant != BoardVariant::Checkers && record.customAction;
+            return !IsCheckersVariant(record.boardVariant) && record.customAction;
             });
         const std::string result = explicitCustomHistory ? "*" : CurrentPgnResult();
         pgn << "[Event \"DirectXChess game\"]\n";
@@ -26695,7 +26802,7 @@ private:
         if (drawByRepetition_)
             return "1/2-1/2";
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             if (IsCheckersDisconnectedComplexDraw(board_))
             {
@@ -26740,7 +26847,7 @@ private:
                 GlobalUnlock(memory);
                 SetClipboardData(CF_UNICODETEXT, memory);
                 memory = nullptr;
-                engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"PDN copied to clipboard" : L"PGN copied to clipboard";
+                engineStatusText_ = IsCheckersVariant(boardVariant_) ? L"PDN copied to clipboard" : L"PGN copied to clipboard";
             }
         }
         if (memory)
@@ -26753,17 +26860,17 @@ private:
     void SavePgnToFileDialog()
     {
         wchar_t path[MAX_PATH]{};
-        wcscpy_s(path, boardVariant_ == BoardVariant::Checkers ? L"game.pdn" : L"game.pgn");
+        wcscpy_s(path, IsCheckersVariant(boardVariant_) ? L"game.pdn" : L"game.pgn");
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter = boardVariant_ == BoardVariant::Checkers
+        ofn.lpstrFilter = IsCheckersVariant(boardVariant_)
             ? L"PDN files (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0"
             : L"PGN files (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
+        ofn.lpstrDefExt = IsCheckersVariant(boardVariant_) ? L"pdn" : L"pgn";
 
         if (!GetSaveFileNameW(&ofn))
             return;
@@ -26773,13 +26880,13 @@ private:
         _wfopen_s(&file, path, L"wb");
         if (!file)
         {
-            engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"Could not save PDN" : L"Could not save PGN";
+            engineStatusText_ = IsCheckersVariant(boardVariant_) ? L"Could not save PDN" : L"Could not save PGN";
         }
         else
         {
             fwrite(pgn.data(), 1, pgn.size(), file);
             fclose(file);
-            engineStatusText_ = boardVariant_ == BoardVariant::Checkers ? L"PDN saved" : L"PGN saved";
+            engineStatusText_ = IsCheckersVariant(boardVariant_) ? L"PDN saved" : L"PGN saved";
         }
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -26788,18 +26895,18 @@ private:
     void SavePositionToFileDialog()
     {
         wchar_t path[MAX_PATH]{};
-        wcscpy_s(path, boardVariant_ == BoardVariant::Checkers
+        wcscpy_s(path, IsCheckersVariant(boardVariant_)
             ? L"analysis-position.pdn" : L"analysis-position.pgn");
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter = boardVariant_ == BoardVariant::Checkers
+        ofn.lpstrFilter = IsCheckersVariant(boardVariant_)
             ? L"PDN position with analysis (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0"
             : L"PGN position with analysis (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
+        ofn.lpstrDefExt = IsCheckersVariant(boardVariant_) ? L"pdn" : L"pgn";
         if (!GetSaveFileNameW(&ofn))
             return;
 
@@ -26841,9 +26948,9 @@ private:
         const BoardVariant exportVariant = history_.empty() ? boardVariant_ : history_.front().boardVariant;
         std::string startPosition;
         Board initialBoard{};
-        PieceColor initialTurn = exportVariant == BoardVariant::Checkers ? PieceColor::Black : PieceColor::White;
+        PieceColor initialTurn = IsCheckersVariant(exportVariant) ? PieceColor::Black : PieceColor::White;
 
-        if (exportVariant == BoardVariant::Checkers)
+        if (IsCheckersVariant(exportVariant))
         {
             initialBoard = initialBoard_;
             if (!history_.empty())
@@ -26863,10 +26970,10 @@ private:
             }
         }
 
-        const int initialWhiteCheckers = exportVariant == BoardVariant::Checkers
+        const int initialWhiteCheckers = IsCheckersVariant(exportVariant)
             ? CheckersPieceCountOnBoard(initialBoard, PieceColor::White)
             : 12;
-        const int initialBlackCheckers = exportVariant == BoardVariant::Checkers
+        const int initialBlackCheckers = IsCheckersVariant(exportVariant)
             ? CheckersPieceCountOnBoard(initialBoard, PieceColor::Black)
             : 12;
 
@@ -26880,8 +26987,10 @@ private:
         initial.checkersInitialBlackCount = initialBlackCheckers;
         initial.turn = initialTurn;
         initial.fen = startPosition;
-        initial.caption = exportVariant == BoardVariant::Checkers
-            ? L"Checkers start position"
+        initial.caption = IsCheckersVariant(exportVariant)
+            ? (exportVariant == BoardVariant::ComplexCheckers
+                ? L"Complex Checkers start position"
+                : L"Checkers start position")
             : (IsNormalPgnStartFen(startPosition) ? L"Start position" : L"[Custom] start position");
         initial.turnStatusText = TurnStatusForColor(initial.turn);
         initial.hasClockSnapshot = IsClockEnabled();
@@ -26890,7 +26999,7 @@ private:
         frames.push_back(initial);
 
         int fullmove = 1;
-        if (exportVariant != BoardVariant::Checkers)
+        if (!IsCheckersVariant(exportVariant))
             fullmove = GifStartingFullmoveNumber(startPosition);
         Board previousBoard = initialBoard;
         for (const MoveRecord& record : history_)
@@ -26943,7 +27052,7 @@ private:
             frame.brilliantWhyText = record.brilliantWhyText;
 
             std::wstring prefix;
-            if (record.boardVariant == BoardVariant::Checkers)
+            if (IsCheckersVariant(record.boardVariant))
             {
                 if (record.mover == PieceColor::Black)
                     prefix = std::to_wstring(fullmove) + L". ";
@@ -26956,14 +27065,14 @@ private:
                 prefix = std::to_wstring(fullmove) + L"... ";
 
             frame.caption = prefix;
-            if (record.customAction && record.boardVariant != BoardVariant::Checkers)
+            if (record.customAction && !IsCheckersVariant(record.boardVariant))
                 frame.caption += record.mover == PieceColor::Black ? L"B:" : L"W:";
             frame.caption += Utf8ToWide(record.san);
             frames.push_back(std::move(frame));
             previousBoard = record.boardAfter;
 
-            if ((record.boardVariant == BoardVariant::Checkers && record.mover == PieceColor::White) ||
-                (record.boardVariant != BoardVariant::Checkers && record.mover == PieceColor::Black))
+            if ((IsCheckersVariant(record.boardVariant) && record.mover == PieceColor::White) ||
+                (!IsCheckersVariant(record.boardVariant) && record.mover == PieceColor::Black))
                 ++fullmove;
         }
 
@@ -28024,7 +28133,7 @@ private:
         bool useAssetPieces,
         BoardVariant variant) const
     {
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
             ExportDrawCheckersPiece(dc, piece, squareRect);
         else
             ExportDrawPiece(dc, piece, squareRect, pieceFont, useAssetPieces);
@@ -28055,7 +28164,7 @@ private:
             fogVisible = BuildFogVisibilityMask(frame.board, perspective);
 
         Square checkedKing{};
-        if (frame.boardVariant != BoardVariant::Checkers && IsKingInCheck(frame.board, frame.turn))
+        if (!IsCheckersVariant(frame.boardVariant) && IsKingInCheck(frame.board, frame.turn))
             checkedKing = FindKing(frame.board, frame.turn);
 
         for (int displayRow = 0; displayRow < 8; ++displayRow)
@@ -28105,7 +28214,7 @@ private:
                         ? (light ? RGB(118, 150, 86) : RGB(238, 238, 210))
                         : (light ? RGB(181, 136, 99) : RGB(240, 217, 181)));
 
-                if (frame.boardVariant == BoardVariant::Checkers)
+                if (IsCheckersVariant(frame.boardVariant))
                 {
                     if (IsCheckersPlayableSquare(square))
                     {
@@ -28258,7 +28367,7 @@ private:
             static_cast<int>(rowRect.right - rowRect.left) - advantageWidth -
             (advantageWidth > 0 ? 6 : 0));
 
-        if (variant == BoardVariant::Checkers)
+        if (IsCheckersVariant(variant))
         {
             int remaining = 0;
             for (const auto& boardRow : board)
@@ -32524,7 +32633,7 @@ private:
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
         ofn.lpstrFilter = L"PGN / PDN files (*.pgn;*.pdn)\0*.pgn;*.pdn\0PGN files (*.pgn)\0*.pgn\0PDN files (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0";
-        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
+        ofn.lpstrDefExt = IsCheckersVariant(boardVariant_) ? L"pdn" : L"pgn";
         ofn.lpstrFile = path;
         ofn.nMaxFile = MAX_PATH;
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
@@ -32797,10 +32906,17 @@ private:
         pgnMoveAnalysisRestartPending_ = false;
         analysisRestartPending_ = false;
 
-        boardVariant_ = BoardVariant::Checkers;
+        const std::string variantTag = LowerAsciiText(TrimAscii(PgnTagValue(pdn, "Variant")));
+        const std::string complexTag = LowerAsciiText(TrimAscii(PgnTagValue(pdn, "ComplexCheckers")));
+        const bool complexCheckers = variantTag.find("complex") != std::string::npos ||
+            complexTag == "1" || complexTag == "true" || complexTag == "yes" || complexTag == "on";
+        boardVariant_ = complexCheckers ? BoardVariant::ComplexCheckers : BoardVariant::Checkers;
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK,
+            boardVariant_ == BoardVariant::Checkers ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(boardVariantComplexCheckersRadio_, BM_SETCHECK,
+            boardVariant_ == BoardVariant::ComplexCheckers ? BST_CHECKED : BST_UNCHECKED, 0);
 
         const std::string forceJumpTag = LowerAsciiText(TrimAscii(PgnTagValue(pdn, "ForceJump")));
         forceJumpEnabled_ = forceJumpTag.empty() ||
@@ -32924,12 +33040,13 @@ private:
         if (explicitCustomPgn && appMode_ != AppMode::CustomPlay)
             OnAppModeChanged(AppMode::CustomPlay);
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             boardVariant_ = BoardVariant::Standard;
             SendMessageW(boardVariantStandardRadio_, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageW(boardVariantFogRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(boardVariantComplexCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         }
 
         const std::string customStartFen = PgnCustomStartFen(pgn);
@@ -33237,14 +33354,16 @@ private:
 
         if (!EngineSlotSupportsBoardVariant(slot, boardVariant_))
         {
-            if (boardVariant_ == BoardVariant::Checkers)
+            if (IsCheckersVariant(boardVariant_))
             {
                 if (!forceJumpEnabled_)
                     engineStatusText_ = L"Optional-capture play requires a 4checkers engine that advertises option name ForceJump type check.";
                 else if (majorityEnabled_)
                     engineStatusText_ = L"Majority play requires a 4checkers engine that advertises option name Majority type check.";
                 else
-                    engineStatusText_ = L"Checkers play requires a selected engine whose display name contains 4checkers.";
+                    engineStatusText_ = boardVariant_ == BoardVariant::ComplexCheckers
+                    ? L"Complex Checkers requires a selected 4checkers engine; the full-rank starting position is sent through 64-square PDN-FEN."
+                    : L"Checkers play requires a selected engine whose display name contains 4checkers.";
             }
             else
             {
@@ -33898,7 +34017,7 @@ private:
         if (appMode_ == AppMode::RemotePlay && IsRemotePlayAsEngineEnabled() && RemoteShouldEvaluate())
             ApplyRemoteEngineMoveSearchToCurrentAnalysis(reply);
 
-        if (boardVariant_ == BoardVariant::Checkers)
+        if (IsCheckersVariant(boardVariant_))
         {
             // A conforming engine reports bestmove (none) at a terminal position.
             // The wrapper converts that payload to an empty string. Accept legacy
@@ -34367,6 +34486,7 @@ private:
     HWND boardVariantStandardRadio_ = nullptr;
     HWND boardVariantFogRadio_ = nullptr;
     HWND boardVariantCheckersRadio_ = nullptr;
+    HWND boardVariantComplexCheckersRadio_ = nullptr;
     HWND pieceAnimationsCheck_ = nullptr;
     HWND smoothEvalCheck_ = nullptr;
     HWND forceJumpCheck_ = nullptr;
