@@ -104,10 +104,15 @@
 // - logs the exact before/after PDN-FEN whenever a 4checkers bestmove is applied
 // - serializes every checker on all 64 physical squares to 4checkers position commands
 // - accepts/applies algebraic light-square moves while preserving normal numeric PDN on dark squares
+// v89 Majority Checkers rule:
+// - adds a Board Configurator Majority toggle, disabled by default
+// - resolves Checkers draws in favor of the side with more physical checkers; equal material remains a draw
+// - treats positions with no contested square-colour complex as an immediate dead-position draw
+// - sends Majority to compatible 4checkers engines and records/restores it in PDN
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v88_64SquareCheckersTransport_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v89_MajorityCheckers_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -194,6 +199,7 @@ static constexpr int ID_BOARD_VARIANT_CHECKERS_RADIO = 1068;
 static constexpr int ID_PIECE_ANIMATIONS_CHECK = 1069;
 static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
 static constexpr int ID_FORCE_JUMP_CHECK = 1071;
+static constexpr int ID_MAJORITY_CHECK = 1072;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -675,6 +681,8 @@ struct EngineSettings
     std::string eloOptionName = "UCI_Elo";
     bool forceJump = true;
     bool sendForceJumpOption = false;
+    bool majority = false;
+    bool sendMajorityOption = false;
     int humanElo = 2400;
     int humanDepthOffset = 0;
 };
@@ -1562,7 +1570,7 @@ public:
         return WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs);
     }
 
-    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, const std::string& eloOptionName = "UCI_Elo", bool sendForceJumpOption = false, bool forceJump = true)
+    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, const std::string& eloOptionName = "UCI_Elo", bool sendForceJumpOption = false, bool forceJump = true, bool sendMajorityOption = false, bool majority = false)
     {
         std::lock_guard<std::mutex> lock(ioMutex_);
         StockfishSearchResult result;
@@ -1612,6 +1620,8 @@ public:
         SendLineUnlocked("setoption name MultiPV value " + std::to_string(multiPv));
         if (sendForceJumpOption)
             SendLineUnlocked(std::string("setoption name ForceJump value ") + (forceJump ? "true" : "false"));
+        if (sendMajorityOption)
+            SendLineUnlocked(std::string("setoption name Majority value ") + (majority ? "true" : "false"));
         SendLineUnlocked("isready");
         if (!WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs))
             return result;
@@ -1762,6 +1772,8 @@ public:
         SendLineUnlocked("setoption name MultiPV value " + std::to_string(multiPv));
         if (settings.sendForceJumpOption)
             SendLineUnlocked(std::string("setoption name ForceJump value ") + (settings.forceJump ? "true" : "false"));
+        if (settings.sendMajorityOption)
+            SendLineUnlocked(std::string("setoption name Majority value ") + (settings.majority ? "true" : "false"));
         SendLineUnlocked("isready");
         if (!WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs))
             return result;
@@ -3491,6 +3503,35 @@ private:
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
             }
+            if (id == ID_MAJORITY_CHECK)
+            {
+                majorityEnabled_ = majorityCheck_ &&
+                    SendMessageW(majorityCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                SyncMajorityCustomOptionControls();
+                ClearSelection();
+
+                // Majority changes the result of every draw node, including
+                // repetition and disconnected square-colour complexes. Any
+                // in-flight result belongs to the previous ruleset.
+                RequestPlayEngineRestartDeferred(L"Majority rule changed", 50,
+                    boardVariant_ == BoardVariant::Checkers &&
+                    appMode_ != AppMode::NoOperation &&
+                    appMode_ != AppMode::CustomPlay);
+                engineStatusText_ = majorityEnabled_
+                    ? L"Majority enabled: a Checkers draw is won by the side with more checkers; equal material remains drawn."
+                    : L"Majority disabled: Checkers draws remain draws.";
+
+                if (boardVariant_ == BoardVariant::Checkers &&
+                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+                {
+                    RequestAnalysisRestartDeferred(L"Majority rule changed", true);
+                }
+
+                UpdateControlEnabledState();
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
             if (id == ID_LINES_COUNT_EDIT)
             {
                 if (HIWORD(wParam) == EN_CHANGE)
@@ -4489,6 +4530,7 @@ private:
         pieceAnimationsCheck_ = CreateWindowExW(0, L"BUTTON", L"Piece animations", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_PIECE_ANIMATIONS_CHECK), instance_, nullptr);
         smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
         forceJumpCheck_ = CreateWindowExW(0, L"BUTTON", L"Force Jump", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_FORCE_JUMP_CHECK), instance_, nullptr);
+        majorityCheck_ = CreateWindowExW(0, L"BUTTON", L"Majority", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_MAJORITY_CHECK), instance_, nullptr);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(secondaryMaxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -4499,6 +4541,7 @@ private:
         SendMessageW(pieceAnimationsCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(smoothEvalCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(forceJumpCheck_, BM_SETCHECK, BST_CHECKED, 0);
+        SendMessageW(majorityCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
         LoadUciConfigFiles();
         LoadUciConfigEditorText();
         UpdateUciConfigSwitchButtonText();
@@ -4963,7 +5006,7 @@ private:
         ++engineSearchToken_;
 
         // A complete process reload supersedes a search-only restart. The new
-        // Threads/ForceJump values will be read after the selected engines start.
+        // Threads/ForceJump/Majority values will be read after the selected engines start.
         if (fullEngineRestartPending_)
         {
             engine_.RequestStopSearch();
@@ -6572,6 +6615,9 @@ private:
         if (forceJumpCheck_)
             EnableWindow(forceJumpCheck_,
                 (appMode_ != AppMode::RemotePlay && boardVariant_ == BoardVariant::Checkers) ? TRUE : FALSE);
+        if (majorityCheck_)
+            EnableWindow(majorityCheck_,
+                (appMode_ != AppMode::RemotePlay && boardVariant_ == BoardVariant::Checkers) ? TRUE : FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -7099,7 +7145,13 @@ private:
 
     static bool CustomOptionIsForceJump(const CustomUciOption& option)
     {
-        return _stricmp(option.name.c_str(), "ForceJump") == 0;
+        return _stricmp(option.name.c_str(), "ForceJump") == 0 ||
+            _stricmp(option.name.c_str(), "Force Jump") == 0;
+    }
+
+    static bool CustomOptionIsMajority(const CustomUciOption& option)
+    {
+        return _stricmp(option.name.c_str(), "Majority") == 0;
     }
 
     static bool ParseUciCheckValue(const std::string& text, bool fallback)
@@ -7971,9 +8023,10 @@ private:
 
             // A UCI button is a one-shot action and must never fire automatically
             // during startup/reload/config application. It is sent only from the
-            // visible Run button. ForceJump is sent by every Checkers search from
+            // visible Run button. ForceJump and Majority are sent by every Checkers search from
             // the Board Configurator's synchronized rule state.
-            if (CustomOptionIsType(option, "button") || CustomOptionIsForceJump(option))
+            if (CustomOptionIsType(option, "button") ||
+                CustomOptionIsForceJump(option) || CustomOptionIsMajority(option))
                 continue;
 
             std::string value;
@@ -8223,7 +8276,9 @@ private:
                         {
                             const bool checked = CustomOptionIsForceJump(option)
                                 ? forceJumpEnabled_
-                                : ParseUciCheckValue(CustomOptionValueForRefresh(slot, option), false);
+                                : (CustomOptionIsMajority(option)
+                                    ? majorityEnabled_
+                                    : ParseUciCheckValue(CustomOptionValueForRefresh(slot, option), false));
                             SendMessageW(check, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
                             SetWindowTextW(edit, L"");
                         }
@@ -8296,6 +8351,27 @@ private:
         suppressControlChangeRestart_ = previousSuppress;
     }
 
+    void SyncMajorityCustomOptionControls()
+    {
+        const bool previousSuppress = suppressControlChangeRestart_;
+        suppressControlChangeRestart_ = true;
+        for (int slot = 1; slot <= 2; ++slot)
+        {
+            const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+            if (!candidate)
+                continue;
+            const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+            const int count = std::min(static_cast<int>(candidate->customOptions.size()), kMaxCustomOptionInputs);
+            for (int i = 0; i < count; ++i)
+            {
+                if (CustomOptionIsMajority(candidate->customOptions[static_cast<size_t>(i)]))
+                    SendMessageW(checks[static_cast<size_t>(i)], BM_SETCHECK,
+                        majorityEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+        }
+        suppressControlChangeRestart_ = previousSuppress;
+    }
+
     void ApplyCustomOptionValueChange(int slot, int index)
     {
         const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
@@ -8312,6 +8388,17 @@ private:
                 SendMessageW(forceJumpCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
             SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(ID_FORCE_JUMP_CHECK, BN_CLICKED),
                 reinterpret_cast<LPARAM>(forceJumpCheck_));
+            return;
+        }
+        if (CustomOptionIsMajority(option))
+        {
+            const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+            const HWND check = checks[static_cast<size_t>(index)];
+            const bool enabled = check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (majorityCheck_)
+                SendMessageW(majorityCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(ID_MAJORITY_CHECK, BN_CLICKED),
+                reinterpret_cast<LPARAM>(majorityCheck_));
             return;
         }
 
@@ -8494,6 +8581,9 @@ private:
         settings.forceJump = forceJumpEnabled_;
         settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
             SelectedEngineSupportsForceJump(primaryEngineCombo_);
+        settings.majority = majorityEnabled_;
+        settings.sendMajorityOption = boardVariant_ == BoardVariant::Checkers &&
+            SelectedEngineSupportsMajority(primaryEngineCombo_);
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
         settings.humanMove = IsHumanMoveEnabled();
@@ -8520,6 +8610,9 @@ private:
         settings.forceJump = forceJumpEnabled_;
         settings.sendForceJumpOption = boardVariant_ == BoardVariant::Checkers &&
             SelectedEngineSupportsForceJump(secondaryEngineCombo_);
+        settings.majority = majorityEnabled_;
+        settings.sendMajorityOption = boardVariant_ == BoardVariant::Checkers &&
+            SelectedEngineSupportsMajority(secondaryEngineCombo_);
         settings.moveDelayMs = ReadMoveDelayMs();
         settings.randomizeLines = IsRandomizeLinesEnabled();
         settings.randomizeLineCount = AnalysisLineCount();
@@ -8881,6 +8974,23 @@ private:
         return CandidateSupportsForceJump(SelectedEngineCandidate(combo));
     }
 
+    static bool CandidateSupportsMajority(const EngineCandidate* candidate)
+    {
+        if (!candidate)
+            return false;
+        for (const CustomUciOption& option : candidate->customOptions)
+        {
+            if (CustomOptionIsMajority(option) && CustomOptionIsType(option, "check"))
+                return true;
+        }
+        return false;
+    }
+
+    bool SelectedEngineSupportsMajority(HWND combo) const
+    {
+        return CandidateSupportsMajority(SelectedEngineCandidate(combo));
+    }
+
     bool EngineSlotSupportsBoardVariant(int slot, BoardVariant variant) const
     {
         HWND combo = slot == 2 ? secondaryEngineCombo_ : primaryEngineCombo_;
@@ -8894,7 +9004,8 @@ private:
             // 4checkers engines. The optional-capture house rule requires an engine
             // that explicitly advertises the ForceJump check option.
             return checkersEngine &&
-                (forceJumpEnabled_ || CandidateSupportsForceJump(candidate));
+                (forceJumpEnabled_ || CandidateSupportsForceJump(candidate)) &&
+                (!majorityEnabled_ || CandidateSupportsMajority(candidate));
         }
         return !checkersEngine;
     }
@@ -8908,7 +9019,8 @@ private:
         const bool checkersEngine = CandidateIs4Checkers(candidate);
         if (variant == BoardVariant::Checkers)
             return checkersEngine &&
-            (forceJumpEnabled_ || CandidateSupportsForceJump(candidate));
+            (forceJumpEnabled_ || CandidateSupportsForceJump(candidate)) &&
+            (!majorityEnabled_ || CandidateSupportsMajority(candidate));
         return !checkersEngine;
     }
 
@@ -9229,8 +9341,8 @@ private:
             return gameResultText_;
         if (!gameOver_)
             return L"";
-        if (drawByRepetition_)
-            return L"Draw by threefold repetition";
+        if (!gameResultText_.empty())
+            return gameResultText_;
 
         const bool inCheck = IsKingInCheck(board_, currentTurn_);
         const bool hasMoves = HasAnyLegalMoves(currentTurn_);
@@ -10417,7 +10529,7 @@ private:
         for (HWND control : {
             boardConfigMoveLabel_, boardConfigMoveEdit_, boardConfigApplyButton_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
-                forceJumpCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
+                forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
         {
             SetBoardConfiguratorControlVisible(control, visible);
         }
@@ -10444,11 +10556,14 @@ private:
         int y = top + 64;
         move(boardVariantStandardRadio_, left, y, width, 22); y += 25;
         move(boardVariantFogRadio_, left, y, width, 22); y += 25;
-        const int checkersLabelW = std::min(width, std::max(92, width / 2));
-        move(boardVariantCheckersRadio_, left, y, checkersLabelW, 22);
-        move(forceJumpCheck_, left + checkersLabelW, y,
-            std::max(1, width - checkersLabelW), 22);
-        y += 35;
+        move(boardVariantCheckersRadio_, left, y, width, 22);
+        y += 25;
+        const int ruleGap = 6;
+        const int ruleHalf = std::max(1, (width - ruleGap) / 2);
+        move(forceJumpCheck_, left, y, ruleHalf, 22);
+        move(majorityCheck_, left + ruleHalf + ruleGap, y,
+            std::max(1, width - ruleHalf - ruleGap), 22);
+        y += 30;
         move(pieceAnimationsCheck_, left, y, width, 22); y += 25;
         move(smoothEvalCheck_, left, y, width, 22);
     }
@@ -10501,15 +10616,18 @@ private:
         // board can be only 256 px high, so drawing a bottom-anchored help block
         // would cover the Piece animations / Smooth eval controls. Only render the
         // explanatory paragraph when a separate footer region actually exists.
-        const float helpTop = panel.top + 252.0f;
+        const float helpTop = panel.top + 278.0f;
         if (helpTop + 34.0f <= panel.bottom - 10.0f)
         {
             std::wstring help;
             if (boardVariant_ == BoardVariant::Checkers)
             {
                 help = forceJumpEnabled_
-                    ? L"Checkers input: 9-13 or 22x15. Force Jump is on, so a capture is compulsory. Compatible engines receive ForceJump=true."
-                    : L"House-rule Checkers: quiet moves remain legal during a capture. Compatible engines receive ForceJump=false.";
+                    ? L"Checkers input: 9-13 or 22x15. Force Jump is on."
+                    : L"House-rule Checkers: quiet moves remain legal during a capture.";
+                help += majorityEnabled_
+                    ? L" Majority is on: a drawn game is awarded to the side with more checkers; equal material stays drawn."
+                    : L" Majority is off: drawn games remain draws.";
             }
             else if (appMode_ == AppMode::CustomPlay)
             {
@@ -14585,6 +14703,81 @@ private:
         return count;
     }
 
+
+    static bool CheckersSquareColorComplexContested(const Board& state, bool standardPdnComplex)
+    {
+        bool whitePresent = false;
+        bool blackPresent = false;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Square square{ row, col };
+                if (IsCheckersPlayableSquare(square) != standardPdnComplex)
+                    continue;
+                const Piece piece = state[row][col];
+                if (!IsCheckersPiece(piece))
+                    continue;
+                whitePresent = whitePresent || piece.color == PieceColor::White;
+                blackPresent = blackPresent || piece.color == PieceColor::Black;
+            }
+        }
+        return whitePresent && blackPresent;
+    }
+
+    static bool IsCheckersDisconnectedComplexDraw(const Board& state)
+    {
+        // Diagonal Checkers movement never changes square colour. If neither
+        // square-colour complex contains pieces from both sides, no future move
+        // can ever produce a capture between the players. This is a dead draw
+        // even while both sides still have harmless quiet moves.
+        if (CheckersPieceCountOnBoard(state, PieceColor::White) == 0 ||
+            CheckersPieceCountOnBoard(state, PieceColor::Black) == 0)
+            return false;
+        return !CheckersSquareColorComplexContested(state, true) &&
+            !CheckersSquareColorComplexContested(state, false);
+    }
+
+    static PieceColor CheckersMaterialLeader(const Board& state)
+    {
+        const int white = CheckersPieceCountOnBoard(state, PieceColor::White);
+        const int black = CheckersPieceCountOnBoard(state, PieceColor::Black);
+        if (white > black)
+            return PieceColor::White;
+        if (black > white)
+            return PieceColor::Black;
+        return PieceColor::None;
+    }
+
+    void SetCheckersDrawOutcome(const std::wstring& reason)
+    {
+        gameOver_ = true;
+        gameWinner_ = PieceColor::None;
+        const int white = CheckersPieceCountOnBoard(board_, PieceColor::White);
+        const int black = CheckersPieceCountOnBoard(board_, PieceColor::Black);
+        const PieceColor leader = CheckersMaterialLeader(board_);
+
+        if (majorityEnabled_ && leader != PieceColor::None)
+        {
+            gameWinner_ = leader;
+            const int advantage = std::abs(white - black);
+            gameResultText_ = leader == PieceColor::White
+                ? L"White won by Majority after "
+                : L"Black won by Majority after ";
+            gameResultText_ += reason;
+            gameResultText_ += L" (+" + std::to_wstring(advantage) +
+                (advantage == 1 ? L" checker)" : L" checkers)");
+        }
+        else
+        {
+            gameResultText_ = L"Draw by " + reason;
+            if (majorityEnabled_)
+                gameResultText_ += L" (equal material)";
+        }
+        statusText_ = gameResultText_;
+        engineStatusText_ = gameResultText_;
+    }
+
     static std::string CheckersMoveToPdn(const CheckersMove& move)
     {
         if (!move.valid())
@@ -15867,9 +16060,12 @@ private:
             analysisArrowTo_ = {};
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                engineStatusText_ = forceJumpEnabled_
-                    ? L"Checkers selected. Choose a 4checkers engine to play or evaluate this board."
-                    : L"Optional-capture Checkers requires a 4checkers engine that advertises option name ForceJump type check.";
+                if (!forceJumpEnabled_)
+                    engineStatusText_ = L"Optional-capture Checkers requires a 4checkers engine that advertises option name ForceJump type check.";
+                else if (majorityEnabled_)
+                    engineStatusText_ = L"Majority Checkers requires a 4checkers engine that advertises option name Majority type check.";
+                else
+                    engineStatusText_ = L"Checkers selected. Choose a 4checkers engine to play or evaluate this board.";
             }
             else
             {
@@ -16258,10 +16454,13 @@ private:
 
             if (drawByRepetition_)
             {
-                gameOver_ = true;
-                gameWinner_ = PieceColor::None;
-                gameResultText_ = L"Draw by threefold repetition";
-                statusText_ = gameResultText_;
+                SetCheckersDrawOutcome(L"threefold repetition");
+                return;
+            }
+
+            if (IsCheckersDisconnectedComplexDraw(board_))
+            {
+                SetCheckersDrawOutcome(L"a disconnected square-colour dead position");
                 return;
             }
 
@@ -16289,6 +16488,10 @@ private:
                 return;
             }
             statusText_ = currentTurn_ == PieceColor::White ? L"White to move | Checkers" : L"Black to move | Checkers";
+            if (!forceJumpEnabled_)
+                statusText_ += L" | Optional captures";
+            if (majorityEnabled_)
+                statusText_ += L" | Majority";
             return;
         }
 
@@ -17154,10 +17357,18 @@ private:
             RequestPlayEngineRestartDeferred(L"game ended by repetition", 0, false);
             ClearRemoteMoveInFlight();
 
-            engineStatusText_ = L"Draw by threefold repetition";
-            engineStatusText_ += L" (position repeated ";
-            engineStatusText_ += std::to_wstring(count);
-            engineStatusText_ += L" times).";
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                SetCheckersDrawOutcome(L"threefold repetition");
+                engineStatusText_ += L" Position repeated " + std::to_wstring(count) + L" times.";
+            }
+            else
+            {
+                engineStatusText_ = L"Draw by threefold repetition";
+                engineStatusText_ += L" (position repeated ";
+                engineStatusText_ += std::to_wstring(count);
+                engineStatusText_ += L" times).";
+            }
             return true;
         }
 
@@ -20834,7 +21045,9 @@ private:
                 settings.blackTimeMs,
                 settings.eloOptionName,
                 settings.sendForceJumpOption,
-                settings.forceJump
+                settings.forceJump,
+                settings.sendMajorityOption,
+                settings.majority
             );
             result.retryAttempts = attempts - 1;
 
@@ -21035,9 +21248,12 @@ private:
             analysisThinking_ = false;
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                engineStatusText_ = forceJumpEnabled_
-                    ? L"Checkers analysis requires an engine whose display name contains 4checkers."
-                    : L"Optional-capture analysis requires a 4checkers engine that advertises the ForceJump check option.";
+                if (!forceJumpEnabled_)
+                    engineStatusText_ = L"Optional-capture analysis requires a 4checkers engine that advertises the ForceJump check option.";
+                else if (majorityEnabled_)
+                    engineStatusText_ = L"Majority analysis requires a 4checkers engine that advertises the Majority check option.";
+                else
+                    engineStatusText_ = L"Checkers analysis requires an engine whose display name contains 4checkers.";
             }
             else
             {
@@ -25381,6 +25597,7 @@ private:
         pdn << "[Result \"" << result << "\"]\n";
         pdn << "[GameType \"21,B,8,8,N1,0\"]\n";
         pdn << "[ForceJump \"" << (forceJumpEnabled_ ? "1" : "0") << "\"]\n";
+        pdn << "[Majority \"" << (majorityEnabled_ ? "1" : "0") << "\"]\n";
         if (!IsStandardCheckersStartingBoard(initialBoard_))
         {
             const PieceColor startTurn = history_.empty() ? currentTurn_ : history_.front().mover;
@@ -25457,11 +25674,24 @@ private:
             return "*";
         if (gameEndedOnTime_)
             return gameWinner_ == PieceColor::White ? "1-0" : (gameWinner_ == PieceColor::Black ? "0-1" : "*");
+        if (gameWinner_ == PieceColor::White)
+            return "1-0";
+        if (gameWinner_ == PieceColor::Black)
+            return "0-1";
         if (drawByRepetition_)
             return "1/2-1/2";
 
         if (boardVariant_ == BoardVariant::Checkers)
         {
+            if (IsCheckersDisconnectedComplexDraw(board_))
+            {
+                const PieceColor leader = CheckersMaterialLeader(board_);
+                if (majorityEnabled_ && leader == PieceColor::White)
+                    return "1-0";
+                if (majorityEnabled_ && leader == PieceColor::Black)
+                    return "0-1";
+                return "1/2-1/2";
+            }
             const bool hasMoves = !GenerateAllCheckersMoves(currentTurn_, board_).empty();
             if (!hasMoves)
                 return currentTurn_ == PieceColor::White ? "0-1" : "1-0";
@@ -31313,6 +31543,15 @@ private:
         if (forceJumpCheck_)
             SendMessageW(forceJumpCheck_, BM_SETCHECK,
                 forceJumpEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        const std::string majorityTag = LowerAsciiText(TrimAscii(PgnTagValue(pdn, "Majority")));
+        majorityEnabled_ = majorityTag == "1" || majorityTag == "true" ||
+            majorityTag == "on" || majorityTag == "yes";
+        if (majorityCheck_)
+            SendMessageW(majorityCheck_, BM_SETCHECK,
+                majorityEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        SyncForceJumpCustomOptionControls();
+        SyncMajorityCustomOptionControls();
         ResetBoard();
 
         const std::string setup = PgnTagValue(pdn, "SetUp");
@@ -31683,9 +31922,12 @@ private:
         {
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                engineStatusText_ = forceJumpEnabled_
-                    ? L"Checkers play requires a selected engine whose display name contains 4checkers."
-                    : L"Optional-capture play requires a 4checkers engine that advertises option name ForceJump type check.";
+                if (!forceJumpEnabled_)
+                    engineStatusText_ = L"Optional-capture play requires a 4checkers engine that advertises option name ForceJump type check.";
+                else if (majorityEnabled_)
+                    engineStatusText_ = L"Majority play requires a 4checkers engine that advertises option name Majority type check.";
+                else
+                    engineStatusText_ = L"Checkers play requires a selected engine whose display name contains 4checkers.";
             }
             else
             {
@@ -31765,6 +32007,8 @@ private:
             " variant=" + std::to_string(static_cast<int>(variantAtStart)) +
             " turn=" + std::string(turnAtStart == PieceColor::White ? "white" : "black") +
             " threads=" + std::to_string(settings.threads) +
+            " forceJump=" + (settings.forceJump ? std::string("true") : std::string("false")) +
+            " majority=" + (settings.majority ? std::string("true") : std::string("false")) +
             " position=" + fen);
 
         playEngineJobCount_.fetch_add(1, std::memory_order_acq_rel);
@@ -31794,7 +32038,9 @@ private:
                             0,
                             instantProbeSettings.eloOptionName,
                             instantProbeSettings.sendForceJumpOption,
-                            instantProbeSettings.forceJump);
+                            instantProbeSettings.forceJump,
+                            instantProbeSettings.sendMajorityOption,
+                            instantProbeSettings.majority);
                         instantProbeElapsedMs = quick.elapsedMs;
 
                         if (!quick.engineError && !quick.timedOut && !quick.abandoned)
@@ -32337,10 +32583,35 @@ private:
 
         if (boardVariant_ == BoardVariant::Checkers)
         {
+            // A conforming engine reports bestmove (none) at a terminal position.
+            // The wrapper converts that payload to an empty string. Accept legacy
+            // bestmove 0000 as well, then let the client adjudicate the exact result
+            // (including Majority and disconnected square-colour draws).
+            if (reply->uciMove.empty() || reply->uciMove == "0000")
+            {
+                UpdateGameStatus();
+                if (gameOver_)
+                {
+                    AddDebugLogLine("[Client] accepted terminal 4checkers bestmove from slot " +
+                        std::to_string(reply->engineSlot) +
+                        " position=" + BuildFen() +
+                        " forceJump=" + (forceJumpEnabled_ ? std::string("true") : std::string("false")) +
+                        " majority=" + (majorityEnabled_ ? std::string("true") : std::string("false")));
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return;
+                }
+
+                engineStatusText_ = L"4checkers engine returned no move in a non-terminal position.";
+                AddDebugLogLine("!! rejected empty 4checkers bestmove from slot " +
+                    std::to_string(reply->engineSlot) +
+                    " position=" + BuildFen());
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+
             std::vector<Square> path;
             bool capture = false;
-            if (reply->uciMove.empty() ||
-                !TryParseCheckersPathToken(Utf8ToWide(reply->uciMove), path, capture))
+            if (!TryParseCheckersPathToken(Utf8ToWide(reply->uciMove), path, capture))
             {
                 engineStatusText_ = L"4checkers engine returned an invalid PDN move: " +
                     Utf8ToWide(reply->uciMove);
@@ -32369,6 +32640,7 @@ private:
                     std::to_string(reply->engineSlot) + ": " + reply->uciMove +
                     " position " + BuildFen() +
                     " forceJump=" + (forceJumpEnabled_ ? std::string("true") : std::string("false")) +
+                    " majority=" + (majorityEnabled_ ? std::string("true") : std::string("false")) +
                     " legal=[" + legalList.str() + "]");
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -32387,9 +32659,6 @@ private:
             MarkEngineMoveQualityFast(historyIndex, reply);
             ClearSelection();
 
-            if (appMode_ == AppMode::PlayStockfish)
-                StartPositionAnalysis(BuildFen());
-
             engineStatusText_ = reply->engineSlot == 2
                 ? L"Secondary 4checkers engine played "
                 : L"Primary 4checkers engine played ";
@@ -32399,9 +32668,18 @@ private:
                 engineStatusText_ += L" | depth ";
                 engineStatusText_ += std::to_wstring(reply->reachedDepth);
             }
+
+            // Adjudicate the resulting board before starting another analysis or
+            // playing search. This is essential when the move creates a disconnected
+            // square-colour dead position: under Majority it may immediately be a
+            // win for the material leader rather than a neutral draw.
             UpdateGameStatus();
+            if (!gameOver_ && appMode_ == AppMode::PlayStockfish)
+                StartPositionAnalysis(BuildFen());
+
             InvalidateRect(hwnd_, nullptr, FALSE);
-            ScheduleMaybeStartEngineMove();
+            if (!gameOver_)
+                ScheduleMaybeStartEngineMove();
             return;
         }
 
@@ -32774,6 +33052,7 @@ private:
     HWND pieceAnimationsCheck_ = nullptr;
     HWND smoothEvalCheck_ = nullptr;
     HWND forceJumpCheck_ = nullptr;
+    HWND majorityCheck_ = nullptr;
     HWND showLinesCheck_ = nullptr;
     HWND linesCountEdit_ = nullptr;
     HWND randomizeLinesCheck_ = nullptr;
@@ -33002,6 +33281,7 @@ private:
     bool pieceAnimationsEnabled_ = true;
     bool smoothEvalEnabled_ = true;
     bool forceJumpEnabled_ = true;
+    bool majorityEnabled_ = false;
     bool livePieceAnimationActive_ = false;
     DWORD livePieceAnimationStartTick_ = 0;
     DWORD livePieceAnimationDurationMs_ = 220;
