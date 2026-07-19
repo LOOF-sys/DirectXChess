@@ -121,10 +121,18 @@
 // - moves the nearest matching piece when possible and spawns the named piece on the target if absent
 // - preserves arbitrary captures, replacements, spawns, deletes, and repeated same-color turns in history
 // - stores coordinate animation transport separately from display notation so broken games export to GIF/MP4
+// v92 Play Engine / Checkers side-swap repair:
+// - renames the visible Play Stockfish mode to Play Engine
+// - makes Swap W/B change the human and primary-engine colors in Play Engine mode
+// - resets a swapped Play Engine game through the normal color-change path
+// - preserves the Checkers invariant that Black owns the opening turn after every reset
+// - immediately schedules Black's engine opening when the human swaps to White
+// - keeps the old Primary/Secondary color swap exclusively for Engine 1v1
+// - makes primary-engine side labels reflect the actual Play Engine opponent color
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v91_ExplicitColorBrokenPGN_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v92_CheckersSwapTurnFix_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -4464,7 +4472,7 @@ private:
         secondaryDepthUpButton_ = CreateWindowExW(0, L"BUTTON", L"^", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 22, 24, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_DEPTH_UP_BUTTON), instance_, nullptr);
         secondaryUseForAnalysisCheck_ = CreateWindowExW(0, L"BUTTON", L"Use for analysis", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 140, 24, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_USE_ANALYSIS_CHECK), instance_, nullptr);
 
-        modePlayStockfishRadio_ = CreateWindowExW(0, L"BUTTON", L"Play Stockfish", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 125, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_PLAY_STOCKFISH_RADIO), instance_, nullptr);
+        modePlayStockfishRadio_ = CreateWindowExW(0, L"BUTTON", L"Play Engine", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 125, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_PLAY_STOCKFISH_RADIO), instance_, nullptr);
         modeAnalyzePositionRadio_ = CreateWindowExW(0, L"BUTTON", L"Evaluate position", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 150, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ANALYZE_POSITION_RADIO), instance_, nullptr);
         modeEngineVsEngineRadio_ = CreateWindowExW(0, L"BUTTON", L"Engine 1v1", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ENGINE_VS_ENGINE_RADIO), instance_, nullptr);
         modeRemotePlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Remote Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_REMOTE_PLAY_RADIO), instance_, nullptr);
@@ -4930,19 +4938,42 @@ private:
 
     void UpdateEngineSideLabels()
     {
+        // Engine 1v1 owns the Primary/Secondary assignment table. In Play Engine,
+        // however, the primary engine is always the human's opponent, so its label
+        // must follow engineColor_ rather than primaryEnginePlaysWhite_. The old
+        // shared label path made Swap W/B appear to change sides while the actual
+        // Play Engine mover remained unchanged.
+        PieceColor primaryDisplayedSide = PieceColor::None;
+        PieceColor secondaryDisplayedSide = PieceColor::None;
+        if (appMode_ == AppMode::PlayStockfish)
+        {
+            primaryDisplayedSide = engineColor_;
+        }
+        else if (appMode_ == AppMode::EngineVsEngine)
+        {
+            primaryDisplayedSide = EngineSideForSlot(1);
+            secondaryDisplayedSide = EngineSideForSlot(2);
+        }
+
+        auto appendSide = [](std::wstring& label, PieceColor side) {
+            if (side == PieceColor::None)
+                return;
+            label += L" (";
+            label += side == PieceColor::White ? L"White" : L"Black";
+            label += L")";
+            };
+
         if (primaryEngineLabel_)
         {
-            std::wstring label = L"Primary Engine (";
-            label += EngineSideNameForSlot(1);
-            label += L")";
+            std::wstring label = L"Primary Engine";
+            appendSide(label, primaryDisplayedSide);
             SetWindowTextW(primaryEngineLabel_, label.c_str());
         }
 
         if (secondaryEngineLabel_)
         {
-            std::wstring label = L"Secondary Engine (";
-            label += EngineSideNameForSlot(2);
-            label += L")";
+            std::wstring label = L"Secondary Engine";
+            appendSide(label, secondaryDisplayedSide);
             SetWindowTextW(secondaryEngineLabel_, label.c_str());
         }
     }
@@ -5277,6 +5308,49 @@ private:
 
     void SwapEngineSides()
     {
+        if (appMode_ == AppMode::PlayStockfish)
+        {
+            // Play Engine does not use primaryEnginePlaysWhite_. Its primary engine
+            // always controls engineColor_, opposite playerColor_. Route the button
+            // through the same path as clicking Play White / Play Black so the board,
+            // clocks, history, pending search token, orientation, and mover all reset
+            // together instead of changing only an Engine 1v1 label.
+            const PieceColor nextPlayerColor = Opponent(playerColor_);
+            OnPlayerColorChanged(nextPlayerColor);
+
+            // English/American Checkers starts with Black regardless of which side is
+            // human or which direction the board is viewed. Keep that invariant
+            // explicit here so a future orientation change cannot leak White-to-move
+            // state into a freshly swapped Play Engine game.
+            if (boardVariant_ == BoardVariant::Checkers && history_.empty())
+                currentTurn_ = PieceColor::Black;
+
+            UpdateEngineSideLabels();
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                engineStatusText_ = playerColor_ == PieceColor::Black
+                    ? L"Play Engine sides swapped: you are Black and move first; the primary engine is White."
+                    : L"Play Engine sides swapped: you are White; the primary engine is Black and moves first.";
+            }
+            else
+            {
+                engineStatusText_ = playerColor_ == PieceColor::White
+                    ? L"Play Engine sides swapped: you are White; the primary engine is Black."
+                    : L"Play Engine sides swapped: you are Black; the primary engine is White.";
+            }
+
+            // OnPlayerColorChanged queues a safe search restart. Schedule once more so
+            // the Black 4checkers opening is guaranteed to begin after that restart
+            // when the human selected White; when the human selected Black this call
+            // exits normally because it is not the engine's turn.
+            ScheduleMaybeStartEngineMove();
+            UpdateControlEnabledState();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        // Engine 1v1 retains its original Primary/Secondary assignment behavior.
         primaryEnginePlaysWhite_ = !primaryEnginePlaysWhite_;
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
@@ -25829,7 +25903,7 @@ private:
         }
         else
         {
-            engineStatusText_ = L"Play Stockfish mode: primary engine is the opponent.";
+            engineStatusText_ = L"Play Engine mode: primary engine is the opponent.";
         }
 
         if (AppModeUsesDedicatedAnalysis(appMode_))
@@ -25850,6 +25924,7 @@ private:
             // Play White again must still kick the Black 4checkers opening move;
             // the old early return could leave the game permanently waiting.
             engineColor_ = Opponent(playerColor_);
+            UpdateEngineSideLabels();
             if (appMode_ == AppMode::PlayStockfish &&
                 currentTurn_ == engineColor_ && !gameOver_)
             {
@@ -25870,6 +25945,7 @@ private:
 
         SendMessageW(playWhiteRadio_, BM_SETCHECK, playerColor_ == PieceColor::White ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(playBlackRadio_, BM_SETCHECK, playerColor_ == PieceColor::Black ? BST_CHECKED : BST_UNCHECKED, 0);
+        UpdateEngineSideLabels();
 
         if (appMode_ == AppMode::PlayStockfish)
         {
