@@ -15,6 +15,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mferror.h>
+#include <codecapi.h>
 
 #include <algorithm>
 #include <array>
@@ -109,10 +110,15 @@
 // - resolves Checkers draws in favor of the side with more physical checkers; equal material remains a draw
 // - treats positions with no contested square-colour complex as an immediate dead-position draw
 // - sends Majority to compatible 4checkers engines and records/restores it in PDN
+// v90 export fidelity, Checkers gray-board, and resumable position files:
+// - supersamples every GIF/MP4 frame and downsamples with WIC Fant filtering
+// - labels the Checkers draw rule as Majority wins in Board Configurator
+// - extends gray what-if/PV walking to numeric and algebraic Checkers moves
+// - adds Save position with embedded per-move evaluation/line/depth metadata
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v89_MajorityCheckers_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v90_HQCheckersGraySave_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -200,6 +206,7 @@ static constexpr int ID_PIECE_ANIMATIONS_CHECK = 1069;
 static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
 static constexpr int ID_FORCE_JUMP_CHECK = 1071;
 static constexpr int ID_MAJORITY_CHECK = 1072;
+static constexpr int ID_SAVE_POSITION_BUTTON = 1073;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -3518,8 +3525,8 @@ private:
                     appMode_ != AppMode::NoOperation &&
                     appMode_ != AppMode::CustomPlay);
                 engineStatusText_ = majorityEnabled_
-                    ? L"Majority enabled: a Checkers draw is won by the side with more checkers; equal material remains drawn."
-                    : L"Majority disabled: Checkers draws remain draws.";
+                    ? L"Majority wins enabled: a Checkers draw is won by the side with more checkers; equal material remains drawn."
+                    : L"Majority wins disabled: Checkers draws remain draws.";
 
                 if (boardVariant_ == BoardVariant::Checkers &&
                     appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
@@ -3801,6 +3808,11 @@ private:
             if (id == ID_SAVE_PGN_BUTTON)
             {
                 SavePgnToFileDialog();
+                return 0;
+            }
+            if (id == ID_SAVE_POSITION_BUTTON)
+            {
+                SavePositionToFileDialog();
                 return 0;
             }
             if (id == ID_EXPORT_GIF_BUTTON)
@@ -4502,6 +4514,7 @@ private:
         pastePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Paste PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_PASTE_PGN_BUTTON), instance_, nullptr);
         copyPgnButton_ = CreateWindowExW(0, L"BUTTON", L"Copy PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_COPY_PGN_BUTTON), instance_, nullptr);
         savePgnButton_ = CreateWindowExW(0, L"BUTTON", L"Save PGN", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_PGN_BUTTON), instance_, nullptr);
+        savePositionButton_ = CreateWindowExW(0, L"BUTTON", L"Save position", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 106, 24, hwnd_, reinterpret_cast<HMENU>(ID_SAVE_POSITION_BUTTON), instance_, nullptr);
         exportGifButton_ = CreateWindowExW(0, L"BUTTON", L"Export GIF", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 88, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_GIF_BUTTON), instance_, nullptr);
         exportMp4Button_ = CreateWindowExW(0, L"BUTTON", L"Export MP4", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 98, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_MP4_BUTTON), instance_, nullptr);
         exportHintLabel_ = CreateWindowExW(0, L"STATIC", L"Right-click Export GIF / MP4 for settings", WS_CHILD | WS_VISIBLE | SS_RIGHT, 0, 0, 290, 24, hwnd_, nullptr, instance_, nullptr);
@@ -4530,7 +4543,7 @@ private:
         pieceAnimationsCheck_ = CreateWindowExW(0, L"BUTTON", L"Piece animations", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 150, 22, hwnd_, reinterpret_cast<HMENU>(ID_PIECE_ANIMATIONS_CHECK), instance_, nullptr);
         smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
         forceJumpCheck_ = CreateWindowExW(0, L"BUTTON", L"Force Jump", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_FORCE_JUMP_CHECK), instance_, nullptr);
-        majorityCheck_ = CreateWindowExW(0, L"BUTTON", L"Majority", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_MAJORITY_CHECK), instance_, nullptr);
+        majorityCheck_ = CreateWindowExW(0, L"BUTTON", L"Majority wins", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 138, 22, hwnd_, reinterpret_cast<HMENU>(ID_MAJORITY_CHECK), instance_, nullptr);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(secondaryMaxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -4641,11 +4654,14 @@ private:
         move(pastePgnButton_, x, actionTop, 88, controlH); x += 94;
         move(copyPgnButton_, x, actionTop, 86, controlH); x += 92;
         move(savePgnButton_, x, actionTop, 82, controlH); x += 88;
+        move(savePositionButton_, x, actionTop, 108, controlH); x += 114;
         move(loadGifButton_, x, actionTop, 82, controlH); x += 88;
         move(exportGifButton_, x, actionTop, 92, controlH); x += 98;
         move(exportMp4Button_, x, actionTop, 104, controlH); x += 112;
         move(soundToggleButton_, x, actionTop, 98, controlH);
+        const bool showExportHint = clientW >= 1540;
         move(exportHintLabel_, clientW - margin - 318, actionTop + 3, 300, controlH);
+        ShowWindow(exportHintLabel_, showExportHint ? SW_SHOWNA : SW_HIDE);
 
         // Mode row 1: operating mode. Row 2: board orientation and game rules.
         x = margin + 14;
@@ -6582,6 +6598,8 @@ private:
             EnableWindow(exportGifButton_, TRUE);
         if (exportMp4Button_)
             EnableWindow(exportMp4Button_, TRUE);
+        if (savePositionButton_)
+            EnableWindow(savePositionButton_, TRUE);
         if (humanMoveCheck_)
             EnableWindow(humanMoveCheck_, (engineConfigEnabled && primaryCompatible && boardVariant_ == BoardVariant::Standard) ? TRUE : FALSE);
         if (humanEloEdit_)
@@ -7406,7 +7424,7 @@ private:
         if (mp4ExportSettingEdits_[kMp4SettingFps])
             mp4ExportFps_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingFps], mp4ExportFps_, 1, 120);
         if (mp4ExportSettingEdits_[kMp4SettingBitrateMbps])
-            mp4ExportBitrateMbps_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBitrateMbps], mp4ExportBitrateMbps_, 1, 100);
+            mp4ExportBitrateMbps_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBitrateMbps], mp4ExportBitrateMbps_, 1, 200);
         if (mp4ExportSettingEdits_[kMp4SettingMoveDelayMs])
             mp4ExportMoveDelayMs_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingMoveDelayMs], mp4ExportMoveDelayMs_, 10, 60000);
         if (mp4ExportSettingEdits_[kMp4SettingStartDelayMs])
@@ -10558,12 +10576,10 @@ private:
         move(boardVariantFogRadio_, left, y, width, 22); y += 25;
         move(boardVariantCheckersRadio_, left, y, width, 22);
         y += 25;
-        const int ruleGap = 6;
-        const int ruleHalf = std::max(1, (width - ruleGap) / 2);
-        move(forceJumpCheck_, left, y, ruleHalf, 22);
-        move(majorityCheck_, left + ruleHalf + ruleGap, y,
-            std::max(1, width - ruleHalf - ruleGap), 22);
-        y += 30;
+        // Keep the two rule labels full-width. "Majority wins" was truncated when
+        // the configurator was narrow and both checkboxes shared one row.
+        move(forceJumpCheck_, left, y, width, 22); y += 25;
+        move(majorityCheck_, left, y, width, 22); y += 30;
         move(pieceAnimationsCheck_, left, y, width, 22); y += 25;
         move(smoothEvalCheck_, left, y, width, 22);
     }
@@ -10626,8 +10642,8 @@ private:
                     ? L"Checkers input: 9-13 or 22x15. Force Jump is on."
                     : L"House-rule Checkers: quiet moves remain legal during a capture.";
                 help += majorityEnabled_
-                    ? L" Majority is on: a drawn game is awarded to the side with more checkers; equal material stays drawn."
-                    : L" Majority is off: drawn games remain draws.";
+                    ? L" Majority wins is on: a drawn game is awarded to the side with more checkers; equal material stays drawn."
+                    : L" Majority wins is off: drawn games remain draws.";
             }
             else if (appMode_ == AppMode::CustomPlay)
             {
@@ -11439,15 +11455,22 @@ private:
             const std::vector<std::string> moves = SplitPvMoves(pv);
             const int visibleMoves = std::min(static_cast<int>(moves.size()), 30);
 
-            // Fixed UCI slots: Stockfish PV moves are 4 chars most of the time
-            // (5 for promotion). Wide slots make clicking directly on the text reliable.
-            const float moveStartX = panel.left + 86.0f;
-            const float moveSlotW = 38.0f;
+            // Locate the actual token in the rendered line. This supports normal
+            // UCI, numeric PDN (27-31 / 22x15x8), and algebraic custom64 Checkers
+            // moves (c8-d7 / c8xa6) without assuming a fixed four-character slot.
+            const float charWidth = 6.65f;
+            size_t searchPosition = 0;
             for (int m = 0; m < visibleMoves; ++m)
             {
-                const float left = moveStartX + static_cast<float>(m) * moveSlotW;
+                const std::wstring token = Utf8ToWide(moves[static_cast<size_t>(m)]);
+                size_t tokenPosition = line.find(token, searchPosition);
+                if (tokenPosition == std::wstring::npos)
+                    tokenPosition = searchPosition;
+                searchPosition = tokenPosition + token.size();
+                const float left = textRect.left + static_cast<float>(tokenPosition) * charWidth;
+                const float tokenWidth = std::max(22.0f, static_cast<float>(token.size()) * charWidth);
                 AnalysisLineMoveHit hit{};
-                hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + moveSlotW + 5.0f, y + 19.0f);
+                hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + tokenWidth + 5.0f, y + 19.0f);
                 hit.pv = pv;
                 hit.moveCount = m + 1;
                 analysisLineMoveHits_.push_back(hit);
@@ -13742,6 +13765,35 @@ private:
 
         if (boardVariant_ == BoardVariant::Checkers)
         {
+            if (variationActive_)
+            {
+                selected_ = playableDragFrom_;
+                selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
+                const CheckersMove* chosen = FindSelectedCheckersMove(destination);
+                if (!chosen)
+                    return false;
+                ApplyVariationChosenCheckersMove(*chosen);
+                return true;
+            }
+
+            if (appMode_ == AppMode::AnalyzePosition && IsViewingHistory())
+            {
+                if (!BeginVariationFromViewedHistory())
+                    return false;
+                selected_ = playableDragFrom_;
+                selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
+                const CheckersMove* chosen = FindSelectedCheckersMove(destination);
+                if (!chosen)
+                {
+                    CancelVariationViewSilently();
+                    ClearSelection();
+                    PlayInvalidSound();
+                    return false;
+                }
+                ApplyVariationChosenCheckersMove(*chosen);
+                return true;
+            }
+
             std::wstring reason;
             if (!CanCommitPlayableDrag(reason))
                 return false;
@@ -13888,6 +13940,33 @@ private:
         StartVariationMoveAnalysis(beforeFen, afterFen, mover, uci, materialBefore, materialAfter);
     }
 
+    void ApplyVariationChosenCheckersMove(const CheckersMove& chosen)
+    {
+        if (!variationActive_ || variationBaseVariant_ != BoardVariant::Checkers || !chosen.valid())
+            return;
+
+        const std::string beforeFen = BuildCheckersPdnFen(board_, currentTurn_);
+        const PieceColor mover = currentTurn_;
+        const int materialBefore = MaterialScoreFor(mover);
+        const std::string notation = CheckersMoveToPdn(chosen);
+        const bool wasCapture = chosen.capture;
+
+        ApplyCheckersMoveToBoard(board_, chosen);
+        currentTurn_ = Opponent(currentTurn_);
+        const std::string afterFen = BuildCheckersPdnFen(board_, currentTurn_);
+        const int materialAfter = MaterialScoreFor(mover);
+
+        if (variationPly_ < static_cast<int>(variationMoves_.size()))
+            variationMoves_.resize(static_cast<size_t>(std::max(0, variationPly_)));
+        variationMoves_.push_back(notation);
+        variationPly_ = static_cast<int>(variationMoves_.size());
+
+        PlayMoveSound(wasCapture);
+        ClearSelection();
+        ApplyVariationToCurrentPly();
+        StartVariationMoveAnalysis(beforeFen, afterFen, mover, notation, materialBefore, materialAfter);
+    }
+
     void OnVariationLeftClick(int x, int y)
     {
         if (appMode_ != AppMode::AnalyzePosition)
@@ -13918,6 +13997,7 @@ private:
                 {
                     selected_ = clicked;
                     selectedMoves_.clear();
+                    selectedCheckersMoves_.clear();
                 }
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -13948,24 +14028,41 @@ private:
             }
 
             selected_ = source;
-            selectedMoves_ = GenerateLegalMovesFrom(source);
-            const Move* chosen = FindSelectedMove(clicked);
-            if (!chosen)
+            if (variationBaseVariant_ == BoardVariant::Checkers)
             {
-                CancelVariationViewSilently();
-                ClearSelection();
-                PlayInvalidSound();
-                InvalidateRect(hwnd_, nullptr, FALSE);
-                return;
+                selectedMoves_.clear();
+                selectedCheckersMoves_ = GenerateCheckersMovesFrom(source);
+                const CheckersMove* chosen = FindSelectedCheckersMove(clicked);
+                if (!chosen)
+                {
+                    CancelVariationViewSilently();
+                    ClearSelection();
+                    PlayInvalidSound();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return;
+                }
+                ApplyVariationChosenCheckersMove(*chosen);
             }
-
-            if (IsHumanPromotionChoiceMove(*chosen))
+            else
             {
-                BeginPromotionChoice(*chosen);
-                return;
+                selectedCheckersMoves_.clear();
+                selectedMoves_ = GenerateLegalMovesFrom(source);
+                const Move* chosen = FindSelectedMove(clicked);
+                if (!chosen)
+                {
+                    CancelVariationViewSilently();
+                    ClearSelection();
+                    PlayInvalidSound();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                    return;
+                }
+                if (IsHumanPromotionChoiceMove(*chosen))
+                {
+                    BeginPromotionChoice(*chosen);
+                    return;
+                }
+                ApplyVariationChosenMove(*chosen);
             }
-
-            ApplyVariationChosenMove(*chosen);
             InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
@@ -14011,17 +14108,28 @@ private:
             return;
         }
 
-        const Move* chosen = FindSelectedMove(clicked);
-        if (chosen)
+        if (variationBaseVariant_ == BoardVariant::Checkers)
         {
-            if (IsHumanPromotionChoiceMove(*chosen))
+            const CheckersMove* chosen = FindSelectedCheckersMove(clicked);
+            if (chosen)
             {
-                BeginPromotionChoice(*chosen);
+                ApplyVariationChosenCheckersMove(*chosen);
                 return;
             }
-
-            ApplyVariationChosenMove(*chosen);
-            return;
+        }
+        else
+        {
+            const Move* chosen = FindSelectedMove(clicked);
+            if (chosen)
+            {
+                if (IsHumanPromotionChoiceMove(*chosen))
+                {
+                    BeginPromotionChoice(*chosen);
+                    return;
+                }
+                ApplyVariationChosenMove(*chosen);
+                return;
+            }
         }
 
         if (selected_.valid())
@@ -22523,6 +22631,27 @@ private:
 
     bool SetVariationBaseFromFen(const std::string& fen)
     {
+        // Checkers uses PDN-FEN rather than chess FEN. Supporting it here makes
+        // saved PV rows, history positions, and manually played what-if moves use
+        // the same gray-board workflow as chess.
+        if (boardVariant_ == BoardVariant::Checkers ||
+            (fen.size() >= 2 && (fen[0] == 'B' || fen[0] == 'W' || fen[0] == 'b' || fen[0] == 'w') && fen[1] == ':'))
+        {
+            Board parsed{};
+            PieceColor turn = PieceColor::Black;
+            if (!ParseCheckersPdnFen(fen, parsed, turn))
+                return false;
+            variationBaseVariant_ = BoardVariant::Checkers;
+            variationBaseBoard_ = parsed;
+            variationBaseTurn_ = turn;
+            variationBaseCastling_ = CastlingRights{};
+            variationBaseEnPassant_ = {};
+            variationBaseHalfmove_ = 0;
+            variationBaseFullmove_ = 1;
+            return true;
+        }
+
+        variationBaseVariant_ = boardVariant_;
         std::istringstream stream(fen);
         std::string placement;
         std::string side;
@@ -22595,6 +22724,7 @@ private:
 
     void SaveVariationBaseFromCurrent()
     {
+        variationBaseVariant_ = boardVariant_;
         variationBaseBoard_ = board_;
         variationBaseTurn_ = currentTurn_;
         variationBaseCastling_ = castlingRights_;
@@ -22605,6 +22735,7 @@ private:
 
     void RestoreVariationBase()
     {
+        boardVariant_ = variationBaseVariant_;
         board_ = variationBaseBoard_;
         currentTurn_ = variationBaseTurn_;
         castlingRights_ = variationBaseCastling_;
@@ -22662,6 +22793,7 @@ private:
 
     void SaveVariationReturnState()
     {
+        variationReturnVariant_ = boardVariant_;
         variationReturnBoard_ = board_;
         variationReturnTurn_ = currentTurn_;
         variationReturnCastling_ = castlingRights_;
@@ -22674,6 +22806,7 @@ private:
 
     void RestoreVariationReturnState()
     {
+        boardVariant_ = variationReturnVariant_;
         board_ = variationReturnBoard_;
         currentTurn_ = variationReturnTurn_;
         castlingRights_ = variationReturnCastling_;
@@ -23471,8 +23604,9 @@ private:
         const bool fixedDepth = IsFixedDepthAnalysisEnabled();
         const int moveMultiPv = AnalysisLineCount();
         const unsigned int token = variationAnalysisToken_.load();
+        const BoardVariant variantAtStart = variationBaseVariant_;
 
-        std::thread([this, beforeFen, afterFen, mover, playedUci, materialBefore, materialAfter, settings, fixedDepth, token, analysisEngine, moveMultiPv]() {
+        std::thread([this, beforeFen, afterFen, mover, playedUci, materialBefore, materialAfter, settings, fixedDepth, token, analysisEngine, moveMultiPv, variantAtStart]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
             StockfishAnalysisResult before = AnalyzePositionWithPolicy(analysisEngine, beforeFen, settings, moveMultiPv, fixedDepth);
             StockfishAnalysisResult after = AnalyzePositionWithPolicy(analysisEngine, afterFen, settings, 1, fixedDepth);
@@ -23500,13 +23634,11 @@ private:
             reply->terminalPosition = IsTerminalNoBestMoveResult(before) || IsTerminalNoBestMoveResult(after);
             reply->elapsedMs = before.elapsedMs + after.elapsedMs;
             reply->evalText = FormatEvalText(after);
-            reply->moveTo = UciToSquare(playedUci, 2);
+            Square playedFrom{};
+            TryVariantMoveEndpoints(playedUci, variantAtStart, playedFrom, reply->moveTo);
             reply->bestMoveUci = before.bestMove;
             if (!before.bestMove.empty())
-            {
-                reply->arrowFrom = UciToSquare(before.bestMove, 0);
-                reply->arrowTo = UciToSquare(before.bestMove, 2);
-            }
+                TryVariantMoveEndpoints(before.bestMove, variantAtStart, reply->arrowFrom, reply->arrowTo);
             FillTopLineReplyFields(reply, before, moveMultiPv);
 
             if (reply->engineError || reply->timedOut)
@@ -23517,10 +23649,17 @@ private:
             }
             else
             {
-                MoveQualityResult quality = EvaluateMoveQuality(before, after, mover, playedUci, beforeFen, std::string(), std::string());
+                MoveQualityResult quality = variantAtStart == BoardVariant::Standard
+                    ? EvaluateMoveQuality(before, after, mover, playedUci, beforeFen, std::string(), std::string())
+                    : EvaluateVariantMoveQualitySimple(before, after, mover, playedUci, variantAtStart);
                 std::wstring captureTrapNote;
                 std::wstring brilliantWhyText;
-                TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after, beforeFen, afterFen, mover, playedUci, settings, fixedDepth, quality, &captureTrapNote, &brilliantWhyText);
+                if (variantAtStart == BoardVariant::Standard)
+                {
+                    TryClassifyHangingAllCaptureTrapBrilliant(analysisEngine, before, after,
+                        beforeFen, afterFen, mover, playedUci, settings, fixedDepth,
+                        quality, &captureTrapNote, &brilliantWhyText);
+                }
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
                 reply->engineTopMove = quality.engineTopMove;
@@ -23572,9 +23711,10 @@ private:
         const bool fixedDepth = IsFixedDepthAnalysisEnabled();
         const int multiPv = AnalysisLineCount();
         const unsigned int token = ++variationAnalysisToken_;
+        const BoardVariant variantAtStart = variationBaseVariant_;
         analysisThinking_ = true;
 
-        std::thread([this, fen, baseSettings, fixedDepth, multiPv, token, analysisEngine]() {
+        std::thread([this, fen, baseSettings, fixedDepth, multiPv, token, analysisEngine, variantAtStart]() {
             AnalysisJobGuard analysisJob(analysisJobCount_);
             const bool progressive = !fixedDepth && baseSettings.maximumStrength && baseSettings.depth < 60;
             const int startDepth = PositiveSearchDepth(baseSettings.depth);
@@ -23616,10 +23756,7 @@ private:
                 reply->evalText = FormatEvalText(result);
                 reply->bestMoveUci = result.bestMove;
                 if (!result.bestMove.empty())
-                {
-                    reply->arrowFrom = UciToSquare(result.bestMove, 0);
-                    reply->arrowTo = UciToSquare(result.bestMove, 2);
-                }
+                    TryVariantMoveEndpoints(result.bestMove, variantAtStart, reply->arrowFrom, reply->arrowTo);
                 FillTopLineReplyFields(reply, result, multiPv);
 
                 const bool terminalPosition = reply->terminalPosition;
@@ -23649,24 +23786,55 @@ private:
 
         for (int i = 0; i < target; ++i)
         {
-            Move move;
-            if (!FindLegalMoveFromUci(variationMoves_[static_cast<size_t>(i)], move))
+            Square from{};
+            Square to{};
+            if (variationBaseVariant_ == BoardVariant::Checkers)
             {
-                variationMoves_.resize(static_cast<size_t>(i));
-                variationPly_ = i;
-                break;
+                std::vector<Square> path;
+                bool capture = false;
+                if (!TryParseCheckersPathToken(Utf8ToWide(variationMoves_[static_cast<size_t>(i)]), path, capture))
+                {
+                    variationMoves_.resize(static_cast<size_t>(i));
+                    variationPly_ = i;
+                    break;
+                }
+                const CheckersMove* legal = FindLegalCheckersMoveByPath(path);
+                if (!legal)
+                {
+                    variationMoves_.resize(static_cast<size_t>(i));
+                    variationPly_ = i;
+                    break;
+                }
+                const CheckersMove chosen = *legal;
+                from = chosen.from();
+                to = chosen.to();
+                ApplyCheckersMoveToBoard(board_, chosen);
+                currentTurn_ = Opponent(currentTurn_);
+                if (currentTurn_ == PieceColor::Black)
+                    ++fullmoveNumber_;
             }
-
-            const Square to = move.to;
-            MakeMove(move, false);
+            else
+            {
+                Move move;
+                if (!FindLegalMoveFromUci(variationMoves_[static_cast<size_t>(i)], move))
+                {
+                    variationMoves_.resize(static_cast<size_t>(i));
+                    variationPly_ = i;
+                    break;
+                }
+                from = move.from;
+                to = move.to;
+                MakeMove(move, false);
+            }
 
             if (i == variationPly_ - 1)
             {
-                variationLastMoveFromSquare_ = move.from;
+                variationLastMoveFromSquare_ = from;
                 variationLastMoveSquare_ = to;
                 variationLastMoveKind_ = MoveQualityKind::Best;
                 variationLastMoveTop_ = true;
-                variationLastMoveText_ = L"What-if move";
+                variationLastMoveText_ = variationBaseVariant_ == BoardVariant::Checkers
+                    ? L"Checkers what-if move" : L"What-if move";
             }
         }
 
@@ -23839,34 +24007,51 @@ private:
             return true;
         }
 
-        // Fallback: calculate the clicked PV move from fixed rows/columns.
-        // This still works if the old hit list is stale or if text metrics differ.
+        // Fallback: rebuild token rectangles from the visible text. This keeps the
+        // click path working if the cached hit list is stale and, unlike the old
+        // fixed 38-pixel UCI slots, supports variable-length PDN and custom64 moves.
         if (analysisLinesPanelHeight_ > 0.0f &&
-            x >= analysisLinesPanelLeft_ + 78.0f &&
+            x >= analysisLinesPanelLeft_ + 8.0f &&
             x <= analysisLinesPanelLeft_ + analysisLinesPanelWidth_ - 8.0f &&
             y >= analysisLinesPanelTop_ + 27.0f &&
             y <= analysisLinesPanelTop_ + analysisLinesPanelHeight_)
         {
             const float lineHeight = 19.0f;
             const int lineIndex = static_cast<int>((y - (analysisLinesPanelTop_ + 29.0f)) / lineHeight);
-            const float moveStartX = analysisLinesPanelLeft_ + 86.0f;
-            const float moveSlotW = 38.0f;
-            const int moveIndex = static_cast<int>((x - moveStartX) / moveSlotW);
-
-            if (lineIndex >= 0 && moveIndex >= 0)
+            if (lineIndex >= 0)
             {
                 std::vector<std::string> pvs = analysisLinePvs_;
-
+                std::vector<std::wstring> texts = analysisLineTexts_;
                 if (savedHistoryLine)
-                    pvs = history_[static_cast<size_t>(viewedPly_ - 1)].topLinePvs;
+                {
+                    const MoveRecord& record = history_[static_cast<size_t>(viewedPly_ - 1)];
+                    pvs = record.topLinePvs;
+                    texts = record.topLineTexts;
+                }
 
                 if (lineIndex < static_cast<int>(pvs.size()))
                 {
                     const std::vector<std::string> moves = SplitPvMoves(pvs[static_cast<size_t>(lineIndex)]);
-                    if (moveIndex < static_cast<int>(moves.size()))
+                    const std::wstring lineText = lineIndex < static_cast<int>(texts.size())
+                        ? texts[static_cast<size_t>(lineIndex)] : Utf8ToWide(pvs[static_cast<size_t>(lineIndex)]);
+                    const float textLeft = analysisLinesPanelLeft_ + 11.0f;
+                    const float charWidth = 6.65f;
+                    size_t searchPosition = 0;
+                    for (size_t moveIndex = 0; moveIndex < moves.size(); ++moveIndex)
                     {
-                        EnterVariationFromPv(pvs[static_cast<size_t>(lineIndex)], moveIndex + 1, savedBaseFen);
-                        return true;
+                        const std::wstring token = Utf8ToWide(moves[moveIndex]);
+                        const size_t tokenPosition = lineText.find(token, searchPosition);
+                        if (tokenPosition == std::wstring::npos)
+                            continue;
+                        searchPosition = tokenPosition + token.size();
+                        const float left = textLeft + static_cast<float>(tokenPosition) * charWidth - 3.0f;
+                        const float right = left + std::max(22.0f, static_cast<float>(token.size()) * charWidth) + 8.0f;
+                        if (x >= left && x <= right)
+                        {
+                            EnterVariationFromPv(pvs[static_cast<size_t>(lineIndex)],
+                                static_cast<int>(moveIndex) + 1, savedBaseFen);
+                            return true;
+                        }
                     }
                 }
             }
@@ -25342,6 +25527,264 @@ private:
         return {};
     }
 
+    static std::string Base64Encode(const std::string& input)
+    {
+        static constexpr char alphabet[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string output;
+        output.reserve(((input.size() + 2u) / 3u) * 4u);
+        unsigned int value = 0;
+        int bits = -6;
+        for (unsigned char ch : input)
+        {
+            value = (value << 8) | ch;
+            bits += 8;
+            while (bits >= 0)
+            {
+                output.push_back(alphabet[(value >> bits) & 0x3Fu]);
+                bits -= 6;
+            }
+        }
+        if (bits > -6)
+            output.push_back(alphabet[((value << 8) >> (bits + 8)) & 0x3Fu]);
+        while ((output.size() & 3u) != 0u)
+            output.push_back('=');
+        return output;
+    }
+
+    static bool Base64Decode(const std::string& input, std::string& output)
+    {
+        static std::array<int, 256> table = [] {
+            std::array<int, 256> result{};
+            result.fill(-1);
+            const std::string alphabet =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for (int i = 0; i < static_cast<int>(alphabet.size()); ++i)
+                result[static_cast<unsigned char>(alphabet[static_cast<size_t>(i)])] = i;
+            return result;
+            }();
+
+        output.clear();
+        unsigned int value = 0;
+        int bits = -8;
+        for (unsigned char ch : input)
+        {
+            if (std::isspace(ch))
+                continue;
+            if (ch == '=')
+                break;
+            const int decoded = table[ch];
+            if (decoded < 0)
+                return false;
+            value = (value << 6) | static_cast<unsigned int>(decoded);
+            bits += 6;
+            if (bits >= 0)
+            {
+                output.push_back(static_cast<char>((value >> bits) & 0xFFu));
+                bits -= 8;
+            }
+        }
+        return true;
+    }
+
+    static std::vector<std::string> SplitTabFields(const std::string& line)
+    {
+        std::vector<std::string> fields;
+        size_t start = 0;
+        while (start <= line.size())
+        {
+            const size_t end = line.find('\t', start);
+            fields.push_back(line.substr(start,
+                end == std::string::npos ? std::string::npos : end - start));
+            if (end == std::string::npos)
+                break;
+            start = end + 1;
+        }
+        return fields;
+    }
+
+    static int ResumeInt(const std::vector<std::string>& fields, size_t index, int fallback = 0)
+    {
+        if (index >= fields.size())
+            return fallback;
+        char* end = nullptr;
+        const long value = std::strtol(fields[index].c_str(), &end, 10);
+        return end != fields[index].c_str() ? static_cast<int>(value) : fallback;
+    }
+
+    static double ResumeDouble(const std::vector<std::string>& fields, size_t index, double fallback = 0.0)
+    {
+        if (index >= fields.size())
+            return fallback;
+        char* end = nullptr;
+        const double value = std::strtod(fields[index].c_str(), &end);
+        return end != fields[index].c_str() && std::isfinite(value) ? value : fallback;
+    }
+
+    std::string BuildAnalysisResumePayload() const
+    {
+        std::ostringstream out;
+        out << "DXA1\n";
+        for (size_t i = 0; i < history_.size(); ++i)
+        {
+            const MoveRecord& record = history_[i];
+            out << "R\t" << i
+                << '\t' << Base64Encode(record.uci)
+                << '\t' << (record.analysisRequested ? 1 : 0)
+                << '\t' << (record.hasEval ? 1 : 0)
+                << '\t' << record.evalWhiteCp
+                << '\t' << (record.evalHasMate ? 1 : 0)
+                << '\t' << record.evalWhiteMate
+                << '\t' << record.evalDepth
+                << '\t' << Base64Encode(WideToUtf8(record.evalText))
+                << '\t' << (record.hasTopLines ? 1 : 0)
+                << '\t' << record.topLinesDepth
+                << '\t' << Base64Encode(record.bestMoveUci)
+                << '\t' << (record.hasSuggestedArrow ? 1 : 0)
+                << '\t' << record.suggestedArrowDepth
+                << '\t' << record.suggestedArrowFrom.row
+                << '\t' << record.suggestedArrowFrom.col
+                << '\t' << record.suggestedArrowTo.row
+                << '\t' << record.suggestedArrowTo.col
+                << '\t' << static_cast<int>(record.qualityKind)
+                << '\t' << (record.engineTopMove ? 1 : 0)
+                << '\t' << (record.hasQualityMarker ? 1 : 0)
+                << '\t' << (record.hasAccuracyLoss ? 1 : 0)
+                << '\t' << record.accuracyLossCp
+                << '\t' << (record.hasAccuracyWinPercentage ? 1 : 0)
+                << '\t' << std::setprecision(17) << record.accuracyWinPercentageLoss
+                << '\t' << std::setprecision(17) << record.moveAccuracyPercent
+                << '\t' << Base64Encode(WideToUtf8(record.analysisEngineName))
+                << '\t' << record.nextAnalysisDepth
+                << '\t' << record.analysisTargetDepth
+                << '\t' << (record.analysisDepthComplete ? 1 : 0)
+                << '\t' << (record.analysisTerminal ? 1 : 0)
+                << '\t' << Base64Encode(WideToUtf8(record.qualityText))
+                << '\t' << Base64Encode(WideToUtf8(record.brilliantWhyText))
+                << '\t' << std::min(record.topLineTexts.size(), record.topLinePvs.size())
+                << '\n';
+
+            const size_t lineCount = std::min(record.topLineTexts.size(), record.topLinePvs.size());
+            for (size_t lineIndex = 0; lineIndex < lineCount; ++lineIndex)
+            {
+                out << "L\t" << i
+                    << '\t' << Base64Encode(WideToUtf8(record.topLineTexts[lineIndex]))
+                    << '\t' << Base64Encode(record.topLinePvs[lineIndex])
+                    << '\n';
+            }
+        }
+        return out.str();
+    }
+
+    std::string BuildPositionText() const
+    {
+        std::string text = BuildPgnText();
+        const std::string payload = "DXA1:" + Base64Encode(BuildAnalysisResumePayload());
+        const std::string tag = "[DirectXChessAnalysis \"" + payload + "\"]\n";
+        const size_t movetext = text.find("\n\n");
+        if (movetext == std::string::npos)
+            return tag + "\n" + text;
+        text.insert(movetext + 1, tag);
+        return text;
+    }
+
+    int RestoreAnalysisResumePayload(const std::string& pgnOrPdn)
+    {
+        std::string encoded = PgnTagValue(pgnOrPdn, "DirectXChessAnalysis");
+        if (encoded.rfind("DXA1:", 0) != 0)
+            return 0;
+        encoded.erase(0, 5);
+
+        std::string payload;
+        if (!Base64Decode(encoded, payload) || payload.rfind("DXA1\n", 0) != 0)
+            return 0;
+
+        int restored = 0;
+        std::istringstream input(payload);
+        std::string line;
+        std::getline(input, line); // DXA1 header
+        while (std::getline(input, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (line.empty())
+                continue;
+            const std::vector<std::string> fields = SplitTabFields(line);
+            if (fields.empty())
+                continue;
+
+            if (fields[0] == "R" && fields.size() >= 35)
+            {
+                const int index = ResumeInt(fields, 1, -1);
+                if (index < 0 || index >= static_cast<int>(history_.size()))
+                    continue;
+                std::string savedUci;
+                if (!Base64Decode(fields[2], savedUci) || savedUci != history_[static_cast<size_t>(index)].uci)
+                    continue;
+
+                MoveRecord& record = history_[static_cast<size_t>(index)];
+                record.analysisRequested = ResumeInt(fields, 3) != 0;
+                record.hasEval = ResumeInt(fields, 4) != 0;
+                record.evalWhiteCp = ResumeInt(fields, 5);
+                record.evalHasMate = ResumeInt(fields, 6) != 0;
+                record.evalWhiteMate = ResumeInt(fields, 7);
+                record.evalDepth = std::max(0, ResumeInt(fields, 8));
+                std::string decoded;
+                if (Base64Decode(fields[9], decoded)) record.evalText = Utf8ToWide(decoded);
+                record.hasTopLines = ResumeInt(fields, 10) != 0;
+                record.topLinesDepth = std::max(0, ResumeInt(fields, 11));
+                if (Base64Decode(fields[12], decoded)) record.bestMoveUci = decoded;
+                record.hasSuggestedArrow = ResumeInt(fields, 13) != 0;
+                record.suggestedArrowDepth = std::max(0, ResumeInt(fields, 14));
+                record.suggestedArrowFrom = Square{ ResumeInt(fields, 15, -1), ResumeInt(fields, 16, -1) };
+                record.suggestedArrowTo = Square{ ResumeInt(fields, 17, -1), ResumeInt(fields, 18, -1) };
+                const int quality = ClampInt(ResumeInt(fields, 19),
+                    static_cast<int>(MoveQualityKind::None),
+                    static_cast<int>(MoveQualityKind::AnalysisUnavailable));
+                record.qualityKind = static_cast<MoveQualityKind>(quality);
+                record.engineTopMove = ResumeInt(fields, 20) != 0;
+                record.hasQualityMarker = ResumeInt(fields, 21) != 0;
+                record.hasAccuracyLoss = ResumeInt(fields, 22) != 0;
+                record.accuracyLossCp = std::max(0, ResumeInt(fields, 23));
+                record.hasAccuracyWinPercentage = ResumeInt(fields, 24) != 0;
+                record.accuracyWinPercentageLoss = std::max(0.0, ResumeDouble(fields, 25));
+                record.moveAccuracyPercent = std::max(0.0, std::min(100.0, ResumeDouble(fields, 26)));
+                if (Base64Decode(fields[27], decoded)) record.analysisEngineName = Utf8ToWide(decoded);
+                record.nextAnalysisDepth = std::max(0, ResumeInt(fields, 28));
+                record.analysisTargetDepth = std::max(0, ResumeInt(fields, 29));
+                record.analysisDepthComplete = ResumeInt(fields, 30) != 0;
+                record.analysisTerminal = ResumeInt(fields, 31) != 0;
+                if (Base64Decode(fields[32], decoded)) record.qualityText = Utf8ToWide(decoded);
+                if (Base64Decode(fields[33], decoded)) record.brilliantWhyText = Utf8ToWide(decoded);
+                record.topLineTexts.clear();
+                record.topLinePvs.clear();
+                ++restored;
+            }
+            else if (fields[0] == "L" && fields.size() >= 4)
+            {
+                const int index = ResumeInt(fields, 1, -1);
+                if (index < 0 || index >= static_cast<int>(history_.size()))
+                    continue;
+                std::string textUtf8;
+                std::string pv;
+                if (!Base64Decode(fields[2], textUtf8) || !Base64Decode(fields[3], pv))
+                    continue;
+                MoveRecord& record = history_[static_cast<size_t>(index)];
+                record.topLineTexts.push_back(Utf8ToWide(textUtf8));
+                record.topLinePvs.push_back(pv);
+                record.hasTopLines = true;
+            }
+        }
+
+        if (restored > 0)
+        {
+            RebuildMoveQualityStats();
+            RecalculateGameAccuracySummary();
+            RehydrateViewedMoveAnalysisUiFromRecord("Save position restore");
+        }
+        return restored;
+    }
+
     static std::string BuildFenFromBoardFields(const Board& board, const std::string& side, const std::string& castling, const std::string& ep, int halfmove, int fullmove)
     {
         std::ostringstream fen;
@@ -25770,6 +26213,42 @@ private:
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
+
+    void SavePositionToFileDialog()
+    {
+        wchar_t path[MAX_PATH]{};
+        wcscpy_s(path, boardVariant_ == BoardVariant::Checkers
+            ? L"analysis-position.pdn" : L"analysis-position.pgn");
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter = boardVariant_ == BoardVariant::Checkers
+            ? L"PDN position with analysis (*.pdn)\0*.pdn\0All files (*.*)\0*.*\0"
+            : L"PGN position with analysis (*.pgn)\0*.pgn\0All files (*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        ofn.lpstrDefExt = boardVariant_ == BoardVariant::Checkers ? L"pdn" : L"pgn";
+        if (!GetSaveFileNameW(&ofn))
+            return;
+
+        const std::string text = BuildPositionText();
+        FILE* file = nullptr;
+        _wfopen_s(&file, path, L"wb");
+        if (!file)
+        {
+            engineStatusText_ = L"Could not save resumable position";
+        }
+        else
+        {
+            fwrite(text.data(), 1, text.size(), file);
+            fclose(file);
+            engineStatusText_ = L"Saved PGN/PDN position with stored evaluation data";
+        }
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
 
     static int GifStartingFullmoveNumber(const std::string& fen)
     {
@@ -27586,22 +28065,27 @@ private:
         SelectObject(dc, previousFont);
     }
 
-    bool RenderGifFramePixels(
+    bool RenderGifFramePixelsNative(
         const GifExportFrame& frame,
         int frameIndex,
         int frameCount,
         UINT width,
         UINT height,
-        std::vector<BYTE>& pixels) const
+        std::vector<BYTE>& pixels,
+        UINT rasterScale) const
     {
         pixels.clear();
         if (width < 64 || height < 64)
             return false;
 
+        rasterScale = ClampInt(static_cast<int>(rasterScale), 1, 4);
+        const UINT rasterWidth = width * rasterScale;
+        const UINT rasterHeight = height * rasterScale;
+
         BITMAPINFO bitmapInfo{};
         bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
-        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(rasterWidth);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(rasterHeight);
         bitmapInfo.bmiHeader.biPlanes = 1;
         bitmapInfo.bmiHeader.biBitCount = 32;
         bitmapInfo.bmiHeader.biCompression = BI_RGB;
@@ -27621,6 +28105,9 @@ private:
         HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
         SetBkMode(dc, TRANSPARENT);
         SetStretchBltMode(dc, HALFTONE);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        SetWindowExtEx(dc, static_cast<int>(width), static_cast<int>(height), nullptr);
+        SetViewportExtEx(dc, static_cast<int>(rasterWidth), static_cast<int>(rasterHeight), nullptr);
 
         const int margin = 24;
         const int headerHeight = gifExportShowEloAccuracy_ ? 62 : 52;
@@ -27820,7 +28307,7 @@ private:
             smallFont, RGB(185, 185, 185), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         GdiFlush();
-        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        const size_t byteCount = static_cast<size_t>(rasterWidth) * static_cast<size_t>(rasterHeight) * 4u;
         pixels.resize(byteCount);
         memcpy(pixels.data(), bitmapBits, byteCount);
         for (size_t i = 3; i < pixels.size(); i += 4)
@@ -27848,6 +28335,98 @@ private:
         DeleteDC(dc);
         DeleteObject(bitmap);
         return true;
+    }
+
+    static UINT ExportRasterScale(UINT width, UINT height)
+    {
+        // Render at the highest useful internal resolution without allowing a
+        // single frame to consume unbounded memory. The final output dimensions
+        // remain exactly what the user selected.
+        // About 96 MiB for the temporary BGRA raster. This permits 4x 720p /
+        // 1600x900 and 3x 1080p/Shorts while leaving native 4K at its already
+        // detailed output resolution.
+        constexpr unsigned long long kMaxRasterPixels = 25165824ull; // 24 Mi pixels
+        constexpr UINT kMaxRasterDimension = 8192;
+        for (UINT scale = 4; scale >= 2; --scale)
+        {
+            const unsigned long long rw = static_cast<unsigned long long>(width) * scale;
+            const unsigned long long rh = static_cast<unsigned long long>(height) * scale;
+            if (rw <= kMaxRasterDimension && rh <= kMaxRasterDimension && rw * rh <= kMaxRasterPixels)
+                return scale;
+        }
+        return 1;
+    }
+
+    bool DownsampleExportPixelsFant(
+        const std::vector<BYTE>& source,
+        UINT sourceWidth,
+        UINT sourceHeight,
+        UINT targetWidth,
+        UINT targetHeight,
+        std::vector<BYTE>& target) const
+    {
+        target.clear();
+        if (!wicFactory_ || source.empty() || sourceWidth == 0 || sourceHeight == 0 ||
+            targetWidth == 0 || targetHeight == 0)
+            return false;
+        if (source.size() < static_cast<size_t>(sourceWidth) * sourceHeight * 4u)
+            return false;
+
+        ComPtr<IWICBitmap> sourceBitmap;
+        HRESULT hr = wicFactory_->CreateBitmapFromMemory(
+            sourceWidth,
+            sourceHeight,
+            GUID_WICPixelFormat32bppBGRA,
+            sourceWidth * 4u,
+            static_cast<UINT>(source.size()),
+            const_cast<BYTE*>(source.data()),
+            sourceBitmap.GetAddressOf());
+        if (FAILED(hr) || !sourceBitmap)
+            return false;
+
+        ComPtr<IWICBitmapScaler> scaler;
+        hr = wicFactory_->CreateBitmapScaler(scaler.GetAddressOf());
+        if (FAILED(hr) || !scaler)
+            return false;
+        hr = scaler->Initialize(sourceBitmap.Get(), targetWidth, targetHeight,
+            WICBitmapInterpolationModeFant);
+        if (FAILED(hr))
+            return false;
+
+        target.resize(static_cast<size_t>(targetWidth) * targetHeight * 4u);
+        hr = scaler->CopyPixels(nullptr, targetWidth * 4u,
+            static_cast<UINT>(target.size()), target.data());
+        if (FAILED(hr))
+        {
+            target.clear();
+            return false;
+        }
+        for (size_t i = 3; i < target.size(); i += 4)
+            target[i] = 255;
+        return true;
+    }
+
+    bool RenderGifFramePixels(
+        const GifExportFrame& frame,
+        int frameIndex,
+        int frameCount,
+        UINT width,
+        UINT height,
+        std::vector<BYTE>& pixels) const
+    {
+        const UINT scale = ExportRasterScale(width, height);
+        if (scale <= 1)
+            return RenderGifFramePixelsNative(frame, frameIndex, frameCount, width, height, pixels, 1);
+
+        std::vector<BYTE> highResolution;
+        if (RenderGifFramePixelsNative(frame, frameIndex, frameCount, width, height,
+            highResolution, scale) &&
+            DownsampleExportPixelsFant(highResolution, width * scale, height * scale,
+                width, height, pixels))
+        {
+            return true;
+        }
+        return RenderGifFramePixelsNative(frame, frameIndex, frameCount, width, height, pixels, 1);
     }
 
     static void Mp4DrawPanel(HDC dc, const RECT& rect, COLORREF fillColor, COLORREF borderColor, int radius = 12)
@@ -28312,7 +28891,8 @@ private:
         int frameIndex,
         UINT width,
         UINT height,
-        std::vector<BYTE>& pixels) const
+        std::vector<BYTE>& pixels,
+        UINT rasterScale) const
     {
         pixels.clear();
         if (allFrames.empty() || frameIndex < 0 ||
@@ -28323,10 +28903,13 @@ private:
         }
 
         const GifExportFrame& frame = allFrames[static_cast<size_t>(frameIndex)];
+        rasterScale = ClampInt(static_cast<int>(rasterScale), 1, 4);
+        const UINT rasterWidth = width * rasterScale;
+        const UINT rasterHeight = height * rasterScale;
         BITMAPINFO bitmapInfo{};
         bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
-        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height);
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(rasterWidth);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(rasterHeight);
         bitmapInfo.bmiHeader.biPlanes = 1;
         bitmapInfo.bmiHeader.biBitCount = 32;
         bitmapInfo.bmiHeader.biCompression = BI_RGB;
@@ -28346,6 +28929,9 @@ private:
         HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
         SetBkMode(dc, TRANSPARENT);
         SetStretchBltMode(dc, HALFTONE);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        SetWindowExtEx(dc, static_cast<int>(width), static_cast<int>(height), nullptr);
+        SetViewportExtEx(dc, static_cast<int>(rasterWidth), static_cast<int>(rasterHeight), nullptr);
 
         const int margin = std::max(28, static_cast<int>(width / 30));
         const int gap = std::max(14, margin / 2);
@@ -28560,7 +29146,7 @@ private:
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         GdiFlush();
-        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        const size_t byteCount = static_cast<size_t>(rasterWidth) * static_cast<size_t>(rasterHeight) * 4u;
         pixels.resize(byteCount);
         memcpy(pixels.data(), bitmapBits, byteCount);
         for (size_t i = 3; i < pixels.size(); i += 4)
@@ -28586,24 +29172,28 @@ private:
         return true;
     }
 
-    bool RenderMp4FramePixels(
+    bool RenderMp4FramePixelsNative(
         const std::vector<GifExportFrame>& allFrames,
         int frameIndex,
         UINT width,
         UINT height,
-        std::vector<BYTE>& pixels) const
+        std::vector<BYTE>& pixels,
+        UINT rasterScale) const
     {
         pixels.clear();
         if (mp4ExportYoutubeShorts_ || height > width)
-            return RenderMp4ShortsFramePixels(allFrames, frameIndex, width, height, pixels);
+            return RenderMp4ShortsFramePixels(allFrames, frameIndex, width, height, pixels, rasterScale);
         if (allFrames.empty() || frameIndex < 0 || frameIndex >= static_cast<int>(allFrames.size()) || width < 1280 || height < 720)
             return false;
 
         const GifExportFrame& frame = allFrames[static_cast<size_t>(frameIndex)];
+        rasterScale = ClampInt(static_cast<int>(rasterScale), 1, 4);
+        const UINT rasterWidth = width * rasterScale;
+        const UINT rasterHeight = height * rasterScale;
         BITMAPINFO bitmapInfo{};
         bitmapInfo.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(width);
-        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(height); // top-down, matching positive MF stride
+        bitmapInfo.bmiHeader.biWidth = static_cast<LONG>(rasterWidth);
+        bitmapInfo.bmiHeader.biHeight = -static_cast<LONG>(rasterHeight); // top-down, matching positive MF stride
         bitmapInfo.bmiHeader.biPlanes = 1;
         bitmapInfo.bmiHeader.biBitCount = 32;
         bitmapInfo.bmiHeader.biCompression = BI_RGB;
@@ -28623,6 +29213,9 @@ private:
         HGDIOBJ previousBitmap = SelectObject(dc, bitmap);
         SetBkMode(dc, TRANSPARENT);
         SetStretchBltMode(dc, HALFTONE);
+        SetMapMode(dc, MM_ANISOTROPIC);
+        SetWindowExtEx(dc, static_cast<int>(width), static_cast<int>(height), nullptr);
+        SetViewportExtEx(dc, static_cast<int>(rasterWidth), static_cast<int>(rasterHeight), nullptr);
 
         const int margin = std::max(18, static_cast<int>(width / 80));
         const int headerH = std::max(66, static_cast<int>(height * 0.072));
@@ -28850,7 +29443,7 @@ private:
             counter, smallFont, RGB(160, 168, 174), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         GdiFlush();
-        const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+        const size_t byteCount = static_cast<size_t>(rasterWidth) * static_cast<size_t>(rasterHeight) * 4u;
         pixels.resize(byteCount);
         memcpy(pixels.data(), bitmapBits, byteCount);
         for (size_t i = 3; i < pixels.size(); i += 4)
@@ -28874,6 +29467,28 @@ private:
         DeleteDC(dc);
         DeleteObject(bitmap);
         return true;
+    }
+
+    bool RenderMp4FramePixels(
+        const std::vector<GifExportFrame>& allFrames,
+        int frameIndex,
+        UINT width,
+        UINT height,
+        std::vector<BYTE>& pixels) const
+    {
+        const UINT scale = ExportRasterScale(width, height);
+        if (scale <= 1)
+            return RenderMp4FramePixelsNative(allFrames, frameIndex, width, height, pixels, 1);
+
+        std::vector<BYTE> highResolution;
+        if (RenderMp4FramePixelsNative(allFrames, frameIndex, width, height,
+            highResolution, scale) &&
+            DownsampleExportPixelsFant(highResolution, width * scale, height * scale,
+                width, height, pixels))
+        {
+            return true;
+        }
+        return RenderMp4FramePixelsNative(allFrames, frameIndex, width, height, pixels, 1);
     }
 
     int Mp4HoldMillisecondsForFrame(const std::vector<GifExportFrame>& frames, int frameIndex, int startFrame, int endFrame) const
@@ -29217,6 +29832,21 @@ private:
         return moving.type == PieceType::Pawn && from.col != to.col && to == enPassant;
     }
 
+    static UINT EffectiveHighQualityMp4Bitrate(UINT width, UINT height, UINT fps, int requestedMbps)
+    {
+        // UI-heavy board footage needs substantially more bits than ordinary camera
+        // video to preserve piece edges, small text, arrows, and graph lines. Treat the
+        // user value as a minimum and raise it for high-resolution/high-frame-rate
+        // output. 0.16 bits per pixel per frame is a visually conservative H.264 floor.
+        const unsigned long long requested =
+            static_cast<unsigned long long>(ClampInt(requestedMbps, 1, 200)) * 1000000ull;
+        const unsigned long long pixelRate =
+            static_cast<unsigned long long>(width) * height * std::max<UINT>(1, fps);
+        const unsigned long long qualityFloor = (pixelRate * 16ull + 99ull) / 100ull;
+        const unsigned long long selected = std::max(requested, qualityFloor);
+        return static_cast<UINT>(std::min<unsigned long long>(selected, 200000000ull));
+    }
+
     bool WriteAnalysisMp4Attempt(
         const std::wstring& path,
         const std::vector<GifExportFrame>& frames,
@@ -29241,7 +29871,7 @@ private:
             ? 1920u
             : static_cast<UINT>(std::max(720, mp4ExportHeight_ & ~1));
         const UINT fps = static_cast<UINT>(ClampInt(mp4ExportFps_, 1, 120));
-        const UINT bitrate = static_cast<UINT>(ClampInt(mp4ExportBitrateMbps_, 1, 100)) * 1000u * 1000u;
+        const UINT bitrate = EffectiveHighQualityMp4Bitrate(width, height, fps, mp4ExportBitrateMbps_);
         startFrame = ClampInt(startFrame, 0, static_cast<int>(frames.size()) - 1);
         endFrame = ClampInt(endFrame, startFrame, static_cast<int>(frames.size()) - 1);
         const LONGLONG frameDuration = 10000000LL / std::max<UINT>(1, fps);
@@ -29251,7 +29881,7 @@ private:
         static constexpr UINT kAudioBitsPerSample = 16;
         static constexpr UINT kAudioBlockAlign = kAudioChannels * (kAudioBitsPerSample / 8u);
         static constexpr UINT kAudioAverageBytesPerSecond = kAudioSampleRate * kAudioBlockAlign;
-        static constexpr UINT kAudioAacAverageBytesPerSecond = 16000; // 128 kbps AAC-LC.
+        static constexpr UINT kAudioAacAverageBytesPerSecond = 24000; // 192 kbps AAC-LC.
         static constexpr LONGLONG kHundredNanosecondsPerSecond = 10000000LL;
 
         Mp4PcmClip moveClip;
@@ -29296,6 +29926,8 @@ private:
         if (SUCCEEDED(hr))
             hr = videoOutputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
         if (SUCCEEDED(hr))
+            hr = videoOutputType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        if (SUCCEEDED(hr))
             hr = videoOutputType->SetUINT32(MF_MT_AVG_BITRATE, bitrate);
         if (SUCCEEDED(hr))
             hr = videoOutputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
@@ -29306,7 +29938,17 @@ private:
         if (SUCCEEDED(hr))
             hr = MFSetAttributeRatio(videoOutputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         if (SUCCEEDED(hr))
+        {
             hr = writer->AddStream(videoOutputType.Get(), &videoStreamIndex);
+            if (FAILED(hr))
+            {
+                // A few older Media Foundation encoders reject an explicit High
+                // profile even though they can still encode H.264. Keep quality
+                // compatibility by retrying with the encoder-selected profile.
+                videoOutputType->DeleteItem(MF_MT_MPEG2_PROFILE);
+                hr = writer->AddStream(videoOutputType.Get(), &videoStreamIndex);
+            }
+        }
 
         ComPtr<IMFMediaType> audioOutputType;
         if (includeAudio && SUCCEEDED(hr))
@@ -29885,6 +30527,7 @@ private:
         // includes every piece icon plus the normal move/check highlight colors.
         GifExportFrame paletteReference = frames.front();
         paletteReference.board = {};
+        paletteReference.boardVariant = BoardVariant::Standard;
         paletteReference.from = Square{ 6, 0 };
         paletteReference.to = Square{ 5, 0 };
         paletteReference.turn = PieceColor::White;
@@ -29934,15 +30577,51 @@ private:
         grayPaletteReference.brilliantPathwayStep = 0;
         grayPaletteReference.brilliantPathwayStepCount = 1;
         std::vector<BYTE> grayPalettePixels;
-        if (RenderGifFramePixels(grayPaletteReference, 0, 1, kGifWidth, kGifHeight, grayPalettePixels) &&
-            grayPalettePixels.size() == palettePixels.size())
-        {
-            const size_t rowBytes = static_cast<size_t>(kGifWidth) * 4u;
-            for (UINT row = 0; row < kGifHeight; row += 2)
+        const size_t paletteRowBytes = static_cast<size_t>(kGifWidth) * 4u;
+        auto interleavePaletteRows = [&](const std::vector<BYTE>& source, UINT phase) {
+            if (source.size() != palettePixels.size())
+                return;
+            for (UINT row = phase; row < kGifHeight; row += 4)
             {
-                const size_t offset = static_cast<size_t>(row) * rowBytes;
-                memcpy(palettePixels.data() + offset, grayPalettePixels.data() + offset, rowBytes);
+                const size_t offset = static_cast<size_t>(row) * paletteRowBytes;
+                memcpy(palettePixels.data() + offset, source.data() + offset, paletteRowBytes);
             }
+            };
+
+        if (RenderGifFramePixels(grayPaletteReference, 0, 1, kGifWidth, kGifHeight, grayPalettePixels))
+            interleavePaletteRows(grayPalettePixels, 1);
+
+        // Include the exact checker-disc, king-crown, legal-marker, and material-rail
+        // colors in the same global palette. Otherwise a chess-only palette can
+        // quantize Checkers exports unnecessarily even after supersampling.
+        GifExportFrame checkersPaletteReference = paletteReference;
+        checkersPaletteReference.board = {};
+        checkersPaletteReference.boardVariant = BoardVariant::Checkers;
+        checkersPaletteReference.turn = PieceColor::Black;
+        checkersPaletteReference.from = Square{ 2, 1 };
+        checkersPaletteReference.to = Square{ 3, 2 };
+        checkersPaletteReference.caption = L"Checkers palette reference";
+        checkersPaletteReference.checkersInitialWhiteCount = 12;
+        checkersPaletteReference.checkersInitialBlackCount = 12;
+        checkersPaletteReference.board[2][1] = Piece{ PieceType::Pawn, PieceColor::Black };
+        checkersPaletteReference.board[2][3] = Piece{ PieceType::King, PieceColor::Black };
+        checkersPaletteReference.board[5][0] = Piece{ PieceType::Pawn, PieceColor::White };
+        checkersPaletteReference.board[5][2] = Piece{ PieceType::King, PieceColor::White };
+        // Also sample the opposite square-color complex supported by custom64.
+        checkersPaletteReference.board[1][1] = Piece{ PieceType::Pawn, PieceColor::Black };
+        checkersPaletteReference.board[6][2] = Piece{ PieceType::Pawn, PieceColor::White };
+        std::vector<BYTE> checkersPalettePixels;
+        if (RenderGifFramePixels(checkersPaletteReference, 0, 1, kGifWidth, kGifHeight, checkersPalettePixels))
+            interleavePaletteRows(checkersPalettePixels, 2);
+
+        // Finally sample the real game's final frame so unusual theme/evaluation
+        // colors participate in quantization instead of being approximated only by
+        // the synthetic references above.
+        std::vector<BYTE> actualPalettePixels;
+        if (RenderGifFramePixels(frames.back(), static_cast<int>(frames.size()) - 1,
+            static_cast<int>(frames.size()), kGifWidth, kGifHeight, actualPalettePixels))
+        {
+            interleavePaletteRows(actualPalettePixels, 3);
         }
 
         ComPtr<IWICBitmap> paletteBitmap;
@@ -30000,17 +30679,30 @@ private:
             if (FAILED(hr))
                 return false;
 
-            // Reuse the global palette for every frame.  No frame-local palette
-            // is written, which keeps color indexes stable during Discord's GIF
-            // optimization/transcoding.  Dithering is disabled to avoid colored
-            // error-diffusion speckles around transparent antialiased pieces.
+            // Reuse the global palette for every frame so color indexes remain
+            // stable during optimization/transcoding. Error diffusion retains more
+            // antialiased edge and text detail after the supersampled frame is reduced
+            // to GIF's 256-color limit; all rendered pixels are opaque at this stage.
             hr = converter->Initialize(
                 sourceBitmap.Get(),
                 GUID_WICPixelFormat8bppIndexed,
-                WICBitmapDitherTypeNone,
+                WICBitmapDitherTypeErrorDiffusion,
                 globalPalette.Get(),
                 0.0,
                 WICBitmapPaletteTypeCustom);
+            if (FAILED(hr))
+            {
+                // Very old WIC implementations may not expose error diffusion
+                // for a supplied global palette. Preserve export compatibility
+                // by retrying the same palette without dithering.
+                hr = converter->Initialize(
+                    sourceBitmap.Get(),
+                    GUID_WICPixelFormat8bppIndexed,
+                    WICBitmapDitherTypeNone,
+                    globalPalette.Get(),
+                    0.0,
+                    WICBitmapPaletteTypeCustom);
+            }
             if (FAILED(hr))
                 return false;
 
@@ -31610,6 +32302,10 @@ private:
             engineStatusText_ = L"Loaded PDN: " + std::to_wstring(loaded) + L" ply";
         }
 
+        const int restoredAnalysis = RestoreAnalysisResumePayload(pdn);
+        if (restoredAnalysis > 0)
+            engineStatusText_ += L" | restored " + std::to_wstring(restoredAnalysis) + L" analyzed moves";
+
         boardEditedPosition_ = false;
         viewedPly_ = -1;
         viewedBoard_ = board_;
@@ -31695,6 +32391,10 @@ private:
             engineStatusText_ += std::to_wstring(loaded);
             engineStatusText_ += L" ply";
         }
+
+        const int restoredAnalysis = RestoreAnalysisResumePayload(pgn);
+        if (restoredAnalysis > 0)
+            engineStatusText_ += L" | restored " + std::to_wstring(restoredAnalysis) + L" analyzed moves";
 
         boardEditedPosition_ = false;
         viewedPly_ = -1;
@@ -32939,6 +33639,7 @@ private:
     HWND pastePgnButton_ = nullptr;
     HWND copyPgnButton_ = nullptr;
     HWND savePgnButton_ = nullptr;
+    HWND savePositionButton_ = nullptr;
     HWND exportGifButton_ = nullptr;
     HWND exportMp4Button_ = nullptr;
     HWND exportHintLabel_ = nullptr;
@@ -33008,7 +33709,7 @@ private:
     int mp4ExportWidth_ = 1920;
     int mp4ExportHeight_ = 1080;
     int mp4ExportFps_ = 60;
-    int mp4ExportBitrateMbps_ = 12;
+    int mp4ExportBitrateMbps_ = 20;
     int mp4ExportMoveDelayMs_ = 650;
     int mp4ExportStartDelayMs_ = 1000;
     int mp4ExportFinalDelayMs_ = 1800;
@@ -33325,6 +34026,7 @@ private:
 
     bool variationActive_ = false;
     Board variationBaseBoard_{};
+    BoardVariant variationBaseVariant_ = BoardVariant::Standard;
     PieceColor variationBaseTurn_ = PieceColor::White;
     CastlingRights variationBaseCastling_{};
     Square variationBaseEnPassant_{};
@@ -33342,6 +34044,7 @@ private:
     std::wstring variationLastMoveText_;
 
     Board variationReturnBoard_{};
+    BoardVariant variationReturnVariant_ = BoardVariant::Standard;
     PieceColor variationReturnTurn_ = PieceColor::White;
     CastlingRights variationReturnCastling_{};
     Square variationReturnEnPassant_{};
