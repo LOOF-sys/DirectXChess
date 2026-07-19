@@ -83,10 +83,18 @@
 //   after a Threads change; repeated edit notifications are coalesced
 // - stops stale workers before board resets/loads and keeps the active-job counter authoritative
 // - suppresses the redundant dedicated live-analysis process during Engine 1v1
+// v86 startup loading repair:
+// - ignores programmatic Threads edit notifications while native controls are being created
+// - never cancels the initial engine scan before at least one UCI engine is ready
+// - gives startup probes and startup engine slots bounded handshaking timeouts
+// - tracks startup slot workers in the lifecycle gate before an engine-process reload
+// - isolates probe-generation counters so stale scans cannot corrupt a later scan
+// - skips older DirectXChess client executables during UCI engine discovery
+// - removes unresolved loading rows before a safe reload and falls back to async rescanning
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v85_EngineLifecycle_20260718b";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v86_StartupLoadingRepair_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -704,6 +712,21 @@ static std::wstring StripExeExtension(const std::wstring& name)
     return name;
 }
 
+static bool IsDirectXChessClientExecutable(const std::wstring& path)
+{
+    std::wstring name = BaseFileName(path);
+    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t ch) {
+        return static_cast<wchar_t>(std::towlower(ch));
+        });
+
+    // Old builds are commonly kept beside the current executable while testing.
+    // They are GUI clients, not UCI engines, and waiting for them to answer "uci"
+    // leaves permanent "(loading...)" rows when startup probing has no deadline.
+    return name.rfind(L"directxchess", 0) == 0 ||
+        name.rfind(L"directx_chess", 0) == 0 ||
+        name.find(L"chesskit_ui_mp4") != std::wstring::npos;
+}
+
 static int PositiveSearchDepth(int depth)
 {
     return std::max(1, depth);
@@ -1132,7 +1155,7 @@ static void AddDetectedUciExeMatches(const std::wstring& directory, const std::w
             continue;
 
         const std::wstring path = directory + L"\\" + data.cFileName;
-        if (SamePathNoCase(path, currentExe))
+        if (SamePathNoCase(path, currentExe) || IsDirectXChessClientExecutable(path))
             continue;
 
         bool exists = false;
@@ -1175,7 +1198,7 @@ static void AddDetectedExePathMatches(const std::wstring& directory, const std::
             continue;
 
         const std::wstring path = directory + L"\\" + data.cFileName;
-        if (SamePathNoCase(path, currentExe))
+        if (SamePathNoCase(path, currentExe) || IsDirectXChessClientExecutable(path))
             continue;
 
         bool exists = false;
@@ -1216,7 +1239,7 @@ static std::vector<std::wstring> FindUciEngineExecutablePaths()
 }
 
 
-static std::vector<EngineCandidate> FindStockfishExecutables()
+[[maybe_unused]] static std::vector<EngineCandidate> FindStockfishExecutables()
 {
     std::vector<EngineCandidate> engines;
 
@@ -3601,15 +3624,9 @@ private:
                 {
                     if (id == ID_ENGINE_THREADS_EDIT)
                     {
-                        // Some engines cannot safely rebuild their worker pool after
-                        // an in-process Threads change. Stop every current search,
-                        // coalesce edit notifications, then launch fresh processes.
-                        RequestFullEngineRestartDeferred(
-                            L"thread count changed",
-                            true,
-                            250,
-                            AppModeUsesPlayingEngine(appMode_),
-                            AppModeUsesDedicatedAnalysis(appMode_));
+                        // Ignore creation/population notifications and never cancel
+                        // the initial UCI scan before a ready engine exists.
+                        HandleEngineThreadsChanged(250);
                     }
                     else
                     {
@@ -4455,6 +4472,11 @@ private:
         RECT rc{};
         GetClientRect(hwnd_, &rc);
         LayoutControls(rc.right - rc.left);
+
+        // Native EDIT controls can emit EN_CHANGE while they are being created or
+        // populated. Only user-originated changes after the full control tree exists
+        // are allowed to queue an engine-process reload.
+        engineControlEventsArmed_ = true;
     }
 
     void LayoutControls(UINT width)
@@ -4817,7 +4839,48 @@ private:
     {
         return playEngineJobCount_.load(std::memory_order_acquire) <= 0 &&
             analysisJobCount_.load(std::memory_order_acquire) <= 0 &&
+            startupEngineSlotJobCount_.load(std::memory_order_acquire) <= 0 &&
             !pgnMoveAnalysisActive_;
+    }
+
+    void HandleEngineThreadsChanged(DWORD settleDelayMs)
+    {
+        if (!engineControlEventsArmed_)
+            return;
+
+        const int threads = ReadEngineThreads();
+
+        // During the initial scan the combo rows are intentional placeholders.
+        // Cancelling that scan before one candidate reaches readyok leaves both
+        // selectors permanently on "(loading...)" and gives a safe reload no path
+        // from which to restart an engine. No process has completed a usable search
+        // yet, so the current Threads value can simply be applied by the first search.
+        if (!HaveReadyEngines() &&
+            (engineStartupLoading_ ||
+                startupEngineSlotJobCount_.load(std::memory_order_acquire) > 0))
+        {
+            engineStatusText_ = L"Threads set to ";
+            engineStatusText_ += std::to_wstring(threads);
+            engineStatusText_ += L"; it will apply when engine startup finishes.";
+            return;
+        }
+
+        // With no discovered UCI engine there is nothing to restart. Keep the edit
+        // value and allow a later asynchronous scan/selection to use it.
+        if (!HaveReadyEngines() && !engineReady_ && !secondaryEngineReady_ && !analysisEngineReady_)
+        {
+            engineStatusText_ = L"Threads set to ";
+            engineStatusText_ += std::to_wstring(threads);
+            engineStatusText_ += L"; no loaded engine process needs restarting.";
+            return;
+        }
+
+        RequestFullEngineRestartDeferred(
+            L"thread count changed",
+            true,
+            settleDelayMs,
+            AppModeUsesPlayingEngine(appMode_),
+            AppModeUsesDedicatedAnalysis(appMode_));
     }
 
     void RequestPlayEngineRestartDeferred(
@@ -4876,6 +4939,21 @@ private:
         bool resumePlay = true,
         bool resumeAnalysis = true)
     {
+        // Do not invalidate the only discovery generation while every selector row
+        // is still a placeholder. There is no usable process to reload yet, and all
+        // current settings are read when the first real search begins.
+        if (cancelStartupDiscovery && engineStartupLoading_ && !HaveReadyEngines())
+        {
+            engineStatusText_ = L"Engine startup still in progress";
+            if (!reason.empty())
+            {
+                engineStatusText_ += L"; ";
+                engineStatusText_ += reason;
+                engineStatusText_ += L" will apply after readyok.";
+            }
+            return;
+        }
+
         ++engineSearchToken_;
         CancelAllAnalysisTokens();
 
@@ -4905,6 +4983,11 @@ private:
             startupLoadingSelectionRequested_ = false;
             startupPendingPrimarySelectionPath_.clear();
             startupPendingSecondarySelectionPath_.clear();
+
+            // Do not preserve unresolved placeholder rows as selectable engines.
+            // A safe reload must either use a fully probed candidate or launch a
+            // new asynchronous discovery generation.
+            RemoveUnreadyStartupEngineRows();
         }
         startupEngineSlotToken_.fetch_add(1, std::memory_order_acq_rel);
         startupDefaultEnginesStarted_ = false;
@@ -7910,6 +7993,7 @@ private:
 
     void RefreshCustomOptionControls()
     {
+        const bool previousSuppressControlChangeRestart = suppressControlChangeRestart_;
         suppressControlChangeRestart_ = true;
 
         const auto refreshSide = [&](int slot)
@@ -7962,7 +8046,7 @@ private:
         if (customSecondaryPanel_) ShowWindow(customSecondaryPanel_, SW_HIDE);
         if (customOptionsDivider_) ShowWindow(customOptionsDivider_, SW_HIDE);
 
-        suppressControlChangeRestart_ = false;
+        suppressControlChangeRestart_ = previousSuppressControlChangeRestart;
 
         if (hwnd_)
         {
@@ -8703,12 +8787,7 @@ private:
         engineStatusText_ = L"Threads adjusted to ";
         engineStatusText_ += text;
 
-        RequestFullEngineRestartDeferred(
-            L"thread count changed",
-            true,
-            120,
-            AppModeUsesPlayingEngine(appMode_),
-            AppModeUsesDedicatedAnalysis(appMode_));
+        HandleEngineThreadsChanged(120);
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -9122,32 +9201,52 @@ private:
 
     void StartStartupEngineSlotAsync(int slot, const std::wstring& path, unsigned int token)
     {
-        std::thread([this, slot, path, token]() {
-            StockfishEngine* target = nullptr;
-            if (slot == 1)
-                target = &engine_;
-            else if (slot == 2)
-                target = &secondaryEngine_;
-            else
-                target = &analysisEngine_;
+        startupEngineSlotJobCount_.fetch_add(1, std::memory_order_acq_rel);
+        try
+        {
+            std::thread([this, slot, path, token]() {
+                StockfishEngine* target = nullptr;
+                if (slot == 1)
+                    target = &engine_;
+                else if (slot == 2)
+                    target = &secondaryEngine_;
+                else
+                    target = &analysisEngine_;
 
-            bool ok = false;
-            if (target && !closing_.load())
-            {
-                // Startup load uses no UCI startup timeout. Manual switching still
-                // uses the normal hard-restart path and normal load timeout.
-                ok = target->Start(path, 0);
-            }
+                bool ok = false;
+                if (target && !closing_.load())
+                {
+                    target->SetLogTag(slot == 1
+                        ? "Primary play"
+                        : (slot == 2 ? "Secondary play" : "Analysis"));
 
-            if (!closing_.load() && hwnd_)
-            {
-                StartupEngineSlotResult* result = new StartupEngineSlotResult{};
-                result->slot = slot;
-                result->ok = ok;
-                result->path = path;
-                PostMessageW(hwnd_, WM_STARTUP_SLOT_READY, static_cast<WPARAM>(token), reinterpret_cast<LPARAM>(result));
-            }
-            }).detach();
+                    // A malformed/non-UCI executable must not leave an engine slot
+                    // forever in the loading state. The normal 15-second handshake
+                    // deadline applies to both uciok and readyok.
+                    ok = target->Start(path, kUciEngineLoadTimeoutMs);
+                }
+
+                startupEngineSlotJobCount_.fetch_sub(1, std::memory_order_acq_rel);
+
+                if (!closing_.load() && hwnd_)
+                {
+                    StartupEngineSlotResult* result = new StartupEngineSlotResult{};
+                    result->slot = slot;
+                    result->ok = ok;
+                    result->path = path;
+                    if (!PostMessageW(hwnd_, WM_STARTUP_SLOT_READY,
+                        static_cast<WPARAM>(token), reinterpret_cast<LPARAM>(result)))
+                    {
+                        delete result;
+                    }
+                }
+                }).detach();
+        }
+        catch (...)
+        {
+            startupEngineSlotJobCount_.fetch_sub(1, std::memory_order_acq_rel);
+            AddDebugLogLine("!! failed to create startup engine-slot worker");
+        }
     }
 
     void StartStartupDefaultEnginesAsync(const std::wstring& path)
@@ -9310,7 +9409,9 @@ private:
         }
         else
         {
-            engineStatusText_ = L"Startup engine process is still loading...";
+            engineStatusText_ = startupEngineSlotJobCount_.load(std::memory_order_acquire) > 0
+                ? L"Startup engine process is still loading..."
+                : L"Startup engine processes failed to complete the UCI ready handshake.";
         }
 
         UpdateControlEnabledState();
@@ -9345,38 +9446,91 @@ private:
         PopulateEngineCombosLoadingPlaceholdersForPaths(paths);
         RefreshCustomOptionControls();
 
-        startupPendingEngineLoads_.store(static_cast<int>(paths.size()), std::memory_order_release);
+        const int pathCount = static_cast<int>(paths.size());
+        startupPendingEngineLoads_.store(pathCount, std::memory_order_release);
+        const auto generationRemaining = std::make_shared<std::atomic<int>>(pathCount);
+
         engineStatusText_ = L"Loading UCI engines...";
         UpdateControlEnabledState();
         InvalidateRect(hwnd_, nullptr, FALSE);
 
         for (const std::wstring& path : paths)
         {
-            std::thread([this, token, path]() {
-                std::wstring displayName;
-                bool hasEloRange = false;
-                int eloMin = 0;
-                int eloMax = 0;
-                std::string eloOptionName = "UCI_Elo";
-                bool hasForceJumpOption = false;
-                std::vector<CustomUciOption> customOptions;
+            try
+            {
+                std::thread([this, token, path, generationRemaining]() {
+                    std::wstring displayName;
+                    bool hasEloRange = false;
+                    int eloMin = 0;
+                    int eloMax = 0;
+                    std::string eloOptionName = "UCI_Elo";
+                    bool hasForceJumpOption = false;
+                    std::vector<CustomUciOption> customOptions;
 
-                // A startup row stays named "(loading...)" until the engine has
-                // completed both UCI discovery and the final isready/readyok gate.
-                const bool ok = TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions, 0);
-                if (ok && !closing_.load() && hwnd_)
-                {
-                    EngineCandidate* candidate = new EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions };
-                    candidate->startupReady = true;
-                    PostMessageW(hwnd_, WM_STARTUP_ENGINE_READY, static_cast<WPARAM>(token), reinterpret_cast<LPARAM>(candidate));
-                }
+                    // A startup row stays named "(loading...)" until the engine has
+                    // completed both UCI discovery and the final isready/readyok gate.
+                    // The bounded timeout guarantees that a GUI/non-UCI executable
+                    // cannot strand the selector indefinitely.
+                    const bool ok = TryProbeUciEngine(
+                        path,
+                        displayName,
+                        hasEloRange,
+                        eloMin,
+                        eloMax,
+                        eloOptionName,
+                        hasForceJumpOption,
+                        customOptions,
+                        kUciEngineLoadTimeoutMs);
 
-                if (startupPendingEngineLoads_.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                {
-                    if (!closing_.load() && hwnd_)
+                    if (ok && !closing_.load() && hwnd_)
+                    {
+                        EngineCandidate* candidate = new EngineCandidate{
+                            path,
+                            displayName,
+                            hasEloRange,
+                            eloMin,
+                            eloMax,
+                            eloOptionName,
+                            hasForceJumpOption,
+                            customOptions
+                        };
+                        candidate->startupReady = true;
+                        if (!PostMessageW(hwnd_, WM_STARTUP_ENGINE_READY,
+                            static_cast<WPARAM>(token), reinterpret_cast<LPARAM>(candidate)))
+                        {
+                            delete candidate;
+                        }
+                    }
+                    else if (!ok)
+                    {
+                        AddDebugLogLine("!! startup UCI probe timed out or failed: " +
+                            WideToUtf8(path));
+                    }
+
+                    const int remaining =
+                        generationRemaining->fetch_sub(1, std::memory_order_acq_rel) - 1;
+
+                    // Only the currently active discovery generation owns the public
+                    // counter. A cancelled old generation must not decrement the
+                    // counter belonging to a later rescan.
+                    if (token == startupEngineLoadToken_.load(std::memory_order_acquire))
+                        startupPendingEngineLoads_.store(std::max(0, remaining), std::memory_order_release);
+
+                    if (remaining <= 0 && !closing_.load() && hwnd_)
                         PostMessageW(hwnd_, WM_STARTUP_ENGINE_DONE, static_cast<WPARAM>(token), 0);
-                }
-                }).detach();
+                    }).detach();
+            }
+            catch (...)
+            {
+                const int remaining =
+                    generationRemaining->fetch_sub(1, std::memory_order_acq_rel) - 1;
+                AddDebugLogLine("!! failed to create startup UCI-probe worker: " +
+                    WideToUtf8(path));
+                if (token == startupEngineLoadToken_.load(std::memory_order_acquire))
+                    startupPendingEngineLoads_.store(std::max(0, remaining), std::memory_order_release);
+                if (remaining <= 0 && !closing_.load() && hwnd_)
+                    PostMessageW(hwnd_, WM_STARTUP_ENGINE_DONE, static_cast<WPARAM>(token), 0);
+            }
         }
     }
 
@@ -9535,7 +9689,14 @@ private:
         HardCancelAndTerminateEnginesForSwitch(cancelStartupDiscovery);
 
         if (detectedEngines_.empty())
-            detectedEngines_ = FindStockfishExecutables();
+        {
+            AddDebugLogLine("!! no fully probed engine remained; starting asynchronous UCI rescan");
+            engineStatusText_ = L"No ready engine remained; rescanning UCI executables...";
+            StartAsyncEngineStartup();
+            UpdateControlEnabledState();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
 
         RefreshCustomOptionControls();
 
@@ -32185,6 +32346,8 @@ private:
     std::atomic<unsigned int> startupEngineLoadToken_{ 0 };
     std::atomic<unsigned int> startupEngineSlotToken_{ 0 };
     std::atomic<int> startupPendingEngineLoads_{ 0 };
+    std::atomic<int> startupEngineSlotJobCount_{ 0 };
+    bool engineControlEventsArmed_ = false;
     bool engineStartupLoading_ = false;
     bool startupDefaultEnginesStarted_ = false;
     bool startupLoadingSelectionRequested_ = false;
