@@ -72,10 +72,21 @@
 //   checker moves; once a capture is chosen, its complete multi-jump path is still mandatory
 // - advertises the rule to compatible 4checkers engines through the UCI check option ForceJump
 //   and records/restores the rule in PDN with a ForceJump tag
+// v85 engine lifecycle update:
+// - serializes detached playing-engine workers so stale calculations cannot block later moves
+// - safely stops and restarts a long calculation when the Threads value changes
+// - resumes Engine 1v1 after stale bestmove replies, mode switches, and rule changes
+// - prefixes the shared UCI log with Primary play, Secondary play, or Analysis
+// - defers engine-process reloads until every detached play/analysis worker is idle
+// - validates every bestmove against the exact variant position and side that was searched
+// - restarts the engine processes, rather than mutating their worker pools in place,
+//   after a Threads change; repeated edit notifications are coalesced
+// - stops stale workers before board resets/loads and keeps the active-job counter authoritative
+// - suppresses the redundant dedicated live-analysis process during Engine 1v1
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v84_CheckersForceJump_20260718";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v85_EngineLifecycle_20260718b";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -89,6 +100,7 @@ static constexpr UINT WM_PGN_ANALYSIS_IDLE = WM_APP + 105;
 static constexpr UINT WM_STARTUP_ENGINE_READY = WM_APP + 107;
 static constexpr UINT WM_STARTUP_ENGINE_DONE = WM_APP + 108;
 static constexpr UINT WM_STARTUP_SLOT_READY = WM_APP + 109;
+static constexpr UINT WM_PLAY_ENGINE_IDLE = WM_APP + 110;
 
 static constexpr int ID_ELO_EDIT = 1001;
 static constexpr int ID_MAX_STRENGTH_CHECK = 1002;
@@ -1411,12 +1423,7 @@ public:
         running_ = true;
         ClearStopSearchRequest();
 
-        {
-            std::ofstream log("DirectXChess_stockfish_uci.log", std::ios::trunc);
-            if (log)
-                log << "DirectXChess Stockfish UCI log\n";
-            g_debugLog.Add("DirectXChess Stockfish UCI log");
-        }
+        AddDebugLogLine("[" + logTag_ + "] engine process started");
 
         SendLine("uci");
         if (!WaitForToken("uciok", loadTimeoutMs))
@@ -1481,6 +1488,11 @@ public:
     bool IsRunning() const
     {
         return running_;
+    }
+
+    void SetLogTag(const std::string& tag)
+    {
+        logTag_ = tag.empty() ? "Engine" : tag;
     }
 
     void RequestStopSearch()
@@ -2009,9 +2021,9 @@ private:
         return WriteFile(stdinWrite_, withNewline.data(), static_cast<DWORD>(withNewline.size()), &written, nullptr) && written == withNewline.size();
     }
 
-    static void AppendLogUnlocked(const std::string& line)
+    void AppendLogUnlocked(const std::string& line) const
     {
-        AddDebugLogLine(line);
+        AddDebugLogLine("[" + logTag_ + "] " + line);
     }
 
     bool WaitForToken(const std::string& token, DWORD timeoutMs)
@@ -2117,6 +2129,7 @@ private:
     std::atomic<unsigned int> stopGeneration_{ 0 };
     std::atomic<bool> stopSearchRequested_{ false };
     mutable std::mutex ioMutex_;
+    std::string logTag_ = "Engine";
 };
 
 enum class PieceType
@@ -2217,6 +2230,9 @@ struct EngineReply
     bool randomizeMoveSelected = false;
     int randomizeChosenLine = 0;
     std::string engineRawBestMove;
+    std::string searchedPosition;
+    PieceColor searchedTurn = PieceColor::None;
+    int searchedVariant = 0;
 };
 
 enum class BoardVariant
@@ -2697,6 +2713,13 @@ public:
             return HRESULT_FROM_WIN32(GetLastError());
 
         g_debugNotifyHwnd = hwnd_;
+        {
+            std::lock_guard<std::mutex> lock(g_debugLogFileMutex);
+            std::ofstream log("DirectXChess_stockfish_uci.log", std::ios::trunc);
+            if (log)
+                log << "DirectXChess tagged UCI log\n";
+        }
+        g_debugLog.Add("DirectXChess tagged UCI log");
         EnableImmersiveDarkTitleBar();
         EnsureUiVisualResources();
 
@@ -2710,7 +2733,7 @@ public:
         }
         LoadSoundAssets();
         LoadOpeningBook();
-        ResetBoard();
+        ResetBoard(false);
         InitializeStockfish();
         UpdateGameStatus();
 
@@ -3235,13 +3258,20 @@ private:
             TryApplyPendingAnalysisRestart();
             return 0;
 
+        case WM_PLAY_ENGINE_IDLE:
+            OnPlayEngineWorkerIdle();
+            return 0;
+
         case WM_TIMER:
             UpdateGameClockFromTick();
             UpdateLiveAnimations();
+            TryApplyPendingFullEngineRestart();
+            TryApplyPendingPlayEngineRestart();
             TryApplyPendingAnalysisEngineRestart();
             TryApplyPendingAnalysisRestart();
-            if (engineThinking_ || IsClockEnabled() || analysisEngineRestartPending_ ||
-                analysisRestartPending_ || livePieceAnimationActive_ || smoothEvalAnimating_)
+            if (engineThinking_ || IsClockEnabled() || fullEngineRestartPending_ ||
+                analysisEngineRestartPending_ || analysisRestartPending_ ||
+                livePieceAnimationActive_ || smoothEvalAnimating_)
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
@@ -3399,18 +3429,12 @@ private:
                     SendMessageW(forceJumpCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
                 ClearSelection();
 
-                // Invalidate any move selected under the previous rule. The old
-                // worker result is discarded by token, while the next queued search
-                // receives the new ForceJump option when the engine advertises it.
-                ++engineSearchToken_;
-                engineThinking_ = false;
-                engine_.RequestStopSearch();
-                secondaryEngine_.RequestStopSearch();
-                // Clear only the boolean request for the replacement search. The
-                // generation increment remains visible to the old worker, so it
-                // still stops while the new worker starts with a clean request.
-                engine_.ClearStopSearchRequest();
-                secondaryEngine_.ClearStopSearchRequest();
+                // A rule change invalidates the move currently being calculated.
+                // Start its replacement only after the old UCI worker has exited.
+                RequestPlayEngineRestartDeferred(L"Force Jump rule changed", 50,
+                    boardVariant_ == BoardVariant::Checkers &&
+                    appMode_ != AppMode::NoOperation &&
+                    appMode_ != AppMode::CustomPlay);
                 engineStatusText_ = forceJumpEnabled_
                     ? L"Force Jump enabled: a capture is compulsory whenever one exists."
                     : L"Force Jump disabled: normal checker moves remain legal when captures exist.";
@@ -3419,7 +3443,6 @@ private:
                     appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
                 {
                     RequestAnalysisRestartDeferred(L"Force Jump rule changed", true);
-                    ScheduleMaybeStartEngineMove();
                 }
 
                 UpdateControlEnabledState();
@@ -3575,7 +3598,24 @@ private:
             if (id == ID_ENGINE_TIMEOUT_EDIT || id == ID_ENGINE_THREADS_EDIT)
             {
                 if (HIWORD(wParam) == EN_CHANGE)
-                    RequestAnalysisRestartDeferred(L"engine analysis setting changed", false);
+                {
+                    if (id == ID_ENGINE_THREADS_EDIT)
+                    {
+                        // Some engines cannot safely rebuild their worker pool after
+                        // an in-process Threads change. Stop every current search,
+                        // coalesce edit notifications, then launch fresh processes.
+                        RequestFullEngineRestartDeferred(
+                            L"thread count changed",
+                            true,
+                            250,
+                            AppModeUsesPlayingEngine(appMode_),
+                            AppModeUsesDedicatedAnalysis(appMode_));
+                    }
+                    else
+                    {
+                        RequestAnalysisRestartDeferred(L"engine timeout changed", false);
+                    }
+                }
                 UpdateGameStatus();
                 return 0;
             }
@@ -4756,13 +4796,269 @@ private:
         PostMessageW(hwnd_, WM_DEFER_ENGINE_START, 0, 0);
     }
 
+    bool AppModeUsesPlayingEngine(AppMode mode) const
+    {
+        return mode == AppMode::PlayStockfish ||
+            mode == AppMode::EngineVsEngine ||
+            (mode == AppMode::RemotePlay && IsRemotePlayAsEngineEnabled());
+    }
+
+    bool AppModeUsesDedicatedAnalysis(AppMode mode) const
+    {
+        // Engine 1v1 already receives an evaluation and PV from each playing search.
+        // Launching a third copy of the same engine on every position only competes
+        // for CPU/TT resources and was the source of interleaved, misleading UCI logs.
+        return mode != AppMode::EngineVsEngine &&
+            mode != AppMode::NoOperation &&
+            mode != AppMode::CustomPlay;
+    }
+
+    bool EngineLifecycleWorkersIdle() const
+    {
+        return playEngineJobCount_.load(std::memory_order_acquire) <= 0 &&
+            analysisJobCount_.load(std::memory_order_acquire) <= 0 &&
+            !pgnMoveAnalysisActive_;
+    }
+
+    void RequestPlayEngineRestartDeferred(
+        const std::wstring& reason,
+        DWORD settleDelayMs = 150,
+        bool restartWhenIdle = true)
+    {
+        ++engineSearchToken_;
+
+        // A complete process reload supersedes a search-only restart. The new
+        // Threads/ForceJump values will be read after the selected engines start.
+        if (fullEngineRestartPending_)
+        {
+            engine_.RequestStopSearch();
+            secondaryEngine_.RequestStopSearch();
+            engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+            return;
+        }
+
+        playEngineRestartPending_ = restartWhenIdle && AppModeUsesPlayingEngine(appMode_);
+        playEngineRestartReason_ = reason;
+        const DWORD now = GetTickCount();
+        playEngineRestartNotBeforeTick_ = now + settleDelayMs;
+        playEngineRestartStopRequestedTick_ = now;
+
+        const int jobs = playEngineJobCount_.load(std::memory_order_acquire);
+        if (jobs > 0)
+        {
+            // UCI options such as Threads must never be changed under a search.
+            // Invalidate its token, send stop, and wait until the detached worker
+            // releases the engine wrapper before starting exactly one replacement.
+            engine_.RequestStopSearch();
+            secondaryEngine_.RequestStopSearch();
+            engineThinking_ = true;
+        }
+        else
+        {
+            engine_.ClearStopSearchRequest();
+            secondaryEngine_.ClearStopSearchRequest();
+            engineThinking_ = false;
+        }
+
+        if (!reason.empty())
+        {
+            engineStatusText_ = L"Play-engine restart queued: ";
+            engineStatusText_ += reason;
+        }
+
+        TryApplyPendingPlayEngineRestart();
+    }
+
+    void RequestFullEngineRestartDeferred(
+        const std::wstring& reason,
+        bool cancelStartupDiscovery = true,
+        DWORD settleDelayMs = 0,
+        bool resumePlay = true,
+        bool resumeAnalysis = true)
+    {
+        ++engineSearchToken_;
+        CancelAllAnalysisTokens();
+
+        playEngineRestartPending_ = false;
+        playEngineRestartReason_.clear();
+        analysisRestartPending_ = false;
+        analysisRestartReason_.clear();
+        analysisEngineRestartPending_ = false;
+
+        fullEngineRestartPending_ = true;
+        fullEngineRestartCancelStartupDiscovery_ = cancelStartupDiscovery;
+        fullEngineRestartResumePlay_ = resumePlay;
+        fullEngineRestartResumeAnalysis_ = resumeAnalysis;
+        const DWORD now = GetTickCount();
+        fullEngineRestartNotBeforeTick_ = now + settleDelayMs;
+        fullEngineRestartForceKillTick_ = now + 3000;
+        fullEngineRestartForceKillIssued_ = false;
+        fullEngineRestartReason_ = reason;
+
+        if (cancelStartupDiscovery)
+        {
+            // Prevent a late startup probe from replacing the user's currently
+            // selected rows while the safe restart is waiting for workers to exit.
+            startupEngineLoadToken_.fetch_add(1, std::memory_order_acq_rel);
+            startupPendingEngineLoads_.store(0, std::memory_order_release);
+            engineStartupLoading_ = false;
+            startupLoadingSelectionRequested_ = false;
+            startupPendingPrimarySelectionPath_.clear();
+            startupPendingSecondarySelectionPath_.clear();
+        }
+        startupEngineSlotToken_.fetch_add(1, std::memory_order_acq_rel);
+        startupDefaultEnginesStarted_ = false;
+
+        engine_.RequestStopSearch();
+        secondaryEngine_.RequestStopSearch();
+        analysisEngine_.RequestStopSearch();
+
+        engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
+
+        engineStatusText_ = L"Safe engine reload queued";
+        if (!reason.empty())
+        {
+            engineStatusText_ += L": ";
+            engineStatusText_ += reason;
+        }
+
+        TryApplyPendingFullEngineRestart();
+    }
+
+    void TryApplyPendingFullEngineRestart()
+    {
+        if (!fullEngineRestartPending_ || closing_.load())
+            return;
+
+        const DWORD now = GetTickCount();
+        if (!EngineLifecycleWorkersIdle())
+        {
+            // A non-conforming engine may ignore stop while rebuilding or using its
+            // SMP pool. Terminate the child processes after a grace period, but do
+            // not reuse their wrappers until every detached worker has actually
+            // unwound and released its UCI mutex.
+            if (!fullEngineRestartForceKillIssued_ &&
+                static_cast<LONG>(now - fullEngineRestartForceKillTick_) >= 0)
+            {
+                fullEngineRestartForceKillIssued_ = true;
+                AddDebugLogLine("!! engine-reload watchdog: force-terminating stuck engine processes");
+                engine_.EmergencyKillForExit();
+                secondaryEngine_.EmergencyKillForExit();
+                analysisEngine_.EmergencyKillForExit();
+            }
+            return;
+        }
+
+        if (static_cast<LONG>(now - fullEngineRestartNotBeforeTick_) < 0)
+            return;
+
+        const bool cancelStartupDiscovery = fullEngineRestartCancelStartupDiscovery_;
+        const bool resumePlay = fullEngineRestartResumePlay_;
+        const bool resumeAnalysis = fullEngineRestartResumeAnalysis_;
+        const std::wstring reason = fullEngineRestartReason_;
+
+        fullEngineRestartPending_ = false;
+        fullEngineRestartReason_.clear();
+        engineThinking_ = false;
+        analysisThinking_ = false;
+
+        AddDebugLogLine("!! applying safe full-engine reload" +
+            (reason.empty() ? std::string{} : std::string(": ") + WideToUtf8(reason)));
+
+        RestartSelectedEnginesNow(cancelStartupDiscovery, resumeAnalysis, resumePlay);
+        if (!reason.empty())
+        {
+            const std::wstring restartResult = engineStatusText_;
+            engineStatusText_ = reason;
+            engineStatusText_ += L" | ";
+            engineStatusText_ += restartResult;
+        }
+
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void TryApplyPendingPlayEngineRestart()
+    {
+        if (!playEngineRestartPending_ || closing_.load() || fullEngineRestartPending_)
+            return;
+
+        const DWORD now = GetTickCount();
+        if (playEngineJobCount_.load(std::memory_order_acquire) > 0)
+        {
+            if (now - playEngineRestartStopRequestedTick_ >= 3000)
+            {
+                const std::wstring reason = playEngineRestartReason_.empty()
+                    ? L"play search did not stop"
+                    : playEngineRestartReason_ + L" (search did not stop)";
+                RequestFullEngineRestartDeferred(
+                    reason,
+                    true,
+                    0,
+                    AppModeUsesPlayingEngine(appMode_),
+                    AppModeUsesDedicatedAnalysis(appMode_));
+            }
+            return;
+        }
+
+        if (static_cast<LONG>(now - playEngineRestartNotBeforeTick_) < 0)
+            return;
+
+        playEngineRestartPending_ = false;
+        engine_.ClearStopSearchRequest();
+        secondaryEngine_.ClearStopSearchRequest();
+        engineThinking_ = false;
+
+        if (!playEngineRestartReason_.empty())
+        {
+            AddDebugLogLine("!! applying queued play-engine restart: " +
+                WideToUtf8(playEngineRestartReason_));
+            engineStatusText_ = L"Play-engine search restarted: ";
+            engineStatusText_ += playEngineRestartReason_;
+        }
+        playEngineRestartReason_.clear();
+
+        ScheduleMaybeStartEngineMove();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void OnPlayEngineWorkerIdle()
+    {
+        if (playEngineJobCount_.load(std::memory_order_acquire) > 0)
+            return;
+
+        if (fullEngineRestartPending_)
+        {
+            TryApplyPendingFullEngineRestart();
+            return;
+        }
+        if (playEngineRestartPending_)
+        {
+            TryApplyPendingPlayEngineRestart();
+            return;
+        }
+
+        // Self-heal an orphaned busy flag if a worker ended without a usable reply.
+        // A normal valid reply clears engineThinking_ before this idle message runs.
+        if (engineThinking_)
+        {
+            engineThinking_ = false;
+            ScheduleMaybeStartEngineMove();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
     void SwapEngineSides()
     {
         primaryEnginePlaysWhite_ = !primaryEnginePlaysWhite_;
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
-        ++engineSearchToken_;
-        engineThinking_ = false;
+        RequestPlayEngineRestartDeferred(L"engine side assignment changed", 0,
+            appMode_ == AppMode::EngineVsEngine);
 
         engineStatusText_ = EngineSideAssignmentText();
         UpdateControlEnabledState();
@@ -7745,10 +8041,6 @@ private:
 
     void RestartEnginesAfterEngineProblemKeepingBoard(const std::wstring& message)
     {
-        ++engineSearchToken_;
-        ++positionAnalysisToken_;
-        ++moveAnalysisToken_;
-        ++pgnMoveAnalysisToken_;
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
         pgnFirstPassTotal_ = 0;
@@ -7758,37 +8050,15 @@ private:
         pgnDepthPassTotal_ = 0;
         pgnAnalysisEngineName_.clear();
 
-        engineThinking_ = false;
-        analysisThinking_ = false;
-
-        // Keep the edited board exactly as-is. If Stockfish rejects a fantasy/illegal
-        // FEN, just restart the selected engine process so the app can continue.
-        if (detectedEngines_.empty())
-            detectedEngines_ = FindStockfishExecutables();
-
-        ApplyEngineEloRangesToEdits();
-
-        const bool primaryOk = StartEngineSlot(1);
-        const bool secondaryOk = StartEngineSlot(2);
-        StartAnalysisEngine();
-
-        engineStatusText_ = message;
-        if (primaryOk && secondaryOk)
-        {
-            engineStatusText_ += L" Engines restarted. Board kept unchanged.";
-        }
-        else if (primaryOk)
-        {
-            engineStatusText_ += L" Primary engine restarted; secondary unavailable. Board kept unchanged.";
-        }
-        else
-        {
-            engineStatusText_ += L" Engine restart failed; board kept unchanged. Reselect an engine from the dropdown.";
-        }
-
-        UpdateControlEnabledState();
-        UpdateGameStatus();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        // Do not reuse an engine wrapper from this UI callback while an older
+        // detached worker can still be unwinding. Queue one complete reload and
+        // preserve the exact board/history position that caused the failure.
+        RequestFullEngineRestartDeferred(
+            message + L" Board kept unchanged.",
+            true,
+            0,
+            AppModeUsesPlayingEngine(appMode_),
+            AppModeUsesDedicatedAnalysis(appMode_));
     }
 
     EngineSettings ReadPrimaryEngineSettings()
@@ -7887,6 +8157,7 @@ private:
 
     bool StartAnalysisEngine()
     {
+        analysisEngine_.SetLogTag("Analysis");
         analysisEngine_.EmergencyKillForExit();
         analysisEngineReady_ = false;
         analysisStockfishPath_ = SelectedAnalysisEnginePath();
@@ -7952,9 +8223,7 @@ private:
     void RequestAnalysisEngineRestartDeferred(const std::wstring& reason)
     {
         CancelAllAnalysisTokens();
-        analysisEngine_.EmergencyKillForExit();
-        analysisEngineReady_ = false;
-        analysisThinking_ = false;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         pgnMoveAnalysisActive_ = false;
         pgnMoveAnalysisRestartPending_ = false;
         pgnFirstPassActive_ = false;
@@ -7969,6 +8238,10 @@ private:
         analysisEngineRestartPending_ = true;
         analysisRestartPending_ = false;
 
+        // Do not kill/reuse the wrapper while a detached analysis worker owns its
+        // UCI mutex. The timer applies this switch after that worker reports idle.
+        analysisEngine_.RequestStopSearch();
+
         engineStatusText_ = L"Analysis engine switch queued";
         if (!reason.empty())
         {
@@ -7981,12 +8254,15 @@ private:
 
     void TryApplyPendingAnalysisEngineRestart()
     {
-        if (!analysisEngineRestartPending_ || closing_.load())
+        if (!analysisEngineRestartPending_ || closing_.load() || fullEngineRestartPending_)
+            return;
+        if (analysisJobCount_.load(std::memory_order_acquire) > 0 || pgnMoveAnalysisActive_)
             return;
 
         analysisEngineRestartPending_ = false;
         const bool ready = StartAnalysisEngine();
         analysisEngine_.ClearStopSearchRequest();
+        analysisThinking_ = false;
 
         engineStatusText_ = ready
             ? L"Analysis engine switched safely."
@@ -7998,6 +8274,15 @@ private:
 
     void RequestAnalysisRestartDeferred(const std::wstring& reason, bool clearProgressUi = false)
     {
+        if (!AppModeUsesDedicatedAnalysis(appMode_))
+        {
+            CancelAllAnalysisTokens();
+            analysisRestartPending_ = false;
+            analysisRestartReason_.clear();
+            analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
+            return;
+        }
+
         CancelAllAnalysisTokens();
         fixedDepthLastPositionAnalysisKey_.clear();
         analysisThinking_ = false;
@@ -8035,7 +8320,7 @@ private:
 
     void TryApplyPendingAnalysisRestart()
     {
-        if (!analysisRestartPending_ || closing_.load())
+        if (!analysisRestartPending_ || closing_.load() || fullEngineRestartPending_)
             return;
         if (analysisRestartApplying_)
             return;
@@ -8411,13 +8696,19 @@ private:
         value = ClampInt(value + delta, 1, 512);
 
         std::wstring text = std::to_wstring(value);
+        suppressControlChangeRestart_ = true;
         SetWindowTextW(engineThreadsEdit_, text.c_str());
+        suppressControlChangeRestart_ = false;
 
         engineStatusText_ = L"Threads adjusted to ";
         engineStatusText_ += text;
 
-        RequestAnalysisRestartDeferred(L"engine thread count changed", false);
-        ScheduleMaybeStartEngineMove();
+        RequestFullEngineRestartDeferred(
+            L"thread count changed",
+            true,
+            120,
+            AppModeUsesPlayingEngine(appMode_),
+            AppModeUsesDedicatedAnalysis(appMode_));
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -8616,10 +8907,7 @@ private:
             gameResultText_ = gameWinner_ == PieceColor::White
                 ? L"White won on time"
                 : L"Black won on time";
-            ++engineSearchToken_;
-            engineThinking_ = false;
-            engine_.RequestStopSearch();
-            secondaryEngine_.RequestStopSearch();
+            RequestPlayEngineRestartDeferred(L"game ended on time", 0, false);
             engineStatusText_ = gameResultText_;
             StampLatestMoveClockSnapshot();
         }
@@ -9100,6 +9388,7 @@ private:
     bool StartEngineSlot(int slot)
     {
         StockfishEngine* target = slot == 2 ? &secondaryEngine_ : &engine_;
+        target->SetLogTag(slot == 2 ? "Secondary play" : "Primary play");
         bool* ready = slot == 2 ? &secondaryEngineReady_ : &engineReady_;
         std::wstring* path = slot == 2 ? &secondaryStockfishPath_ : &stockfishPath_;
 
@@ -9199,6 +9488,8 @@ private:
         ++variationAnalysisToken_;
 
         engineThinking_ = false;
+        playEngineRestartPending_ = false;
+        playEngineRestartReason_.clear();
         analysisThinking_ = false;
         pgnMoveAnalysisActive_ = false;
         pgnMoveAnalysisRestartPending_ = false;
@@ -9224,8 +9515,23 @@ private:
         analysisEngineReady_ = false;
     }
 
-    void RestartSelectedEngines(bool cancelStartupDiscovery = true)
+    void RestartSelectedEnginesNow(
+        bool cancelStartupDiscovery,
+        bool resumeAnalysis,
+        bool resumePlay)
     {
+        if (!EngineLifecycleWorkersIdle())
+        {
+            AddDebugLogLine("!! refused unsafe immediate engine reload while worker is active");
+            RequestFullEngineRestartDeferred(
+                L"engine reload retried after active worker exits",
+                cancelStartupDiscovery,
+                0,
+                resumePlay,
+                resumeAnalysis);
+            return;
+        }
+
         HardCancelAndTerminateEnginesForSwitch(cancelStartupDiscovery);
 
         if (detectedEngines_.empty())
@@ -9256,11 +9562,29 @@ private:
             engineStatusText_ = L"Selected primary engine could not start.";
         }
 
+        engine_.ClearStopSearchRequest();
+        secondaryEngine_.ClearStopSearchRequest();
+        analysisEngine_.ClearStopSearchRequest();
+        engineThinking_ = false;
+        analysisThinking_ = false;
+
         ClearSelection();
         UpdateControlEnabledState();
-        RestartPositionAnalysisForCurrentMode();
-        ScheduleMaybeStartEngineMove();
+        if (resumeAnalysis && AppModeUsesDedicatedAnalysis(appMode_))
+            RestartPositionAnalysisForCurrentMode();
+        if (resumePlay && AppModeUsesPlayingEngine(appMode_))
+            ScheduleMaybeStartEngineMove();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void RestartSelectedEngines(bool cancelStartupDiscovery = true)
+    {
+        RequestFullEngineRestartDeferred(
+            L"engine selection changed",
+            cancelStartupDiscovery,
+            0,
+            AppModeUsesPlayingEngine(appMode_),
+            AppModeUsesDedicatedAnalysis(appMode_));
     }
 
     void OnPaint()
@@ -12270,10 +12594,13 @@ private:
         // engine search is already in flight, invalidate its reply before the
         // typed move changes the board. The old worker may finish normally, but
         // its token can no longer apply a stale move to the new position.
-        if (engineThinking_)
+        if (engineThinking_ ||
+            playEngineJobCount_.load(std::memory_order_acquire) > 0)
         {
-            ++engineSearchToken_;
-            engineThinking_ = false;
+            RequestPlayEngineRestartDeferred(
+                L"board configurator move changed the position",
+                0,
+                AppModeUsesPlayingEngine(appMode_));
         }
     }
 
@@ -13303,7 +13630,7 @@ private:
 
     void MarkBoardEdited(const std::wstring& message)
     {
-        ++engineSearchToken_;
+        RequestPlayEngineRestartDeferred(L"board edited", 0, false);
         ++positionAnalysisToken_;
         ++moveAnalysisToken_;
         ++pgnMoveAnalysisToken_;
@@ -13316,8 +13643,8 @@ private:
         pgnDepthPassTotal_ = 0;
         pgnAnalysisEngineName_.clear();
         boardEditedPosition_ = true;
-        engineThinking_ = false;
-        analysisThinking_ = false;
+        engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         ClearPlayableDrag();
         ClearPendingPremove();
         currentTurn_ = PieceColor::White;
@@ -14389,10 +14716,10 @@ private:
         // workers are asked to stop; play-engine replies are invalidated by token
         // and ignored if they arrive later. Engines are not destroyed, so leaving
         // Custom play does not require a costly engine reload.
-        ++engineSearchToken_;
+        RequestPlayEngineRestartDeferred(L"custom board mutation", 0, false);
         CancelAllAnalysisTokens();
-        engineThinking_ = false;
-        analysisThinking_ = false;
+        engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         pgnMoveAnalysisActive_ = false;
         pgnMoveAnalysisRestartPending_ = false;
         analysisRestartPending_ = false;
@@ -14900,12 +15227,10 @@ private:
         if (boardVariant_ == variant && !resetPosition)
             return;
 
-        ++engineSearchToken_;
         ++positionAnalysisToken_;
         ++moveAnalysisToken_;
         ++pgnMoveAnalysisToken_;
         ++variationAnalysisToken_;
-        engineThinking_ = false;
         analysisThinking_ = false;
         pgnMoveAnalysisActive_ = false;
         pgnMoveAnalysisRestartPending_ = false;
@@ -14914,6 +15239,8 @@ private:
         CancelLivePieceAnimation();
 
         boardVariant_ = variant;
+        RequestPlayEngineRestartDeferred(L"board variant changed", 50,
+            appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay);
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK,
             variant == BoardVariant::Standard ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(boardVariantFogRadio_, BM_SETCHECK,
@@ -14958,8 +15285,16 @@ private:
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
 
-    void ResetBoard()
+    void ResetBoard(bool invalidatePlayingSearch = true)
     {
+        if (invalidatePlayingSearch)
+        {
+            RequestPlayEngineRestartDeferred(
+                L"board reset",
+                60,
+                AppModeUsesPlayingEngine(appMode_));
+        }
+
         ClearBoardEditCopyMode(false);
         for (auto& row : board_)
             for (auto& piece : row)
@@ -15025,8 +15360,8 @@ private:
         gameResultText_.clear();
         ClearOptionalDrawState();
         boardEditedPosition_ = false;
-        engineThinking_ = false;
-        analysisThinking_ = false;
+        engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         ClearPlayableDrag();
         ClearPendingPremove();
         history_.clear();
@@ -16183,8 +16518,10 @@ private:
 
         if (hadTerminalState)
         {
-            ++engineSearchToken_;
-            engineThinking_ = false;
+            RequestPlayEngineRestartDeferred(
+                L"remote terminal state cleared",
+                0,
+                AppModeUsesPlayingEngine(appMode_));
             ClearRemoteMoveInFlight();
             if (!reason.empty())
             {
@@ -16208,8 +16545,7 @@ private:
             drawByRepetition_ = true;
             repetitionDrawCount_ = count;
             gameOver_ = true;
-            engineThinking_ = false;
-            ++engineSearchToken_;
+            RequestPlayEngineRestartDeferred(L"game ended by repetition", 0, false);
             ClearRemoteMoveInFlight();
 
             engineStatusText_ = L"Draw by threefold repetition";
@@ -20056,13 +20392,7 @@ private:
 
     void CancelPlayEngineNow(const std::wstring& reason)
     {
-        ++engineSearchToken_;
-        engineThinking_ = false;
         ClearRemoteMoveInFlight();
-        engine_.EmergencyKillForExit();
-        secondaryEngine_.EmergencyKillForExit();
-        StartEngineSlot(1);
-        StartEngineSlot(2);
 
         if (remotePlayAsEngineCheck_)
             SendMessageW(remotePlayAsEngineCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
@@ -20070,12 +20400,17 @@ private:
         if (appMode_ != AppMode::RemotePlay)
             OnAppModeChanged(AppMode::NoOperation);
 
-        engineStatusText_ = L"engine timed out";
+        std::wstring message = L"Play engine cancelled";
         if (!reason.empty())
         {
-            engineStatusText_ += L": ";
-            engineStatusText_ += reason;
+            message += L": ";
+            message += reason;
         }
+
+        // The old implementation killed and immediately reused engine objects while
+        // their detached workers could still own the UCI mutex. That could deadlock
+        // an engine re-selection or attach the old worker to the new process handles.
+        RequestFullEngineRestartDeferred(message, true, 0, false, false);
 
         UpdateControlEnabledState();
         UpdateGameStatus();
@@ -20084,8 +20419,11 @@ private:
 
     void StartPositionAnalysis(const std::string& fen)
     {
-        if (appMode_ == AppMode::NoOperation || appMode_ == AppMode::CustomPlay)
+        if (!AppModeUsesDedicatedAnalysis(appMode_))
+        {
+            analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
             return;
+        }
         if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
         {
             analysisThinking_ = false;
@@ -23861,6 +24199,14 @@ private:
         analysisBlackArrowFrom_ = {};
         analysisBlackArrowTo_ = {};
 
+        if (!AppModeUsesDedicatedAnalysis(appMode_))
+        {
+            CancelAllAnalysisTokens();
+            analysisRestartPending_ = false;
+            analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
+            return;
+        }
+
         if (ShouldUseMoveReviewInsteadOfLivePositionAnalysis())
         {
             ++positionAnalysisToken_;
@@ -23917,7 +24263,15 @@ private:
             remoteLastPollTick_ = 0;
             ClearRemoteMoveInFlight();
         }
-        ++engineSearchToken_;
+        RequestPlayEngineRestartDeferred(L"mode changed", 40,
+            AppModeUsesPlayingEngine(appMode_));
+        if (!AppModeUsesDedicatedAnalysis(appMode_))
+        {
+            CancelAllAnalysisTokens();
+            analysisRestartPending_ = false;
+            analysisEngineRestartPending_ = false;
+            analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
+        }
         ++pgnMoveAnalysisToken_;
         pgnFirstPassActive_ = false;
         pgnFirstPassDone_ = 0;
@@ -23927,7 +24281,6 @@ private:
         pgnDepthPassDone_ = 0;
         pgnDepthPassTotal_ = 0;
         pgnAnalysisEngineName_.clear();
-        engineThinking_ = false;
         boardEditDragging_ = false;
         boardEditDragFrom_ = {};
         boardEditDragPiece_ = Piece{};
@@ -23995,7 +24348,7 @@ private:
             engineStatusText_ = L"Play Stockfish mode: primary engine is the opponent.";
         }
 
-        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+        if (AppModeUsesDedicatedAnalysis(appMode_))
             RestartPositionAnalysisForCurrentMode();
         MaybeStartEngineMove();
         UpdateGameStatus();
@@ -30327,14 +30680,17 @@ private:
             return;
         }
 
-        ++engineSearchToken_;
+        RequestPlayEngineRestartDeferred(
+            L"PDN loaded",
+            60,
+            AppModeUsesPlayingEngine(appMode_));
         ++positionAnalysisToken_;
         ++moveAnalysisToken_;
         ++pgnMoveAnalysisToken_;
         ++variationAnalysisToken_;
         StopActiveAnalysisSearches();
-        engineThinking_ = false;
-        analysisThinking_ = false;
+        engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+        analysisThinking_ = analysisJobCount_.load(std::memory_order_acquire) > 0;
         pgnMoveAnalysisActive_ = false;
         pgnMoveAnalysisRestartPending_ = false;
         analysisRestartPending_ = false;
@@ -30439,6 +30795,13 @@ private:
             LoadPdnText(pgn);
             return;
         }
+
+        RequestPlayEngineRestartDeferred(
+            L"PGN loaded",
+            60,
+            AppModeUsesPlayingEngine(appMode_));
+        CancelAllAnalysisTokens();
+        analysisRestartPending_ = false;
 
         if (boardVariant_ == BoardVariant::Checkers)
         {
@@ -30623,8 +30986,33 @@ private:
         if (appMode_ == AppMode::AnalyzePosition || appMode_ == AppMode::NoOperation ||
             appMode_ == AppMode::CustomPlay)
             return;
+
+        TryApplyPendingFullEngineRestart();
+        if (fullEngineRestartPending_)
+            return;
+        TryApplyPendingPlayEngineRestart();
+        if (playEngineRestartPending_)
+            return;
+
+        // Never let two detached playing-engine workers own/wait on the same UCI
+        // wrapper. This is the central fix for bestmove replies being discarded
+        // after a Threads or mode change.
+        if (playEngineJobCount_.load(std::memory_order_acquire) > 0)
+        {
+            engineThinking_ = true;
+            return;
+        }
+
+        // Recover from an old token/mode path that left the UI busy flag set after
+        // the actual worker had already exited. The job counter is authoritative.
+        if (engineThinking_)
+        {
+            AddDebugLogLine("!! cleared orphaned play-engine busy flag before starting a new search");
+            engineThinking_ = false;
+        }
+
         UpdateGameClockFromTick();
-        if (gameOver_ || engineThinking_)
+        if (gameOver_)
             return;
         if (IsGameClockExpired())
         {
@@ -30713,6 +31101,7 @@ private:
         }
 
         const BoardVariant variantAtStart = boardVariant_;
+        const PieceColor turnAtStart = currentTurn_;
         const std::string fen = EnginePositionForVariant(BuildFen(), variantAtStart, playerColor_);
         EngineSettings settings = slot == 2 ? ReadSecondaryEngineSettings() : ReadPrimaryEngineSettings();
         if (variantAtStart != BoardVariant::Standard)
@@ -30765,152 +31154,199 @@ private:
         else if (slot == 1 && (settings.humanMove || settings.humanTime))
             moveMultiPv = HumanMultiPvForElo(settings.humanElo);
 
-        std::thread([this, fen, settings, instantProbeSettings, token, searchEngine, slot, moveMultiPv, instantProbeAvailable, instantReplyRecaptureCandidate, instantReplyTarget, instantReplyBoard, instantReplyTurn, instantReplyPositionInCheck, variantAtStart]() {
-            (void)variantAtStart;
-            StockfishSearchResult search;
-            bool instantReplyUsed = false;
-            bool instantProbeSkipHumanTime = false;
-            std::string instantProbeSkipReason;
-            DWORD instantProbeElapsedMs = 0;
-            if (instantProbeAvailable)
-            {
-                const int quickTimeoutMs = instantProbeSettings.timeoutMs <= 0 ? 0 : std::max(1000, instantProbeSettings.timeoutMs);
-                StockfishSearchResult quick = secondaryEngine_.GetBestMove(
-                    fen,
-                    true,
-                    instantProbeSettings.elo,
-                    8,
-                    1,
-                    quickTimeoutMs,
-                    instantProbeSettings.threads,
-                    false,
-                    0,
-                    0,
-                    instantProbeSettings.eloOptionName,
-                    instantProbeSettings.sendForceJumpOption,
-                    instantProbeSettings.forceJump);
-                instantProbeElapsedMs = quick.elapsedMs;
+        AddDebugLogLine("!! play search start token=" + std::to_string(token) +
+            " slot=" + std::to_string(slot) +
+            " variant=" + std::to_string(static_cast<int>(variantAtStart)) +
+            " turn=" + std::string(turnAtStart == PieceColor::White ? "white" : "black") +
+            " threads=" + std::to_string(settings.threads) +
+            " position=" + fen);
 
-                if (!quick.engineError && !quick.timedOut && !quick.abandoned)
+        playEngineJobCount_.fetch_add(1, std::memory_order_acq_rel);
+        try
+        {
+            std::thread([this, fen, settings, instantProbeSettings, token, searchEngine, slot, moveMultiPv, instantProbeAvailable, instantReplyRecaptureCandidate, instantReplyTarget, instantReplyBoard, instantReplyTurn, instantReplyPositionInCheck, variantAtStart, turnAtStart]() {
+                try
                 {
-                    const bool instantRecaptureLandsOnTarget =
-                        instantReplyRecaptureCandidate && UciMoveEndsOnSquare(quick.bestMove, instantReplyTarget);
-                    const bool instantRecaptureGivesCheck =
-                        instantRecaptureLandsOnTarget &&
-                        settings.instantReplyConditions[kInstantReplyConditionBlockGivesCheck] &&
-                        HumanMoveGivesCheckCheap(instantReplyBoard, instantReplyTurn, quick.bestMove);
-                    const bool instantRecaptureBlockedByCheck =
-                        instantRecaptureLandsOnTarget &&
-                        ((settings.instantReplyConditions[kInstantReplyConditionBlockInCheck] && instantReplyPositionInCheck) || instantRecaptureGivesCheck);
-
-                    if (instantRecaptureLandsOnTarget && !instantRecaptureBlockedByCheck)
+                    StockfishSearchResult search;
+                    bool instantReplyUsed = false;
+                    bool instantProbeSkipHumanTime = false;
+                    std::string instantProbeSkipReason;
+                    DWORD instantProbeElapsedMs = 0;
+                    if (instantProbeAvailable)
                     {
-                        search = quick;
+                        const int quickTimeoutMs = instantProbeSettings.timeoutMs <= 0 ? 0 : std::max(1000, instantProbeSettings.timeoutMs);
+                        StockfishSearchResult quick = secondaryEngine_.GetBestMove(
+                            fen,
+                            true,
+                            instantProbeSettings.elo,
+                            8,
+                            1,
+                            quickTimeoutMs,
+                            instantProbeSettings.threads,
+                            false,
+                            0,
+                            0,
+                            instantProbeSettings.eloOptionName,
+                            instantProbeSettings.sendForceJumpOption,
+                            instantProbeSettings.forceJump);
+                        instantProbeElapsedMs = quick.elapsedMs;
+
+                        if (!quick.engineError && !quick.timedOut && !quick.abandoned)
+                        {
+                            const bool instantRecaptureLandsOnTarget =
+                                instantReplyRecaptureCandidate && UciMoveEndsOnSquare(quick.bestMove, instantReplyTarget);
+                            const bool instantRecaptureGivesCheck =
+                                instantRecaptureLandsOnTarget &&
+                                settings.instantReplyConditions[kInstantReplyConditionBlockGivesCheck] &&
+                                HumanMoveGivesCheckCheap(instantReplyBoard, instantReplyTurn, quick.bestMove);
+                            const bool instantRecaptureBlockedByCheck =
+                                instantRecaptureLandsOnTarget &&
+                                ((settings.instantReplyConditions[kInstantReplyConditionBlockInCheck] && instantReplyPositionInCheck) || instantRecaptureGivesCheck);
+
+                            if (instantRecaptureLandsOnTarget && !instantRecaptureBlockedByCheck)
+                            {
+                                search = quick;
+                                search.instantReply = true;
+                                search.humanDelayMs = 0;
+                                search.humanDelayTargetMs = 0;
+                                search.humanDelayBucket = "A instant secondary depth 8 recapture";
+                                instantReplyUsed = true;
+                            }
+                            else if (settings.instantReplyConditions[kInstantReplyConditionMate] && InstantProbeMainLineHasMate(quick))
+                            {
+                                instantProbeSkipHumanTime = true;
+                                instantProbeSkipReason = "HT skipped instant secondary depth 8 mate";
+                            }
+                            else if (settings.instantReplyConditions[kInstantReplyConditionPromotion] && InstantProbeMainLineHasPromotion(quick))
+                            {
+                                instantProbeSkipHumanTime = true;
+                                instantProbeSkipReason = "HT skipped instant secondary depth 8 promotion";
+                            }
+                        }
+                    }
+                    if (!instantReplyUsed)
+                        search = SearchBestMoveWithPolicy(searchEngine, fen, settings, moveMultiPv);
+
+                    if (!instantReplyUsed && instantProbeSkipHumanTime)
+                    {
                         search.instantReply = true;
                         search.humanDelayMs = 0;
                         search.humanDelayTargetMs = 0;
-                        search.humanDelayBucket = "A instant secondary depth 8 recapture";
-                        instantReplyUsed = true;
+                        search.humanDelayBucket = instantProbeSkipReason;
                     }
-                    else if (settings.instantReplyConditions[kInstantReplyConditionMate] && InstantProbeMainLineHasMate(quick))
+
+                    if (search.humanDelayMs > 0)
                     {
-                        instantProbeSkipHumanTime = true;
-                        instantProbeSkipReason = "HT skipped instant secondary depth 8 mate";
+                        const int targetDelayMs = search.humanDelayMs;
+                        const unsigned long long combinedElapsedMs =
+                            static_cast<unsigned long long>(search.elapsedMs) + static_cast<unsigned long long>(instantProbeElapsedMs);
+                        const int elapsedMs = combinedElapsedMs > 2147483647ULL ? 2147483647 : static_cast<int>(combinedElapsedMs);
+                        const int waitMs = std::max(0, targetDelayMs - elapsedMs);
+                        search.humanDelayTargetMs = targetDelayMs;
+                        search.humanDelayMs = waitMs;
+                        if (waitMs > 0 && !closing_.load())
+                            Sleep(static_cast<DWORD>(waitMs));
                     }
-                    else if (settings.instantReplyConditions[kInstantReplyConditionPromotion] && InstantProbeMainLineHasPromotion(quick))
+
+                    int extraMoveDelayMs = 0;
+                    if (settings.moveDelayMs >= 500 &&
+                        !search.bestMove.empty() &&
+                        !search.engineError &&
+                        !search.timedOut &&
+                        !search.abandoned)
                     {
-                        instantProbeSkipHumanTime = true;
-                        instantProbeSkipReason = "HT skipped instant secondary depth 8 promotion";
+                        const int low = std::max(0, settings.moveDelayMs - 500);
+                        const int high = settings.moveDelayMs + 500;
+                        std::mt19937 delayRng(HumanRandomSeed() ^ 0x6D764465u);
+                        std::uniform_int_distribution<int> delayDist(low, high);
+                        extraMoveDelayMs = delayDist(delayRng);
+                        if (extraMoveDelayMs > 0 && !closing_.load())
+                            Sleep(static_cast<DWORD>(extraMoveDelayMs));
+                    }
+
+                    if (!instantReplyUsed && instantProbeElapsedMs > 0)
+                    {
+                        const unsigned long long shownElapsed =
+                            static_cast<unsigned long long>(search.elapsedMs) + static_cast<unsigned long long>(instantProbeElapsedMs);
+                        search.elapsedMs = shownElapsed > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<DWORD>(shownElapsed);
+                    }
+
+                    EngineReply* reply = new EngineReply{};
+                    reply->uciMove = search.bestMove;
+                    reply->token = token;
+                    reply->engineSlot = slot;
+                    reply->reachedDepth = search.reachedDepth;
+                    reply->requestedDepth = search.requestedDepth;
+                    reply->requestedElo = search.requestedElo;
+                    reply->hasScore = search.hasScore;
+                    reply->whiteScoreCp = search.whiteScoreCp;
+                    reply->hasMate = search.hasMate;
+                    reply->whiteMate = search.whiteMate;
+                    reply->pv = search.pv;
+                    reply->lines = search.lines;
+                    reply->nodes = search.nodes;
+                    reply->nps = search.nps;
+                    reply->elapsedMs = search.elapsedMs;
+                    reply->maximumStrength = search.maximumStrength;
+                    reply->engineError = search.engineError;
+                    reply->engineRecovered = search.recoveredAfterError;
+                    reply->timedOut = search.timedOut;
+                    reply->abandoned = search.abandoned;
+                    reply->retryAttempts = search.retryAttempts;
+                    reply->engineErrorText = Utf8ToWide(search.errorLine);
+                    reply->humanMoveSelected = search.humanMoveSelected;
+                    reply->humanTargetElo = search.humanTargetElo;
+                    reply->humanMultiPv = search.humanMultiPv;
+                    reply->humanDelayMs = search.humanDelayMs;
+                    reply->humanDelayTargetMs = search.humanDelayTargetMs;
+                    reply->extraMoveDelayMs = extraMoveDelayMs;
+                    reply->instantReply = search.instantReply;
+                    reply->humanDelayBucket = search.humanDelayBucket;
+                    reply->randomizeMoveSelected = search.randomizeMoveSelected;
+                    reply->randomizeChosenLine = search.randomizeChosenLine;
+                    reply->engineRawBestMove = search.engineRawBestMove;
+                    reply->searchedPosition = fen;
+                    reply->searchedTurn = turnAtStart;
+                    reply->searchedVariant = static_cast<int>(variantAtStart);
+
+                    const int remainingJobs = playEngineJobCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+
+                    if (!closing_.load())
+                    {
+                        // Post the result before the idle notification. Messages posted by
+                        // one worker are processed in order, so a valid bestmove is applied
+                        // before any queued restart/continuation examines the idle state.
+                        if (!PostMessageW(hwnd_, WM_STOCKFISH_MOVE, 0, reinterpret_cast<LPARAM>(reply)))
+                        {
+                            AddDebugLogLine("!! failed to post play-engine result to the UI thread");
+                            delete reply;
+                        }
+                        if (remainingJobs <= 0)
+                            PostMessageW(hwnd_, WM_PLAY_ENGINE_IDLE, 0, 0);
+                    }
+                    else
+                    {
+                        delete reply;
                     }
                 }
-            }
-            if (!instantReplyUsed)
-                search = SearchBestMoveWithPolicy(searchEngine, fen, settings, moveMultiPv);
-
-            if (!instantReplyUsed && instantProbeSkipHumanTime)
-            {
-                search.instantReply = true;
-                search.humanDelayMs = 0;
-                search.humanDelayTargetMs = 0;
-                search.humanDelayBucket = instantProbeSkipReason;
-            }
-
-            if (search.humanDelayMs > 0)
-            {
-                const int targetDelayMs = search.humanDelayMs;
-                const unsigned long long combinedElapsedMs =
-                    static_cast<unsigned long long>(search.elapsedMs) + static_cast<unsigned long long>(instantProbeElapsedMs);
-                const int elapsedMs = combinedElapsedMs > 2147483647ULL ? 2147483647 : static_cast<int>(combinedElapsedMs);
-                const int waitMs = std::max(0, targetDelayMs - elapsedMs);
-                search.humanDelayTargetMs = targetDelayMs;
-                search.humanDelayMs = waitMs;
-                if (waitMs > 0 && !closing_.load())
-                    Sleep(static_cast<DWORD>(waitMs));
-            }
-
-            int extraMoveDelayMs = 0;
-            if (settings.moveDelayMs >= 500 &&
-                !search.bestMove.empty() &&
-                !search.engineError &&
-                !search.timedOut &&
-                !search.abandoned)
-            {
-                const int low = std::max(0, settings.moveDelayMs - 500);
-                const int high = settings.moveDelayMs + 500;
-                std::mt19937 delayRng(HumanRandomSeed() ^ 0x6D764465u);
-                std::uniform_int_distribution<int> delayDist(low, high);
-                extraMoveDelayMs = delayDist(delayRng);
-                if (extraMoveDelayMs > 0 && !closing_.load())
-                    Sleep(static_cast<DWORD>(extraMoveDelayMs));
-            }
-
-            if (!instantReplyUsed && instantProbeElapsedMs > 0)
-            {
-                const unsigned long long shownElapsed =
-                    static_cast<unsigned long long>(search.elapsedMs) + static_cast<unsigned long long>(instantProbeElapsedMs);
-                search.elapsedMs = shownElapsed > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<DWORD>(shownElapsed);
-            }
-
-            EngineReply* reply = new EngineReply{};
-            reply->uciMove = search.bestMove;
-            reply->token = token;
-            reply->engineSlot = slot;
-            reply->reachedDepth = search.reachedDepth;
-            reply->requestedDepth = search.requestedDepth;
-            reply->requestedElo = search.requestedElo;
-            reply->hasScore = search.hasScore;
-            reply->whiteScoreCp = search.whiteScoreCp;
-            reply->hasMate = search.hasMate;
-            reply->whiteMate = search.whiteMate;
-            reply->pv = search.pv;
-            reply->lines = search.lines;
-            reply->nodes = search.nodes;
-            reply->nps = search.nps;
-            reply->elapsedMs = search.elapsedMs;
-            reply->maximumStrength = search.maximumStrength;
-            reply->engineError = search.engineError;
-            reply->engineRecovered = search.recoveredAfterError;
-            reply->timedOut = search.timedOut;
-            reply->abandoned = search.abandoned;
-            reply->retryAttempts = search.retryAttempts;
-            reply->engineErrorText = Utf8ToWide(search.errorLine);
-            reply->humanMoveSelected = search.humanMoveSelected;
-            reply->humanTargetElo = search.humanTargetElo;
-            reply->humanMultiPv = search.humanMultiPv;
-            reply->humanDelayMs = search.humanDelayMs;
-            reply->humanDelayTargetMs = search.humanDelayTargetMs;
-            reply->extraMoveDelayMs = extraMoveDelayMs;
-            reply->instantReply = search.instantReply;
-            reply->humanDelayBucket = search.humanDelayBucket;
-            reply->randomizeMoveSelected = search.randomizeMoveSelected;
-            reply->randomizeChosenLine = search.randomizeChosenLine;
-            reply->engineRawBestMove = search.engineRawBestMove;
-
-            if (!closing_.load())
-                PostMessageW(hwnd_, WM_STOCKFISH_MOVE, 0, reinterpret_cast<LPARAM>(reply));
-            else
-                delete reply;
-            }).detach();
+                catch (...)
+                {
+                    const int remainingJobs =
+                        playEngineJobCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+                    AddDebugLogLine("!! play-engine worker terminated with an unexpected exception");
+                    if (!closing_.load() && remainingJobs <= 0)
+                        PostMessageW(hwnd_, WM_PLAY_ENGINE_IDLE, 0, 0);
+                }
+                }).detach();
+        }
+        catch (...)
+        {
+            playEngineJobCount_.fetch_sub(1, std::memory_order_acq_rel);
+            engineThinking_ = false;
+            engineStatusText_ = L"Failed to start the play-engine worker thread.";
+            AddDebugLogLine("!! failed to create play-engine worker thread");
+            ScheduleMaybeStartEngineMove();
+        }
     }
 
     bool ApplyRemoteEngineMoveSearchToCurrentAnalysis(const EngineReply* reply)
@@ -31191,8 +31627,46 @@ private:
 
     void OnStockfishMove(const EngineReply* reply)
     {
-        if (!reply || reply->token != engineSearchToken_)
+        if (!reply)
             return;
+
+        if (reply->token != engineSearchToken_)
+        {
+            AddDebugLogLine("!! discarded stale play-engine bestmove token " +
+                std::to_string(reply->token) + " (current " +
+                std::to_string(engineSearchToken_.load(std::memory_order_relaxed)) + ")");
+
+            // A stale bestmove is also the completion notification for a worker
+            // stopped by Threads, Force Jump, board variant, or mode changes.
+            if (playEngineJobCount_.load(std::memory_order_acquire) == 0)
+            {
+                if (playEngineRestartPending_)
+                    TryApplyPendingPlayEngineRestart();
+                else if (engineThinking_)
+                {
+                    engineThinking_ = false;
+                    ScheduleMaybeStartEngineMove();
+                }
+            }
+            return;
+        }
+
+        const std::string currentSearchedPosition =
+            EnginePositionForVariant(BuildFen(), boardVariant_, playerColor_);
+        if (reply->searchedVariant != static_cast<int>(boardVariant_) ||
+            reply->searchedTurn != currentTurn_ ||
+            reply->searchedPosition != currentSearchedPosition)
+        {
+            AddDebugLogLine("!! discarded play-engine bestmove for a changed position: move=" +
+                reply->uciMove +
+                " searched=" + reply->searchedPosition +
+                " current=" + currentSearchedPosition);
+            engineThinking_ = false;
+            ScheduleMaybeStartEngineMove();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
 
         engineThinking_ = false;
         if (appMode_ != AppMode::PlayStockfish && appMode_ != AppMode::EngineVsEngine && appMode_ != AppMode::RemotePlay)
@@ -31264,6 +31738,8 @@ private:
             {
                 engineStatusText_ = L"4checkers engine returned an invalid PDN move: " +
                     Utf8ToWide(reply->uciMove);
+                AddDebugLogLine("!! rejected invalid 4checkers bestmove from slot " +
+                    std::to_string(reply->engineSlot) + ": " + reply->uciMove);
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -31274,6 +31750,9 @@ private:
             {
                 engineStatusText_ = L"4checkers engine move is not legal in the current PDN position: " +
                     Utf8ToWide(reply->uciMove);
+                AddDebugLogLine("!! rejected illegal 4checkers bestmove from slot " +
+                    std::to_string(reply->engineSlot) + ": " + reply->uciMove +
+                    " position " + BuildFen());
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
@@ -31299,7 +31778,7 @@ private:
             }
             UpdateGameStatus();
             InvalidateRect(hwnd_, nullptr, FALSE);
-            MaybeStartEngineMove();
+            ScheduleMaybeStartEngineMove();
             return;
         }
 
@@ -31999,6 +32478,19 @@ private:
     bool analysisEngineReady_ = false;
     bool engineThinking_ = false;
     bool analysisThinking_ = false;
+    std::atomic<int> playEngineJobCount_{ 0 };
+    bool playEngineRestartPending_ = false;
+    DWORD playEngineRestartNotBeforeTick_ = 0;
+    DWORD playEngineRestartStopRequestedTick_ = 0;
+    std::wstring playEngineRestartReason_;
+    bool fullEngineRestartPending_ = false;
+    bool fullEngineRestartCancelStartupDiscovery_ = true;
+    bool fullEngineRestartResumePlay_ = false;
+    bool fullEngineRestartResumeAnalysis_ = false;
+    DWORD fullEngineRestartNotBeforeTick_ = 0;
+    DWORD fullEngineRestartForceKillTick_ = 0;
+    bool fullEngineRestartForceKillIssued_ = false;
+    std::wstring fullEngineRestartReason_;
     bool engineStartQueued_ = false;
     bool maybeStartEngineMoveActive_ = false;
     bool updateGameStatusActive_ = false;
