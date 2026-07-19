@@ -115,10 +115,16 @@
 // - labels the Checkers draw rule as Majority wins in Board Configurator
 // - extends gray what-if/PV walking to numeric and algebraic Checkers moves
 // - adds Save position with embedded per-move evaluation/line/depth metadata
+// v91 explicit-color broken-PGN / Custom Play transport:
+// - records Custom Play chess actions with an explicit mover and emits W:/B: move tokens
+// - accepts impossible color-prefixed SAN/UCI actions without legal-move or alternating-turn checks
+// - moves the nearest matching piece when possible and spawns the named piece on the target if absent
+// - preserves arbitrary captures, replacements, spawns, deletes, and repeated same-color turns in history
+// - stores coordinate animation transport separately from display notation so broken games export to GIF/MP4
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v90_HQCheckersGraySave_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v91_ExplicitColorBrokenPGN_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -2377,6 +2383,9 @@ struct MoveRecord
     std::string san;
     std::string uci;
     PieceColor mover = PieceColor::None;
+    // True for unrestricted Custom Play chess actions. These records are serialized
+    // with explicit W:/B: mover prefixes instead of relying on alternating PGN ply order.
+    bool customAction = false;
     Square from{};
     Square to{};
     std::array<std::array<Piece, 8>, 8> boardAfter{};
@@ -15670,8 +15679,14 @@ private:
         MoveRecord record{};
         record.boardVariant = boardVariant_;
         record.san = notation;
-        record.uci = notation;
+        // Export animation/path reconstruction must not depend on whether the
+        // human-facing notation is legal SAN. A real source/destination pair is
+        // always stored as coordinate transport; spawn/delete actions have no path.
+        record.uci = from.valid() && to.valid() && from != to
+            ? SquareToUci(from) + SquareToUci(to)
+            : std::string{};
         record.mover = mover;
+        record.customAction = boardVariant_ != BoardVariant::Checkers;
         record.from = from;
         record.to = to;
         record.boardAfter = board_;
@@ -16546,8 +16561,8 @@ private:
         if (appMode_ == AppMode::CustomPlay)
         {
             gameOver_ = false;
-            statusText_ = L"Custom play | ";
-            statusText_ += currentTurn_ == PieceColor::White ? L"White to move" : L"Black to move";
+            statusText_ = L"Custom play | piece color chooses the mover | next stored turn: ";
+            statusText_ += currentTurn_ == PieceColor::White ? L"White" : L"Black";
             statusText_ += boardVariant_ == BoardVariant::Checkers ? L" | PDN checkers" :
                 (boardVariant_ == BoardVariant::FogOfWar ? L" | Fog of war" : L" | Standard board");
             return;
@@ -17308,6 +17323,468 @@ private:
         }
 
         return false;
+    }
+
+    static bool SplitExplicitColorPgnToken(const std::string& rawToken, PieceColor& mover, std::string& body)
+    {
+        const std::string token = TrimAscii(rawToken);
+        mover = PieceColor::None;
+        body.clear();
+        if (token.size() < 3 || token[1] != ':')
+            return false;
+
+        const char side = static_cast<char>(std::toupper(static_cast<unsigned char>(token[0])));
+        if (side != 'W' && side != 'B')
+            return false;
+
+        mover = side == 'W' ? PieceColor::White : PieceColor::Black;
+        body = TrimAscii(token.substr(2));
+        return !body.empty();
+    }
+
+    static PieceType CustomPgnPieceTypeFromLetter(char ch)
+    {
+        switch (static_cast<char>(std::tolower(static_cast<unsigned char>(ch))))
+        {
+        case 'p': return PieceType::Pawn;
+        case 'n': return PieceType::Knight;
+        case 'b': return PieceType::Bishop;
+        case 'r': return PieceType::Rook;
+        case 'q': return PieceType::Queen;
+        case 'k': return PieceType::King;
+        default: return PieceType::None;
+        }
+    }
+
+    static bool CustomPgnFindSquares(const std::string& text, std::vector<std::pair<size_t, Square>>& out)
+    {
+        out.clear();
+        for (size_t i = 0; i + 1 < text.size(); ++i)
+        {
+            const char file = static_cast<char>(std::tolower(static_cast<unsigned char>(text[i])));
+            const char rank = text[i + 1];
+            if (file < 'a' || file > 'h' || rank < '1' || rank > '8')
+                continue;
+            out.push_back({ i, Square{ '8' - rank, file - 'a' } });
+            ++i;
+        }
+        return !out.empty();
+    }
+
+    static std::string StripCustomPgnDecorations(std::string body)
+    {
+        body = TrimAscii(body);
+        while (!body.empty() &&
+            (body.back() == '+' || body.back() == '#' || body.back() == '!' || body.back() == '?'))
+        {
+            body.pop_back();
+        }
+        return TrimAscii(body);
+    }
+
+    bool IsExplicitColorCustomPgn(const std::string& pgn, const std::vector<std::string>& tokens) const
+    {
+        const std::string tag = LowerAsciiText(TrimAscii(PgnTagValue(pgn, "DirectXChessCustom")));
+        if (tag == "1" || tag == "true" || tag == "yes" || tag == "on")
+            return true;
+
+        const std::string variant = LowerAsciiText(TrimAscii(PgnTagValue(pgn, "Variant")));
+        if (variant.find("directxchess custom") != std::string::npos ||
+            variant.find("broken") != std::string::npos)
+        {
+            return true;
+        }
+
+        for (const std::string& token : tokens)
+        {
+            PieceColor mover = PieceColor::None;
+            std::string body;
+            if (SplitExplicitColorPgnToken(token, mover, body))
+                return true;
+        }
+        return false;
+    }
+
+    Square FindCustomPgnSource(
+        PieceColor mover,
+        PieceType requestedType,
+        Square target,
+        const std::string& notation,
+        const std::vector<std::pair<size_t, Square>>& squares,
+        bool hasExplicitSource,
+        Square explicitSource) const
+    {
+        if (hasExplicitSource && explicitSource.valid())
+        {
+            const Piece& piece = board_[explicitSource.row][explicitSource.col];
+            if (piece.type != PieceType::None && piece.color == mover &&
+                (requestedType == PieceType::None || piece.type == requestedType))
+            {
+                return explicitSource;
+            }
+            return {};
+        }
+
+        // Prefer the normal SAN resolution when the move happens to be legal in the
+        // current broken position. The explicit prefix, not currentTurn_, is authoritative.
+        Move legal{};
+        if (FindLegalMoveFromSan(notation, legal))
+        {
+            const Piece& piece = board_[legal.from.row][legal.from.col];
+            if (piece.type != PieceType::None && piece.color == mover &&
+                (requestedType == PieceType::None || piece.type == requestedType))
+            {
+                return legal.from;
+            }
+        }
+
+        int sourceFileHint = -1;
+        int sourceRowHint = -1;
+        if (!squares.empty())
+        {
+            const size_t targetPos = squares.back().first;
+            size_t begin = 0;
+            if (!notation.empty() && CustomPgnPieceTypeFromLetter(notation[0]) != PieceType::None)
+                begin = 1;
+            for (size_t i = begin; i < targetPos; ++i)
+            {
+                const char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(notation[i])));
+                if (ch >= 'a' && ch <= 'h' && (i + 1 >= notation.size() || notation[i + 1] < '1' || notation[i + 1] > '8'))
+                    sourceFileHint = ch - 'a';
+                else if (ch >= '1' && ch <= '8')
+                    sourceRowHint = '8' - ch;
+            }
+        }
+
+        Square best{};
+        int bestDistance = std::numeric_limits<int>::max();
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece& piece = board_[row][col];
+                if (piece.type == PieceType::None || piece.color != mover)
+                    continue;
+                if (requestedType != PieceType::None && piece.type != requestedType)
+                    continue;
+                if (sourceFileHint >= 0 && col != sourceFileHint)
+                    continue;
+                if (sourceRowHint >= 0 && row != sourceRowHint)
+                    continue;
+
+                const int distance = std::abs(row - target.row) + std::abs(col - target.col);
+                if (!best.valid() || distance < bestDistance ||
+                    (distance == bestDistance && (row < best.row || (row == best.row && col < best.col))))
+                {
+                    best = Square{ row, col };
+                    bestDistance = distance;
+                }
+            }
+        }
+        return best;
+    }
+
+    bool ApplyExplicitColorCustomPgnToken(const std::string& rawToken, std::wstring& errorText)
+    {
+        PieceColor mover = PieceColor::None;
+        std::string body;
+        if (!SplitExplicitColorPgnToken(rawToken, mover, body))
+        {
+            errorText = L"missing W:/B: mover prefix";
+            return false;
+        }
+
+        body = StripCustomPgnDecorations(body);
+        if (body.empty())
+        {
+            errorText = L"empty custom move";
+            return false;
+        }
+
+        // The prefix controls the side for this action even after another action by
+        // the same color. This also makes beforeFen accurately describe the mover.
+        currentTurn_ = mover;
+
+        const std::string lower = LowerAsciiText(body);
+
+        // Preserve every normal chess special case (castling, en passant, and
+        // promotion) whenever the explicitly colored action is legal. Only fall
+        // through to unrestricted movement/spawn semantics when legal SAN fails.
+        const bool obviousMutationSyntax = body.find('@') != std::string::npos ||
+            lower.rfind("clear", 0) == 0 || lower.rfind("delete", 0) == 0 ||
+            lower.rfind("empty", 0) == 0 || lower.rfind("x@", 0) == 0;
+        if (!obviousMutationSyntax)
+        {
+            Move legal{};
+            if (FindLegalMoveFromSan(body, legal))
+            {
+                MakeMove(legal);
+                if (!history_.empty())
+                {
+                    history_.back().customAction = true;
+                    history_.back().san = body;
+                }
+                return true;
+            }
+        }
+        bool remove = false;
+        Square target{};
+        PieceType requestedType = PieceType::None;
+        PieceType promotion = PieceType::None;
+        Square explicitSource{};
+        bool hasExplicitSource = false;
+        bool castleKingSide = false;
+        bool castleQueenSide = false;
+
+        std::vector<std::pair<size_t, Square>> squares;
+        CustomPgnFindSquares(body, squares);
+
+        if (lower.rfind("x@", 0) == 0 || lower.rfind("clear@", 0) == 0 ||
+            lower.rfind("delete@", 0) == 0 || lower.rfind("empty@", 0) == 0)
+        {
+            remove = true;
+            if (squares.empty())
+            {
+                errorText = L"delete action has no target square";
+                return false;
+            }
+            target = squares.back().second;
+        }
+        else if (lower == "o-o" || lower == "0-0")
+        {
+            requestedType = PieceType::King;
+            castleKingSide = true;
+            target = Square{ mover == PieceColor::White ? 7 : 0, 6 };
+        }
+        else if (lower == "o-o-o" || lower == "0-0-0")
+        {
+            requestedType = PieceType::King;
+            castleQueenSide = true;
+            target = Square{ mover == PieceColor::White ? 7 : 0, 2 };
+        }
+        else
+        {
+            if (!body.empty())
+                requestedType = CustomPgnPieceTypeFromLetter(body[0]);
+
+            const size_t equals = body.find('=');
+            if (equals != std::string::npos && equals + 1 < body.size())
+                promotion = CustomPgnPieceTypeFromLetter(body[equals + 1]);
+            else if (squares.size() >= 2)
+            {
+                const size_t afterTarget = squares.back().first + 2;
+                if (afterTarget < body.size())
+                {
+                    const PieceType compactPromotion = CustomPgnPieceTypeFromLetter(body[afterTarget]);
+                    if (compactPromotion == PieceType::Queen || compactPromotion == PieceType::Rook ||
+                        compactPromotion == PieceType::Bishop || compactPromotion == PieceType::Knight)
+                    {
+                        promotion = compactPromotion;
+                    }
+                }
+            }
+
+            const size_t at = body.find('@');
+            if (at != std::string::npos)
+            {
+                if (requestedType == PieceType::None || squares.empty())
+                {
+                    errorText = L"spawn action needs a piece letter and target square";
+                    return false;
+                }
+                target = squares.back().second;
+            }
+            else
+            {
+                if (squares.empty())
+                {
+                    errorText = L"custom move has no destination square";
+                    return false;
+                }
+                target = squares.back().second;
+                if (squares.size() >= 2)
+                {
+                    explicitSource = squares.front().second;
+                    hasExplicitSource = true;
+                }
+                // A one-square SAN token without a piece letter is a pawn move.
+                // Two-square coordinate notation infers the piece from its source;
+                // if that source is empty the fallback spawn remains a pawn.
+                if (requestedType == PieceType::None && squares.size() < 2)
+                    requestedType = PieceType::Pawn;
+            }
+        }
+
+        if (!target.valid())
+        {
+            errorText = L"custom move target is invalid";
+            return false;
+        }
+
+        const Board beforeBoard = board_;
+        const std::string beforePosition = BuildFen();
+        const int materialBefore = MaterialScoreFor(mover);
+        const Piece oldTarget = board_[target.row][target.col];
+        Piece animatedPiece{};
+        Square from{};
+        std::vector<Square> animationPath;
+
+        if (remove)
+        {
+            board_[target.row][target.col] = Piece{};
+        }
+        else
+        {
+            // @ means an unconditional spawn. SAN/UCI notation first looks for a
+            // matching piece; if none exists, the named piece is created on target.
+            const bool explicitSpawn = body.find('@') != std::string::npos;
+            if (!explicitSpawn)
+            {
+                // Legal SAN matching reads currentTurn_, which was set from W:/B: above.
+                from = FindCustomPgnSource(mover, requestedType, target, body,
+                    squares, hasExplicitSource, explicitSource);
+            }
+
+            Piece moving{};
+            if (from.valid())
+            {
+                moving = board_[from.row][from.col];
+                board_[from.row][from.col] = Piece{};
+                animatedPiece = moving;
+                if (from != target)
+                    animationPath = { from, target };
+            }
+            else
+            {
+                moving = Piece{ requestedType == PieceType::None ? PieceType::Pawn : requestedType, mover };
+            }
+
+            if (promotion != PieceType::None)
+                moving.type = promotion;
+            board_[target.row][target.col] = moving;
+
+            if (from.valid() && (castleKingSide || castleQueenSide))
+            {
+                const int row = mover == PieceColor::White ? 7 : 0;
+                const int rookFromCol = castleKingSide ? 7 : 0;
+                const int rookToCol = castleKingSide ? 5 : 3;
+                const Piece rook = board_[row][rookFromCol];
+                if (rook.type == PieceType::Rook && rook.color == mover)
+                {
+                    board_[row][rookFromCol] = Piece{};
+                    board_[row][rookToCol] = rook;
+                }
+            }
+        }
+
+        currentTurn_ = Opponent(mover);
+        enPassantTarget_ = {};
+        castlingRights_ = CastlingRights{};
+        if (remove || oldTarget.type != PieceType::None || requestedType == PieceType::Pawn)
+            halfmoveClock_ = 0;
+        else
+            ++halfmoveClock_;
+        if (mover == PieceColor::Black)
+            ++fullmoveNumber_;
+
+        gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        timedOutColor_ = PieceColor::None;
+        gameResultText_.clear();
+        ClearOptionalDrawState();
+
+        RecordCustomBoardAction(beforeBoard, mover, from, target, body,
+            beforePosition, materialBefore, animatedPiece, animationPath);
+        PlayMoveSound(oldTarget.type != PieceType::None || remove);
+        return true;
+    }
+
+    static char CustomPgnPieceLetter(PieceType type)
+    {
+        if (type == PieceType::Pawn)
+            return 'P';
+        const char letter = PieceLetter(type);
+        return letter == '\0' ? 'X' : letter;
+    }
+
+    std::string BuildExplicitColorCustomPgnToken(const MoveRecord& record) const
+    {
+        std::string token = record.mover == PieceColor::Black ? "B:" : "W:";
+
+        // Keep readable SAN/UCI such as W:Kxg6, W:O-O, or B:e7e5 when it is
+        // already one self-contained token. Commands containing spaces or the old
+        // inner-color spawn form (wk@g6) are rewritten to the exact canonical form.
+        const std::string readable = TrimAscii(record.san);
+        const bool oneToken = !readable.empty() &&
+            std::none_of(readable.begin(), readable.end(), [](unsigned char ch) { return std::isspace(ch) != 0; });
+        if (oneToken)
+        {
+            const std::string lowerReadable = LowerAsciiText(readable);
+            const char first = static_cast<char>(std::tolower(static_cast<unsigned char>(readable[0])));
+            const bool acceptedLead = CustomPgnPieceTypeFromLetter(first) != PieceType::None ||
+                (first >= 'a' && first <= 'h') || lowerReadable == "o-o" || lowerReadable == "0-0" ||
+                lowerReadable == "o-o-o" || lowerReadable == "0-0-0" ||
+                lowerReadable.rfind("x@", 0) == 0 || lowerReadable.rfind("clear@", 0) == 0 ||
+                lowerReadable.rfind("delete@", 0) == 0 || lowerReadable.rfind("empty@", 0) == 0;
+            const bool oldInnerColorSpawn = readable.size() >= 3 &&
+                (first == 'w' || first == 'b') && CustomPgnPieceTypeFromLetter(readable[1]) != PieceType::None &&
+                readable.find('@') != std::string::npos;
+            if (acceptedLead && !oldInnerColorSpawn)
+                return token + readable;
+        }
+
+        Board before{};
+        PieceColor beforeTurn = PieceColor::White;
+        Square beforeEp{};
+        const bool haveBefore = ChesskitParseFenBoard(record.beforeFen, before, beforeTurn, beforeEp);
+
+        if (record.from.valid() && record.to.valid())
+        {
+            Piece moving{};
+            if (haveBefore)
+                moving = before[record.from.row][record.from.col];
+            if (moving.type == PieceType::None)
+                moving = record.boardAfter[record.to.row][record.to.col];
+
+            token.push_back(CustomPgnPieceLetter(moving.type));
+            token += SquareToUci(record.from);
+            const bool capture = haveBefore && record.from != record.to &&
+                before[record.to.row][record.to.col].type != PieceType::None;
+            token.push_back(capture ? 'x' : '-');
+            token += SquareToUci(record.to);
+
+            const Piece after = record.boardAfter[record.to.row][record.to.col];
+            if (moving.type == PieceType::Pawn && after.type != PieceType::None && after.type != PieceType::Pawn)
+            {
+                token.push_back('=');
+                token.push_back(CustomPgnPieceLetter(after.type));
+            }
+            return token;
+        }
+
+        if (record.to.valid())
+        {
+            const Piece after = record.boardAfter[record.to.row][record.to.col];
+            if (after.type == PieceType::None)
+            {
+                token += "X@";
+            }
+            else
+            {
+                token.push_back(CustomPgnPieceLetter(after.type));
+                token.push_back('@');
+            }
+            token += SquareToUci(record.to);
+            return token;
+        }
+
+        std::string fallback = TrimAscii(record.san);
+        std::replace_if(fallback.begin(), fallback.end(), [](unsigned char ch) {
+            return std::isspace(ch) != 0;
+            }, '_');
+        token += fallback.empty() ? "X@a1" : fallback;
+        return token;
     }
 
     std::string BuildFen() const
@@ -25331,7 +25808,7 @@ private:
             ++positionAnalysisToken_;
             ++moveAnalysisToken_;
             analysisThinking_ = false;
-            engineStatusText_ = L"Custom play: drag any actual piece anywhere or use Board Configurator syntax; every action is recorded.";
+            engineStatusText_ = L"Custom play: piece color chooses the mover; saved PGN actions use W:/B: and impossible moves may spawn pieces.";
             ClearSelection();
         }
         else if (appMode_ == AppMode::NoOperation)
@@ -26080,7 +26557,10 @@ private:
         char date[32]{};
         std::strftime(date, sizeof(date), "%Y.%m.%d", &local);
 
-        const std::string result = CurrentPgnResult();
+        const bool explicitCustomHistory = std::any_of(history_.begin(), history_.end(), [](const MoveRecord& record) {
+            return record.boardVariant != BoardVariant::Checkers && record.customAction;
+            });
+        const std::string result = explicitCustomHistory ? "*" : CurrentPgnResult();
         pgn << "[Event \"DirectXChess game\"]\n";
         pgn << "[Site \"Local\"]\n";
         pgn << "[Date \"" << date << "\"]\n";
@@ -26088,9 +26568,14 @@ private:
         pgn << "[White \"" << PgnHeaderName(PieceColor::White) << "\"]\n";
         pgn << "[Black \"" << PgnHeaderName(PieceColor::Black) << "\"]\n";
         pgn << "[Result \"" << result << "\"]\n";
+        if (explicitCustomHistory)
+        {
+            pgn << "[Variant \"DirectXChess Custom\"]\n";
+            pgn << "[DirectXChessCustom \"1\"]\n";
+        }
 
         const std::string startFen = PgnStartingFen();
-        if (!IsNormalPgnStartFen(startFen))
+        if (explicitCustomHistory || !IsNormalPgnStartFen(startFen))
         {
             pgn << "[SetUp \"1\"]\n";
             pgn << "[FEN \"" << PgnEscapeTagValue(startFen) << "\"]\n";
@@ -26101,11 +26586,21 @@ private:
 
         pgn << "\n";
 
-        for (size_t i = 0; i < history_.size(); ++i)
+        if (explicitCustomHistory)
         {
-            if (i % 2 == 0)
-                pgn << (i / 2 + 1) << ". ";
-            pgn << history_[i].san << ' ';
+            // These are action numbers, not alternating chess move numbers. Every
+            // token carries its own mover, so W: can legally follow W: (or B: follow B:).
+            for (size_t i = 0; i < history_.size(); ++i)
+                pgn << (i + 1) << ". " << BuildExplicitColorCustomPgnToken(history_[i]) << ' ';
+        }
+        else
+        {
+            for (size_t i = 0; i < history_.size(); ++i)
+            {
+                if (i % 2 == 0)
+                    pgn << (i / 2 + 1) << ". ";
+                pgn << history_[i].san << ' ';
+            }
         }
         pgn << result << "\n";
         return pgn.str();
@@ -26384,7 +26879,10 @@ private:
             else
                 prefix = std::to_wstring(fullmove) + L"... ";
 
-            frame.caption = prefix + Utf8ToWide(record.san);
+            frame.caption = prefix;
+            if (record.customAction && record.boardVariant != BoardVariant::Checkers)
+                frame.caption += record.mover == PieceColor::Black ? L"B:" : L"W:";
+            frame.caption += Utf8ToWide(record.san);
             frames.push_back(std::move(frame));
             previousBoard = record.boardAfter;
 
@@ -32337,12 +32835,18 @@ private:
             return;
         }
 
+        const std::vector<std::string> tokens = TokenizePgnMoves(pgn);
+        const bool explicitCustomPgn = IsExplicitColorCustomPgn(pgn, tokens);
+
         RequestPlayEngineRestartDeferred(
-            L"PGN loaded",
+            explicitCustomPgn ? L"explicit-color custom PGN loaded" : L"PGN loaded",
             60,
-            AppModeUsesPlayingEngine(appMode_));
+            explicitCustomPgn ? false : AppModeUsesPlayingEngine(appMode_));
         CancelAllAnalysisTokens();
         analysisRestartPending_ = false;
+
+        if (explicitCustomPgn && appMode_ != AppMode::CustomPlay)
+            OnAppModeChanged(AppMode::CustomPlay);
 
         if (boardVariant_ == BoardVariant::Checkers)
         {
@@ -32352,7 +32856,6 @@ private:
             SendMessageW(boardVariantCheckersRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
         }
 
-        const std::vector<std::string> tokens = TokenizePgnMoves(pgn);
         const std::string customStartFen = PgnCustomStartFen(pgn);
         const bool hasCustomStart = !customStartFen.empty() && !IsNormalPgnStartFen(customStartFen);
 
@@ -32360,7 +32863,9 @@ private:
         {
             if (!SetCurrentBoardFromFen(customStartFen, true))
             {
-                engineStatusText_ = L"PGN custom start/FEN was invalid; loading from normal start instead.";
+                engineStatusText_ = explicitCustomPgn
+                    ? L"Custom PGN start position was structurally invalid; loading from normal start instead."
+                    : L"PGN custom start/FEN was invalid; loading from normal start instead.";
                 ResetBoard();
             }
         }
@@ -32372,27 +32877,50 @@ private:
         int loaded = 0;
         for (const std::string& token : tokens)
         {
+            PieceColor explicitMover = PieceColor::None;
+            std::string customBody;
+            if (SplitExplicitColorPgnToken(token, explicitMover, customBody))
+            {
+                std::wstring detail;
+                if (!ApplyExplicitColorCustomPgnToken(token, detail))
+                {
+                    engineStatusText_ = L"Custom PGN load stopped at action: " + Utf8ToWide(token);
+                    if (!detail.empty())
+                        engineStatusText_ += L" (" + detail + L")";
+                    break;
+                }
+                ++loaded;
+                continue;
+            }
+
             Move move;
             if (!FindLegalMoveFromSan(token, move))
             {
                 std::wstring bad = Utf8ToWide(token);
-                engineStatusText_ = L"PGN load stopped at move token: " + bad;
+                engineStatusText_ = explicitCustomPgn
+                    ? L"Custom PGN token without W:/B: could not be replayed: " + bad
+                    : L"PGN load stopped at move token: " + bad;
                 if (hasCustomStart)
                     engineStatusText_ += L" from [Custom] start";
                 break;
             }
             MakeMove(move);
+            if (explicitCustomPgn && !history_.empty())
+                history_.back().customAction = true;
             ++loaded;
         }
 
         if (loaded == static_cast<int>(tokens.size()))
         {
-            engineStatusText_ = hasCustomStart ? L"Loaded PGN [Custom]: " : L"Loaded PGN: ";
+            if (explicitCustomPgn)
+                engineStatusText_ = L"Loaded explicit-color Custom PGN: ";
+            else
+                engineStatusText_ = hasCustomStart ? L"Loaded PGN [Custom]: " : L"Loaded PGN: ";
             engineStatusText_ += std::to_wstring(loaded);
-            engineStatusText_ += L" ply";
+            engineStatusText_ += explicitCustomPgn ? L" actions" : L" ply";
         }
 
-        const int restoredAnalysis = RestoreAnalysisResumePayload(pgn);
+        const int restoredAnalysis = explicitCustomPgn ? 0 : RestoreAnalysisResumePayload(pgn);
         if (restoredAnalysis > 0)
             engineStatusText_ += L" | restored " + std::to_wstring(restoredAnalysis) + L" analyzed moves";
 
@@ -32402,9 +32930,22 @@ private:
         ClearSelection();
         ClearLiveMoveBadge();
         UpdateMoveNavButtons();
+        UpdateControlEnabledState();
         UpdateGameStatus();
         RebuildMoveQualityStats();
         InvalidateRect(hwnd_, nullptr, FALSE);
+
+        if (explicitCustomPgn)
+        {
+            // Broken positions must never be sent to a normal chess engine. History
+            // snapshots remain fully available for navigation and GIF/MP4 export.
+            ++positionAnalysisToken_;
+            ++moveAnalysisToken_;
+            analysisThinking_ = false;
+            engineThinking_ = playEngineJobCount_.load(std::memory_order_acquire) > 0;
+            return;
+        }
+
         if (WantsMoveReviewAnalysis())
         {
             // Full move review analyzes the same positions used for the live eval bar,
