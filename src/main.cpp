@@ -92,9 +92,16 @@
 // - skips older DirectXChess client executables during UCI engine discovery
 // - removes unresolved loading rows before a safe reload and falls back to async rescanning
 
+// v87 custom-UCI-options repair:
+// - shows every advertised option except controls the client truly owns (Elo/Threads/MultiPV)
+// - exposes Hash and other formerly over-filtered options, plus check and button controls
+// - mirrors ForceJump in the custom menu while keeping the Board Configurator authoritative
+// - supports up to 64 advertised custom options per engine with scrolling
+// - applies text/check options on commit instead of on every keystroke and never auto-presses buttons
+
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v86_StartupLoadingRepair_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v87_FullCustomUciOptions_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -181,8 +188,12 @@ static constexpr int ID_BOARD_VARIANT_CHECKERS_RADIO = 1068;
 static constexpr int ID_PIECE_ANIMATIONS_CHECK = 1069;
 static constexpr int ID_SMOOTH_EVAL_CHECK = 1070;
 static constexpr int ID_FORCE_JUMP_CHECK = 1071;
-static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 1100;
-static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 1120;
+static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
+static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
+static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
+static constexpr int ID_SECONDARY_CUSTOM_OPTION_CHECK_BASE = 2300;
+static constexpr int ID_PRIMARY_CUSTOM_OPTION_BUTTON_BASE = 2400;
+static constexpr int ID_SECONDARY_CUSTOM_OPTION_BUTTON_BASE = 2500;
 static constexpr int kHumanTimeBucketMultiplierCount = 5;
 static constexpr int kHumanTimeSkipCheckCount = 7;
 static constexpr int kHumanTimeThresholdEditCount = 4;
@@ -218,7 +229,7 @@ static constexpr int ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK = 1451;
 static constexpr int ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK = 1452;
 static constexpr int ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK = 1453;
 static constexpr int ID_MP4_EXPORT_SMOOTH_EVAL_CHECK = 1454;
-static constexpr int kMaxCustomOptionInputs = 12;
+static constexpr int kMaxCustomOptionInputs = 64;
 static constexpr int kVisibleCustomOptionRows = 3;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
 static constexpr int kCustomOptionLabelFontMaxPx = 12;
@@ -779,25 +790,15 @@ static bool IsKnownAutomatedUciOptionName(const std::string& name)
     for (char ch : name)
         lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
 
+    // Only hide options that have a real first-class client control and are
+    // always supplied automatically. Everything else belongs in the custom
+    // options editor. ForceJump is intentionally visible there as a synchronized
+    // mirror of the Board Configurator rule.
     return lower == "uci_limitstrength" ||
         lower == "uci_elo" ||
         lower == "elo" ||
         lower == "threads" ||
-        lower == "multipv" ||
-        lower == "hash" ||
-        lower == "ponder" ||
-        lower == "debug log file" ||
-        lower == "nodestime" ||
-        lower == "uci_chess960" ||
-        lower == "uci_analysemode" ||
-        lower == "syzygypath" ||
-        lower == "syzygyprobe depth" ||
-        lower == "syzygy50moverule" ||
-        lower == "move overhead" ||
-        lower == "slow mover" ||
-        lower == "minimum thinking time" ||
-        lower == "skill level" ||
-        lower == "forcejump";
+        lower == "multipv";
 }
 
 static bool TryParseUciEloRangeLine(const std::string& line, int& minElo, int& maxElo, std::string& eloOptionName)
@@ -876,9 +877,8 @@ static bool TryParseCustomUciOptionLine(const std::string& line, CustomUciOption
 
     if (IsKnownAutomatedUciOptionName(name))
         return false;
-    if (type == "button")
-        return false;
-    if (type != "spin" && type != "string" && type != "check" && type != "combo")
+    if (type != "spin" && type != "string" && type != "check" &&
+        type != "combo" && type != "button")
         return false;
 
     out.name = name;
@@ -1030,40 +1030,38 @@ static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& display
                     line, parsedOptionName, parsedOptionType, parsedOptionDefault);
                 if (parsedOption && _stricmp(parsedOptionName.c_str(), "ForceJump") == 0)
                 {
-                    // ForceJump is a client-managed Checkers rule option. Keep it out
-                    // of the generic custom-option editor so the Board Configurator is
-                    // the single source of truth. Engines should advertise it as check.
+                    // ForceJump is both a detected protocol capability and a visible
+                    // custom option. Its value is synchronized with the Board
+                    // Configurator so the engine and local move generator cannot drift.
                     hasForceJumpOption = _stricmp(parsedOptionType.c_str(), "check") == 0;
+                }
+
+                int parsedMin = eloMin;
+                int parsedMax = eloMax;
+                std::string parsedEloOption = eloOptionName;
+                if (TryParseUciEloRangeLine(line, parsedMin, parsedMax, parsedEloOption))
+                {
+                    hasEloRange = true;
+                    eloMin = parsedMin;
+                    eloMax = parsedMax;
+                    eloOptionName = parsedEloOption;
                 }
                 else
                 {
-                    int parsedMin = eloMin;
-                    int parsedMax = eloMax;
-                    std::string parsedEloOption = eloOptionName;
-                    if (TryParseUciEloRangeLine(line, parsedMin, parsedMax, parsedEloOption))
+                    CustomUciOption customOption;
+                    if (TryParseCustomUciOptionLine(line, customOption))
                     {
-                        hasEloRange = true;
-                        eloMin = parsedMin;
-                        eloMax = parsedMax;
-                        eloOptionName = parsedEloOption;
-                    }
-                    else
-                    {
-                        CustomUciOption customOption;
-                        if (TryParseCustomUciOptionLine(line, customOption))
+                        bool duplicate = false;
+                        for (const CustomUciOption& existing : customOptions)
                         {
-                            bool duplicate = false;
-                            for (const CustomUciOption& existing : customOptions)
+                            if (_stricmp(existing.name.c_str(), customOption.name.c_str()) == 0)
                             {
-                                if (_stricmp(existing.name.c_str(), customOption.name.c_str()) == 0)
-                                {
-                                    duplicate = true;
-                                    break;
-                                }
+                                duplicate = true;
+                                break;
                             }
-                            if (!duplicate && customOptions.size() < static_cast<size_t>(kMaxCustomOptionInputs))
-                                customOptions.push_back(customOption);
                         }
+                        if (!duplicate && customOptions.size() < static_cast<size_t>(kMaxCustomOptionInputs))
+                            customOptions.push_back(customOption);
                     }
                 }
             }
@@ -3450,6 +3448,7 @@ private:
             {
                 forceJumpEnabled_ = forceJumpCheck_ &&
                     SendMessageW(forceJumpCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                SyncForceJumpCustomOptionControls();
                 ClearSelection();
 
                 // A rule change invalidates the move currently being calculated.
@@ -3653,10 +3652,25 @@ private:
                 return 0;
             }
             int customOptionSlot = 0;
-            if (IsCustomOptionEditId(id, &customOptionSlot))
+            int customOptionIndex = -1;
+            if (IsCustomOptionCheckId(id, &customOptionSlot, &customOptionIndex))
             {
-                if (HIWORD(wParam) == EN_CHANGE && !suppressControlChangeRestart_)
-                    ApplyCustomOptionEditChange(customOptionSlot);
+                if (HIWORD(wParam) == BN_CLICKED && !suppressControlChangeRestart_)
+                    ApplyCustomOptionCheckChange(customOptionSlot, customOptionIndex);
+                return 0;
+            }
+            if (IsCustomOptionButtonId(id, &customOptionSlot, &customOptionIndex))
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    ApplyCustomOptionButton(customOptionSlot, customOptionIndex);
+                return 0;
+            }
+            if (IsCustomOptionEditId(id, &customOptionSlot, &customOptionIndex))
+            {
+                // Do not send a UCI setoption after every typed character. Commit
+                // the complete value when focus leaves the field.
+                if (HIWORD(wParam) == EN_KILLFOCUS && !suppressControlChangeRestart_)
+                    ApplyCustomOptionEditChange(customOptionSlot, customOptionIndex);
                 return 0;
             }
             if (id == ID_DEPTH_DOWN_BUTTON || id == ID_DEPTH_UP_BUTTON ||
@@ -4411,8 +4425,12 @@ private:
         {
             primaryCustomOptionLabels_[static_cast<size_t>(i)] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 45, 20, hwnd_, nullptr, instance_, nullptr);
             primaryCustomOptionEdits_[static_cast<size_t>(i)] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE + i), instance_, nullptr);
+            primaryCustomOptionChecks_[static_cast<size_t>(i)] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE + i), instance_, nullptr);
+            primaryCustomOptionButtons_[static_cast<size_t>(i)] = CreateWindowExW(0, L"BUTTON", L"Run", WS_CHILD | BS_PUSHBUTTON, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_CUSTOM_OPTION_BUTTON_BASE + i), instance_, nullptr);
             secondaryCustomOptionLabels_[static_cast<size_t>(i)] = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 45, 20, hwnd_, nullptr, instance_, nullptr);
             secondaryCustomOptionEdits_[static_cast<size_t>(i)] = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE + i), instance_, nullptr);
+            secondaryCustomOptionChecks_[static_cast<size_t>(i)] = CreateWindowExW(0, L"BUTTON", L"", WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_CUSTOM_OPTION_CHECK_BASE + i), instance_, nullptr);
+            secondaryCustomOptionButtons_[static_cast<size_t>(i)] = CreateWindowExW(0, L"BUTTON", L"Run", WS_CHILD | BS_PUSHBUTTON, 0, 0, 35, 21, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_CUSTOM_OPTION_BUTTON_BASE + i), instance_, nullptr);
         }
         cancelAnalysisButton_ = CreateWindowExW(0, L"BUTTON", L"Cancel analysis", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 112, 24, hwnd_, reinterpret_cast<HMENU>(ID_CANCEL_ANALYSIS_BUTTON), instance_, nullptr);
         cancelPlayEngineButton_ = CreateWindowExW(0, L"BUTTON", L"Cancel play engine", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 130, 24, hwnd_, reinterpret_cast<HMENU>(ID_CANCEL_PLAY_ENGINE_BUTTON), instance_, nullptr);
@@ -4722,6 +4740,8 @@ private:
 
         const int primaryStart = primaryCustomScrollOffset_;
         const int secondaryStart = secondaryCustomScrollOffset_;
+        const EngineCandidate* primaryCandidate = SelectedEngineCandidateForSlot(1);
+        const EngineCandidate* secondaryCandidate = SelectedEngineCandidateForSlot(2);
         for (int i = 0; i < kMaxCustomOptionInputs; ++i)
         {
             const bool primaryVisible = i >= primaryStart && i < primaryStart + kVisibleCustomOptionRows && i < primaryCustomOptionCount_;
@@ -4731,18 +4751,51 @@ private:
             const int primaryY = listTop + 2 + primaryRow * rowH;
             const int secondaryY = listTop + 2 + secondaryRow * rowH;
             const int labelW = std::max(20, halfCustom - editW - scrollW - 14);
+            const int primaryValueX = customInnerLeft + halfCustom - editW - scrollW - 7;
+            const int secondaryValueX = secondaryLeft + halfCustom - editW - scrollW - 7;
+
+            bool primaryIsCheck = false;
+            bool primaryIsButton = false;
+            if (primaryVisible && primaryCandidate && i < static_cast<int>(primaryCandidate->customOptions.size()))
+            {
+                const CustomUciOption& option = primaryCandidate->customOptions[static_cast<size_t>(i)];
+                primaryIsCheck = CustomOptionIsType(option, "check");
+                primaryIsButton = CustomOptionIsType(option, "button");
+            }
+            bool secondaryIsCheck = false;
+            bool secondaryIsButton = false;
+            if (secondaryVisible && secondaryCandidate && i < static_cast<int>(secondaryCandidate->customOptions.size()))
+            {
+                const CustomUciOption& option = secondaryCandidate->customOptions[static_cast<size_t>(i)];
+                secondaryIsCheck = CustomOptionIsType(option, "check");
+                secondaryIsButton = CustomOptionIsType(option, "button");
+            }
 
             move(primaryCustomOptionLabels_[static_cast<size_t>(i)], customInnerLeft + 6, primaryY + 1, labelW, 20);
-            move(primaryCustomOptionEdits_[static_cast<size_t>(i)], customInnerLeft + halfCustom - editW - scrollW - 7, primaryY, editW, 21);
+            move(primaryCustomOptionEdits_[static_cast<size_t>(i)], primaryValueX, primaryY, editW, 21);
+            move(primaryCustomOptionChecks_[static_cast<size_t>(i)], primaryValueX + 14, primaryY, 24, 21);
+            move(primaryCustomOptionButtons_[static_cast<size_t>(i)], primaryValueX, primaryY, editW, 21);
             FitCustomOptionLabelFont(primaryCustomOptionLabels_[static_cast<size_t>(i)], labelW, 20);
             ShowWindow(primaryCustomOptionLabels_[static_cast<size_t>(i)], primaryVisible ? SW_SHOW : SW_HIDE);
-            ShowWindow(primaryCustomOptionEdits_[static_cast<size_t>(i)], primaryVisible ? SW_SHOW : SW_HIDE);
+            ShowWindow(primaryCustomOptionEdits_[static_cast<size_t>(i)],
+                (primaryVisible && !primaryIsCheck && !primaryIsButton) ? SW_SHOW : SW_HIDE);
+            ShowWindow(primaryCustomOptionChecks_[static_cast<size_t>(i)],
+                (primaryVisible && primaryIsCheck) ? SW_SHOW : SW_HIDE);
+            ShowWindow(primaryCustomOptionButtons_[static_cast<size_t>(i)],
+                (primaryVisible && primaryIsButton) ? SW_SHOW : SW_HIDE);
 
             move(secondaryCustomOptionLabels_[static_cast<size_t>(i)], secondaryLeft + 6, secondaryY + 1, labelW, 20);
-            move(secondaryCustomOptionEdits_[static_cast<size_t>(i)], secondaryLeft + halfCustom - editW - scrollW - 7, secondaryY, editW, 21);
+            move(secondaryCustomOptionEdits_[static_cast<size_t>(i)], secondaryValueX, secondaryY, editW, 21);
+            move(secondaryCustomOptionChecks_[static_cast<size_t>(i)], secondaryValueX + 14, secondaryY, 24, 21);
+            move(secondaryCustomOptionButtons_[static_cast<size_t>(i)], secondaryValueX, secondaryY, editW, 21);
             FitCustomOptionLabelFont(secondaryCustomOptionLabels_[static_cast<size_t>(i)], labelW, 20);
             ShowWindow(secondaryCustomOptionLabels_[static_cast<size_t>(i)], secondaryVisible ? SW_SHOW : SW_HIDE);
-            ShowWindow(secondaryCustomOptionEdits_[static_cast<size_t>(i)], secondaryVisible ? SW_SHOW : SW_HIDE);
+            ShowWindow(secondaryCustomOptionEdits_[static_cast<size_t>(i)],
+                (secondaryVisible && !secondaryIsCheck && !secondaryIsButton) ? SW_SHOW : SW_HIDE);
+            ShowWindow(secondaryCustomOptionChecks_[static_cast<size_t>(i)],
+                (secondaryVisible && secondaryIsCheck) ? SW_SHOW : SW_HIDE);
+            ShowWindow(secondaryCustomOptionButtons_[static_cast<size_t>(i)],
+                (secondaryVisible && secondaryIsButton) ? SW_SHOW : SW_HIDE);
         }
 
         UpdateMoveNavButtons();
@@ -6427,6 +6480,23 @@ private:
         for (HWND edit : secondaryCustomOptionEdits_)
             if (edit)
                 EnableWindow(edit, engineConfigEnabled);
+        for (HWND check : primaryCustomOptionChecks_)
+            if (check)
+                EnableWindow(check, engineConfigEnabled);
+        for (HWND check : secondaryCustomOptionChecks_)
+            if (check)
+                EnableWindow(check, engineConfigEnabled);
+
+        // UCI button options are one-shot commands. Their handler checks that all
+        // engine workers are idle before sending, so the control remains available
+        // and can explain why it cannot run during an active search.
+        const BOOL customButtonEnabled = engineConfigEnabled;
+        for (HWND button : primaryCustomOptionButtons_)
+            if (button)
+                EnableWindow(button, customButtonEnabled);
+        for (HWND button : secondaryCustomOptionButtons_)
+            if (button)
+                EnableWindow(button, customButtonEnabled);
 
         EnableWindow(showLinesCheck_, (haveEngines && analysisCompatible && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (linesCountEdit_)
@@ -6952,21 +7022,103 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
-    bool IsCustomOptionEditId(int id, int* outSlot = nullptr) const
+    bool IsCustomOptionEditId(int id, int* outSlot = nullptr, int* outIndex = nullptr) const
     {
         if (id >= ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE && id < ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE + kMaxCustomOptionInputs)
         {
-            if (outSlot)
-                *outSlot = 1;
+            if (outSlot) *outSlot = 1;
+            if (outIndex) *outIndex = id - ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE;
             return true;
         }
         if (id >= ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE && id < ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE + kMaxCustomOptionInputs)
         {
-            if (outSlot)
-                *outSlot = 2;
+            if (outSlot) *outSlot = 2;
+            if (outIndex) *outIndex = id - ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE;
             return true;
         }
         return false;
+    }
+
+    bool IsCustomOptionCheckId(int id, int* outSlot = nullptr, int* outIndex = nullptr) const
+    {
+        if (id >= ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE && id < ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE + kMaxCustomOptionInputs)
+        {
+            if (outSlot) *outSlot = 1;
+            if (outIndex) *outIndex = id - ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE;
+            return true;
+        }
+        if (id >= ID_SECONDARY_CUSTOM_OPTION_CHECK_BASE && id < ID_SECONDARY_CUSTOM_OPTION_CHECK_BASE + kMaxCustomOptionInputs)
+        {
+            if (outSlot) *outSlot = 2;
+            if (outIndex) *outIndex = id - ID_SECONDARY_CUSTOM_OPTION_CHECK_BASE;
+            return true;
+        }
+        return false;
+    }
+
+    bool IsCustomOptionButtonId(int id, int* outSlot = nullptr, int* outIndex = nullptr) const
+    {
+        if (id >= ID_PRIMARY_CUSTOM_OPTION_BUTTON_BASE && id < ID_PRIMARY_CUSTOM_OPTION_BUTTON_BASE + kMaxCustomOptionInputs)
+        {
+            if (outSlot) *outSlot = 1;
+            if (outIndex) *outIndex = id - ID_PRIMARY_CUSTOM_OPTION_BUTTON_BASE;
+            return true;
+        }
+        if (id >= ID_SECONDARY_CUSTOM_OPTION_BUTTON_BASE && id < ID_SECONDARY_CUSTOM_OPTION_BUTTON_BASE + kMaxCustomOptionInputs)
+        {
+            if (outSlot) *outSlot = 2;
+            if (outIndex) *outIndex = id - ID_SECONDARY_CUSTOM_OPTION_BUTTON_BASE;
+            return true;
+        }
+        return false;
+    }
+
+    static bool CustomOptionIsType(const CustomUciOption& option, const char* type)
+    {
+        return _stricmp(option.type.c_str(), type) == 0;
+    }
+
+    static bool CustomOptionIsForceJump(const CustomUciOption& option)
+    {
+        return _stricmp(option.name.c_str(), "ForceJump") == 0;
+    }
+
+    static bool ParseUciCheckValue(const std::string& text, bool fallback)
+    {
+        std::string lower = TrimAscii(text);
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+            });
+        if (lower == "true" || lower == "1" || lower == "yes" || lower == "on")
+            return true;
+        if (lower == "false" || lower == "0" || lower == "no" || lower == "off")
+            return false;
+        return fallback;
+    }
+
+    std::string CustomOptionOverrideKey(int slot, const CustomUciOption& option) const
+    {
+        const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+        std::string path = candidate ? WideToUtf8(candidate->path) : std::string{};
+        std::string name = option.name;
+        std::transform(path.begin(), path.end(), path.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+            });
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+            });
+        return std::to_string(slot) + "\n" + path + "\n" + name;
+    }
+
+    std::string CustomOptionValueForRefresh(int slot, const CustomUciOption& option) const
+    {
+        const auto it = customOptionOverrides_.find(CustomOptionOverrideKey(slot, option));
+        return it != customOptionOverrides_.end() ? it->second : option.defaultValue;
+    }
+
+    void StoreCustomOptionOverride(int slot, const CustomUciOption& option, const std::string& value)
+    {
+        customOptionOverrides_[CustomOptionOverrideKey(slot, option)] = value;
     }
 
     const EngineCandidate* SelectedEngineCandidateForSlot(int slot) const
@@ -7790,22 +7942,42 @@ private:
             return options;
 
         const auto& edits = slot == 2 ? secondaryCustomOptionEdits_ : primaryCustomOptionEdits_;
+        const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
         const int count = std::min(static_cast<int>(candidate->customOptions.size()), kMaxCustomOptionInputs);
-        wchar_t buffer[256]{};
+        wchar_t buffer[512]{};
 
         for (int i = 0; i < count; ++i)
         {
-            const HWND edit = edits[static_cast<size_t>(i)];
-            if (!edit)
+            const CustomUciOption& option = candidate->customOptions[static_cast<size_t>(i)];
+
+            // A UCI button is a one-shot action and must never fire automatically
+            // during startup/reload/config application. It is sent only from the
+            // visible Run button. ForceJump is sent by every Checkers search from
+            // the Board Configurator's synchronized rule state.
+            if (CustomOptionIsType(option, "button") || CustomOptionIsForceJump(option))
                 continue;
 
-            buffer[0] = L'\0';
-            GetWindowTextW(edit, buffer, static_cast<int>(_countof(buffer)));
-            std::string value = TrimAscii(WideToUtf8(buffer));
-            if (value.empty())
-                value = candidate->customOptions[static_cast<size_t>(i)].defaultValue;
+            std::string value;
+            if (CustomOptionIsType(option, "check"))
+            {
+                const HWND check = checks[static_cast<size_t>(i)];
+                const bool checked = check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                value = checked ? "true" : "false";
+            }
+            else
+            {
+                const HWND edit = edits[static_cast<size_t>(i)];
+                if (!edit)
+                    continue;
 
-            options.push_back({ candidate->customOptions[static_cast<size_t>(i)].name, value });
+                buffer[0] = L'\0';
+                GetWindowTextW(edit, buffer, static_cast<int>(_countof(buffer)));
+                value = TrimAscii(WideToUtf8(buffer));
+                if (value.empty())
+                    value = option.defaultValue;
+            }
+
+            options.push_back({ option.name, value });
         }
 
         return options;
@@ -7870,10 +8042,14 @@ private:
         for (int i = 0; i < kMaxCustomOptionInputs; ++i)
         {
             if (WindowContainsScreenPoint(primaryCustomOptionLabels_[static_cast<size_t>(i)], screenPoint) ||
-                WindowContainsScreenPoint(primaryCustomOptionEdits_[static_cast<size_t>(i)], screenPoint))
+                WindowContainsScreenPoint(primaryCustomOptionEdits_[static_cast<size_t>(i)], screenPoint) ||
+                WindowContainsScreenPoint(primaryCustomOptionChecks_[static_cast<size_t>(i)], screenPoint) ||
+                WindowContainsScreenPoint(primaryCustomOptionButtons_[static_cast<size_t>(i)], screenPoint))
                 return 1;
             if (WindowContainsScreenPoint(secondaryCustomOptionLabels_[static_cast<size_t>(i)], screenPoint) ||
-                WindowContainsScreenPoint(secondaryCustomOptionEdits_[static_cast<size_t>(i)], screenPoint))
+                WindowContainsScreenPoint(secondaryCustomOptionEdits_[static_cast<size_t>(i)], screenPoint) ||
+                WindowContainsScreenPoint(secondaryCustomOptionChecks_[static_cast<size_t>(i)], screenPoint) ||
+                WindowContainsScreenPoint(secondaryCustomOptionButtons_[static_cast<size_t>(i)], screenPoint))
                 return 2;
         }
 
@@ -8001,6 +8177,8 @@ private:
                 const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
                 const auto& labels = slot == 2 ? secondaryCustomOptionLabels_ : primaryCustomOptionLabels_;
                 const auto& edits = slot == 2 ? secondaryCustomOptionEdits_ : primaryCustomOptionEdits_;
+                const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+                const auto& buttons = slot == 2 ? secondaryCustomOptionButtons_ : primaryCustomOptionButtons_;
                 int& countOut = slot == 2 ? secondaryCustomOptionCount_ : primaryCustomOptionCount_;
                 int& offsetOut = slot == 2 ? secondaryCustomScrollOffset_ : primaryCustomScrollOffset_;
                 countOut = candidate ? std::min(static_cast<int>(candidate->customOptions.size()), kMaxCustomOptionInputs) : 0;
@@ -8010,7 +8188,9 @@ private:
                 {
                     const HWND label = labels[static_cast<size_t>(i)];
                     const HWND edit = edits[static_cast<size_t>(i)];
-                    if (!label || !edit)
+                    const HWND check = checks[static_cast<size_t>(i)];
+                    const HWND button = buttons[static_cast<size_t>(i)];
+                    if (!label || !edit || !check || !button)
                         continue;
 
                     if (i < countOut)
@@ -8019,18 +8199,38 @@ private:
                         const std::wstring labelText = CompactCustomOptionLabel(option);
                         SetWindowTextW(label, labelText.c_str());
                         FitCustomOptionLabelFontToCurrentRect(label);
-                        const std::wstring valueText = Utf8ToWide(option.defaultValue);
-                        SetWindowTextW(edit, valueText.c_str());
+
+                        if (CustomOptionIsType(option, "check"))
+                        {
+                            const bool checked = CustomOptionIsForceJump(option)
+                                ? forceJumpEnabled_
+                                : ParseUciCheckValue(CustomOptionValueForRefresh(slot, option), false);
+                            SendMessageW(check, BM_SETCHECK, checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                            SetWindowTextW(edit, L"");
+                        }
+                        else if (CustomOptionIsType(option, "button"))
+                        {
+                            SetWindowTextW(button, L"Run");
+                            SetWindowTextW(edit, L"");
+                        }
+                        else
+                        {
+                            const std::wstring valueText = Utf8ToWide(CustomOptionValueForRefresh(slot, option));
+                            SetWindowTextW(edit, valueText.c_str());
+                        }
                     }
                     else
                     {
                         SetWindowTextW(label, L"");
                         FitCustomOptionLabelFontToCurrentRect(label);
                         SetWindowTextW(edit, L"");
+                        SendMessageW(check, BM_SETCHECK, BST_UNCHECKED, 0);
                     }
 
                     ShowWindow(label, SW_HIDE);
                     ShowWindow(edit, SW_HIDE);
+                    ShowWindow(check, SW_HIDE);
+                    ShowWindow(button, SW_HIDE);
                 }
             };
 
@@ -8056,12 +8256,128 @@ private:
         }
     }
 
-    void ApplyCustomOptionEditChange(int slot)
+    void SyncForceJumpCustomOptionControls()
     {
+        const bool previousSuppress = suppressControlChangeRestart_;
+        suppressControlChangeRestart_ = true;
+        for (int slot = 1; slot <= 2; ++slot)
+        {
+            const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+            if (!candidate)
+                continue;
+            const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+            const int count = std::min(static_cast<int>(candidate->customOptions.size()), kMaxCustomOptionInputs);
+            for (int i = 0; i < count; ++i)
+            {
+                if (CustomOptionIsForceJump(candidate->customOptions[static_cast<size_t>(i)]))
+                    SendMessageW(checks[static_cast<size_t>(i)], BM_SETCHECK,
+                        forceJumpEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+            }
+        }
+        suppressControlChangeRestart_ = previousSuppress;
+    }
+
+    void ApplyCustomOptionValueChange(int slot, int index)
+    {
+        const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+        if (!candidate || index < 0 || index >= static_cast<int>(candidate->customOptions.size()))
+            return;
+
+        const CustomUciOption& option = candidate->customOptions[static_cast<size_t>(index)];
+        if (CustomOptionIsForceJump(option))
+        {
+            const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+            const HWND check = checks[static_cast<size_t>(index)];
+            const bool enabled = check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            if (forceJumpCheck_)
+                SendMessageW(forceJumpCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+            SendMessageW(hwnd_, WM_COMMAND, MAKEWPARAM(ID_FORCE_JUMP_CHECK, BN_CLICKED),
+                reinterpret_cast<LPARAM>(forceJumpCheck_));
+            return;
+        }
+
+        std::string committedValue;
+        if (CustomOptionIsType(option, "check"))
+        {
+            const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+            const HWND check = checks[static_cast<size_t>(index)];
+            committedValue = (check && SendMessageW(check, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                ? "true" : "false";
+        }
+        else
+        {
+            const auto& edits = slot == 2 ? secondaryCustomOptionEdits_ : primaryCustomOptionEdits_;
+            wchar_t text[512]{};
+            if (edits[static_cast<size_t>(index)])
+                GetWindowTextW(edits[static_cast<size_t>(index)], text, static_cast<int>(_countof(text)));
+            committedValue = TrimAscii(WideToUtf8(text));
+            if (committedValue.empty())
+                committedValue = option.defaultValue;
+        }
+        StoreCustomOptionOverride(slot, option, committedValue);
+
+        // Changing a UCI option under a running search is unsafe for many engines.
+        // If a worker is active, reload processes asynchronously; the new controls
+        // are applied after readyok. Otherwise apply immediately.
+        if (!EngineLifecycleWorkersIdle() || fullEngineRestartPending_)
+        {
+            RequestFullEngineRestartDeferred(
+                L"custom UCI option changed: " + Utf8ToWide(option.name),
+                true, 50, AppModeUsesPlayingEngine(appMode_),
+                AppModeUsesDedicatedAnalysis(appMode_));
+            return;
+        }
+
         ApplyUciConfigToEngineSlot(slot);
-        if ((slot == 2 && UseSecondaryForAnalysisSelection()) || (slot == 1 && !UseSecondaryForAnalysisSelection()))
+        if ((slot == 2 && UseSecondaryForAnalysisSelection()) ||
+            (slot == 1 && !UseSecondaryForAnalysisSelection()))
             ApplyUciConfigToAnalysisEngine();
+        engineStatusText_ = L"Applied custom UCI option: " + Utf8ToWide(option.name);
         UpdateGameStatus();
+    }
+
+    void ApplyCustomOptionEditChange(int slot, int index)
+    {
+        ApplyCustomOptionValueChange(slot, index);
+    }
+
+    void ApplyCustomOptionCheckChange(int slot, int index)
+    {
+        ApplyCustomOptionValueChange(slot, index);
+    }
+
+    void ApplyCustomOptionButton(int slot, int index)
+    {
+        const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+        if (!candidate || index < 0 || index >= static_cast<int>(candidate->customOptions.size()))
+            return;
+        const CustomUciOption& option = candidate->customOptions[static_cast<size_t>(index)];
+        if (!CustomOptionIsType(option, "button"))
+            return;
+
+        if (!EngineLifecycleWorkersIdle() || fullEngineRestartPending_)
+        {
+            engineStatusText_ = L"Custom UCI button is available after the active search stops: ";
+            engineStatusText_ += Utf8ToWide(option.name);
+            UpdateGameStatus();
+            return;
+        }
+
+        const std::vector<std::pair<std::string, std::string>> command = { { option.name, std::string{} } };
+        StockfishEngine* target = slot == 2 ? &secondaryEngine_ : &engine_;
+        bool applied = target && target->IsRunning() && target->ApplyUciOptions(command);
+        if ((slot == 2 && UseSecondaryForAnalysisSelection()) ||
+            (slot == 1 && !UseSecondaryForAnalysisSelection()))
+        {
+            if (analysisEngine_.IsRunning())
+                applied = analysisEngine_.ApplyUciOptions(command) && applied;
+        }
+
+        engineStatusText_ = applied
+            ? L"Ran custom UCI button: " + Utf8ToWide(option.name)
+            : L"Failed to run custom UCI button: " + Utf8ToWide(option.name);
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     void ApplyUciConfigToEngineSlot(int slot)
@@ -32355,8 +32671,13 @@ private:
     std::wstring startupPendingSecondarySelectionPath_;
     std::array<HWND, kMaxCustomOptionInputs> primaryCustomOptionLabels_{};
     std::array<HWND, kMaxCustomOptionInputs> primaryCustomOptionEdits_{};
+    std::array<HWND, kMaxCustomOptionInputs> primaryCustomOptionChecks_{};
+    std::array<HWND, kMaxCustomOptionInputs> primaryCustomOptionButtons_{};
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionLabels_{};
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionEdits_{};
+    std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionChecks_{};
+    std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionButtons_{};
+    std::unordered_map<std::string, std::string> customOptionOverrides_;
     std::array<HFONT, kCustomOptionLabelFontCount> customOptionLabelFonts_{};
     HWND drawsCheck_ = nullptr;
     HWND cancelAnalysisButton_ = nullptr;
