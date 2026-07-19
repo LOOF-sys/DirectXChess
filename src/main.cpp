@@ -98,10 +98,16 @@
 // - mirrors ForceJump in the custom menu while keeping the Board Configurator authoritative
 // - supports up to 64 advertised custom options per engine with scrolling
 // - applies text/check options on commit instead of on every keystroke and never auto-presses buttons
+// v88 completed-animation repaint and 64-square Checkers transport repair:
+// - guarantees one final redraw when a live piece or smooth-eval animation finishes
+// - prevents an internally applied engine move from remaining visually on its source square
+// - logs the exact before/after PDN-FEN whenever a 4checkers bestmove is applied
+// - serializes every checker on all 64 physical squares to 4checkers position commands
+// - accepts/applies algebraic light-square moves while preserving normal numeric PDN on dark squares
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v87_FullCustomUciOptions_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v88_64SquareCheckersTransport_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -3284,17 +3290,30 @@ private:
             return 0;
 
         case WM_TIMER:
+        {
             UpdateGameClockFromTick();
+
+            // UpdateLiveAnimations() clears its active flags as soon as an animation
+            // reaches the end. Remember the pre-update state so this timer still
+            // invalidates once more and paints the authoritative completed board /
+            // exact final evaluation. Without this last repaint, a very short engine
+            // move animation could remain visually frozen at its source square even
+            // though the internal PDN position and move history had already advanced.
+            const bool pieceAnimationWasActive = livePieceAnimationActive_;
+            const bool smoothEvalWasAnimating = smoothEvalAnimating_;
             UpdateLiveAnimations();
+
             TryApplyPendingFullEngineRestart();
             TryApplyPendingPlayEngineRestart();
             TryApplyPendingAnalysisEngineRestart();
             TryApplyPendingAnalysisRestart();
             if (engineThinking_ || IsClockEnabled() || fullEngineRestartPending_ ||
                 analysisEngineRestartPending_ || analysisRestartPending_ ||
-                livePieceAnimationActive_ || smoothEvalAnimating_)
+                livePieceAnimationActive_ || smoothEvalAnimating_ ||
+                pieceAnimationWasActive || smoothEvalWasAnimating)
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
+        }
 
         case WM_VSCROLL:
             if (HandleCustomOptionScroll(reinterpret_cast<HWND>(lParam), LOWORD(wParam)))
@@ -13580,9 +13599,6 @@ private:
         {
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                if (!IsCheckersPlayableSquare(destination))
-                    return false;
-
                 selected_ = playableDragFrom_;
                 selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
                 if (const CheckersMove* shown = FindSelectedCheckersMove(destination))
@@ -13595,12 +13611,11 @@ private:
                 if (BuildCustomCheckersJumpFromEndpoints(playableDragFrom_, destination, jump))
                     return ApplyCustomCheckersMove(jump);
 
-                const int fromNumber = CheckersSquareNumber(playableDragFrom_);
-                const int toNumber = CheckersSquareNumber(destination);
-                if (fromNumber <= 0 || toNumber <= 0)
-                    return false;
+                CheckersMove arbitrary{};
+                arbitrary.path = { playableDragFrom_, destination };
+                arbitrary.capture = false;
                 return ApplyArbitraryMove(playableDragFrom_, destination,
-                    std::to_string(fromNumber) + "-" + std::to_string(toNumber));
+                    CheckersMoveToPdn(arbitrary));
             }
 
             return ApplyArbitraryMove(playableDragFrom_, destination,
@@ -14004,26 +14019,23 @@ private:
             bool applied = false;
             if (boardVariant_ == BoardVariant::Checkers)
             {
-                if (IsCheckersPlayableSquare(clicked))
+                if (const CheckersMove* shown = FindSelectedCheckersMove(clicked))
                 {
-                    if (const CheckersMove* shown = FindSelectedCheckersMove(clicked))
-                    {
-                        const CheckersMove chosen = *shown;
-                        applied = ApplyCustomCheckersMove(chosen);
-                    }
+                    const CheckersMove chosen = *shown;
+                    applied = ApplyCustomCheckersMove(chosen);
+                }
+                else
+                {
+                    CheckersMove jump{};
+                    if (BuildCustomCheckersJumpFromEndpoints(from, clicked, jump))
+                        applied = ApplyCustomCheckersMove(jump);
                     else
                     {
-                        CheckersMove jump{};
-                        if (BuildCustomCheckersJumpFromEndpoints(from, clicked, jump))
-                            applied = ApplyCustomCheckersMove(jump);
-                        else
-                        {
-                            const int fromNumber = CheckersSquareNumber(from);
-                            const int toNumber = CheckersSquareNumber(clicked);
-                            if (fromNumber > 0 && toNumber > 0)
-                                applied = ApplyArbitraryMove(from, clicked,
-                                    std::to_string(fromNumber) + "-" + std::to_string(toNumber));
-                        }
+                        CheckersMove arbitrary{};
+                        arbitrary.path = { from, clicked };
+                        arbitrary.capture = false;
+                        applied = ApplyArbitraryMove(from, clicked,
+                            CheckersMoveToPdn(arbitrary));
                     }
                 }
             }
@@ -14502,6 +14514,51 @@ private:
         return Square{ row, col };
     }
 
+    static std::string CheckersCoordinate(Square square)
+    {
+        if (!square.valid())
+            return {};
+        std::string text;
+        text.push_back(static_cast<char>('a' + square.col));
+        text.push_back(static_cast<char>('8' - square.row));
+        return text;
+    }
+
+    static std::string CheckersPlacementToken(Square square)
+    {
+        const int pdn = CheckersSquareNumber(square);
+        return pdn > 0 ? std::to_string(pdn) : CheckersCoordinate(square);
+    }
+
+    static bool TryParseCheckersPlacementToken(const std::wstring& rawToken, Square& square)
+    {
+        square = {};
+        const std::wstring token = TrimWideText(rawToken);
+        if (token.empty())
+            return false;
+
+        if (token[0] == L'@')
+        {
+            wchar_t* end = nullptr;
+            const long physical = wcstol(token.c_str() + 1, &end, 10);
+            if (!end || end == token.c_str() + 1 || *end != L'\0' || physical < 1 || physical > 64)
+                return false;
+            const int index = static_cast<int>(physical - 1);
+            square = Square{ index / 8, index % 8 };
+            return square.valid();
+        }
+
+        wchar_t* end = nullptr;
+        const long number = wcstol(token.c_str(), &end, 10);
+        if (end && end != token.c_str() && *end == L'\0')
+        {
+            square = CheckersSquareFromNumber(static_cast<int>(number));
+            return square.valid();
+        }
+
+        return TryParseBoardCoordinate(token, square);
+    }
+
     static int CheckersMaterialValue(PieceType type)
     {
         if (type == PieceType::Pawn)
@@ -14532,13 +14589,25 @@ private:
     {
         if (!move.valid())
             return {};
+
+        // Preserve ordinary PDN for a path wholly on the standard 32-square
+        // complex. The 4checkers custom64 protocol requires algebraic coordinates
+        // for the entire path when even one landing belongs to the other square
+        // colour, for example c8-d7 or c8xa6.
+        bool allStandardPdnSquares = true;
+        for (Square square : move.path)
+            allStandardPdnSquares = allStandardPdnSquares && IsCheckersPlayableSquare(square);
+
         std::ostringstream out;
         const char separator = move.capture ? 'x' : '-';
         for (size_t i = 0; i < move.path.size(); ++i)
         {
             if (i > 0)
                 out << separator;
-            out << CheckersSquareNumber(move.path[i]);
+            if (allStandardPdnSquares)
+                out << CheckersSquareNumber(move.path[i]);
+            else
+                out << CheckersCoordinate(move.path[i]);
         }
         return out.str();
     }
@@ -14573,14 +14642,7 @@ private:
                 return false;
 
             Square square{};
-            wchar_t* numericEnd = nullptr;
-            const long number = wcstol(part.c_str(), &numericEnd, 10);
-            if (numericEnd && *numericEnd == L'\0' && numericEnd != part.c_str())
-                square = CheckersSquareFromNumber(static_cast<int>(number));
-            else if (!TryParseBoardCoordinate(part, square))
-                return false;
-
-            if (!IsCheckersPlayableSquare(square))
+            if (!TryParseCheckersPlacementToken(part, square))
                 return false;
             path.push_back(square);
             if (end == std::wstring::npos)
@@ -14643,7 +14705,17 @@ private:
     static bool VariantMoveTextEqual(const std::string& a, const std::string& b, BoardVariant variant)
     {
         if (variant == BoardVariant::Checkers)
-            return NormalizeVariantMoveToken(a) == NormalizeVariantMoveToken(b);
+        {
+            std::vector<Square> pathA;
+            std::vector<Square> pathB;
+            bool captureA = false;
+            bool captureB = false;
+            if (TryParseCheckersPathToken(Utf8ToWide(a), pathA, captureA) &&
+                TryParseCheckersPathToken(Utf8ToWide(b), pathB, captureB))
+            {
+                return captureA == captureB && pathA == pathB;
+            }
+        }
         return NormalizeVariantMoveToken(a) == NormalizeVariantMoveToken(b);
     }
 
@@ -14668,7 +14740,7 @@ private:
 
             const Square jumped{ from.row + direction[0], from.col + direction[1] };
             const Square landing{ from.row + direction[0] * 2, from.col + direction[1] * 2 };
-            if (!jumped.valid() || !landing.valid() || !IsCheckersPlayableSquare(landing))
+            if (!jumped.valid() || !landing.valid())
                 continue;
             const Piece victim = state[jumped.row][jumped.col];
             if (!IsCheckersPiece(victim) || victim.color == moving.color)
@@ -14754,7 +14826,7 @@ private:
                     if (piece.type == PieceType::Pawn && direction[0] != forward)
                         continue;
                     const Square to{ row + direction[0], col + direction[1] };
-                    if (!IsCheckersPlayableSquare(to) || state[to.row][to.col].type != PieceType::None)
+                    if (!to.valid() || state[to.row][to.col].type != PieceType::None)
                         continue;
                     CheckersMove move{};
                     move.path = { Square{ row, col }, to };
@@ -14836,7 +14908,7 @@ private:
     bool BuildCustomCheckersJumpFromEndpoints(Square from, Square to, CheckersMove& out) const
     {
         out = CheckersMove{};
-        if (!from.valid() || !to.valid() || !IsCheckersPlayableSquare(to))
+        if (!from.valid() || !to.valid())
             return false;
 
         const Piece moving = board_[from.row][from.col];
@@ -14907,32 +14979,48 @@ private:
     std::string BuildCheckersPdnFen(const Board& state, PieceColor turn) const
     {
         std::ostringstream out;
-        out << (turn == PieceColor::Black ? 'B' : 'W') << ":W";
-        bool first = true;
-        for (int number = 1; number <= 32; ++number)
-        {
-            const Square square = CheckersSquareFromNumber(number);
-            const Piece piece = state[square.row][square.col];
-            if (piece.color != PieceColor::White || !IsCheckersPiece(piece))
-                continue;
-            if (!first) out << ',';
-            if (piece.type == PieceType::King) out << 'K';
-            out << number;
-            first = false;
-        }
-        out << ":B";
-        first = true;
-        for (int number = 1; number <= 32; ++number)
-        {
-            const Square square = CheckersSquareFromNumber(number);
-            const Piece piece = state[square.row][square.col];
-            if (piece.color != PieceColor::Black || !IsCheckersPiece(piece))
-                continue;
-            if (!first) out << ',';
-            if (piece.type == PieceType::King) out << 'K';
-            out << number;
-            first = false;
-        }
+        out << (turn == PieceColor::Black ? 'B' : 'W');
+
+        auto appendColor = [&](PieceColor color, char section)
+            {
+                out << ':' << section;
+                bool first = true;
+                auto appendPiece = [&](Square square, const Piece& piece)
+                    {
+                        if (!first)
+                            out << ',';
+                        if (piece.type == PieceType::King)
+                            out << 'K';
+                        out << CheckersPlacementToken(square);
+                        first = false;
+                    };
+
+                // Keep legacy positions byte-compatible: ordinary dark-square pieces
+                // remain numeric PDN 1..32 in ascending order. Then append every piece
+                // on the other square-colour complex using physical coordinates.
+                for (int number = 1; number <= 32; ++number)
+                {
+                    const Square square = CheckersSquareFromNumber(number);
+                    const Piece piece = state[square.row][square.col];
+                    if (piece.color == color && IsCheckersPiece(piece))
+                        appendPiece(square, piece);
+                }
+                for (int row = 0; row < 8; ++row)
+                {
+                    for (int col = 0; col < 8; ++col)
+                    {
+                        const Square square{ row, col };
+                        if (IsCheckersPlayableSquare(square))
+                            continue;
+                        const Piece piece = state[row][col];
+                        if (piece.color == color && IsCheckersPiece(piece))
+                            appendPiece(square, piece);
+                    }
+                }
+            };
+
+        appendColor(PieceColor::White, 'W');
+        appendColor(PieceColor::Black, 'B');
         return out.str();
     }
 
@@ -14952,6 +15040,14 @@ private:
 
         bool sawWhite = false;
         bool sawBlack = false;
+        auto place = [&](PieceColor color, PieceType type, Square square)
+            {
+                if (!square.valid() || outBoard[square.row][square.col].type != PieceType::None)
+                    return false;
+                outBoard[square.row][square.col] = Piece{ type, color };
+                return true;
+            };
+
         size_t start = 2;
         while (start <= fen.size())
         {
@@ -14964,12 +15060,13 @@ private:
                 if (sideToken != 'W' && sideToken != 'B')
                     return false;
                 const PieceColor color = sideToken == 'W' ? PieceColor::White : PieceColor::Black;
-                if (color == PieceColor::White)
-                    sawWhite = true;
-                else
-                    sawBlack = true;
+                if ((color == PieceColor::White && sawWhite) ||
+                    (color == PieceColor::Black && sawBlack))
+                    return false;
+                sawWhite = sawWhite || color == PieceColor::White;
+                sawBlack = sawBlack || color == PieceColor::Black;
 
-                std::string pieces = field.substr(1);
+                const std::string pieces = field.substr(1);
                 size_t pieceStart = 0;
                 while (pieceStart <= pieces.size())
                 {
@@ -14988,21 +15085,42 @@ private:
                         if (token.empty())
                             return false;
 
-                        char* numericEnd = nullptr;
-                        const long number = std::strtol(token.c_str(), &numericEnd, 10);
-                        if (!numericEnd || numericEnd == token.c_str() || *numericEnd != '\0' ||
-                            number < 1 || number > 32)
+                        // Standard numeric ranges remain supported for imported PDN,
+                        // while coordinate and @physical placements are single-square
+                        // custom64 extensions understood by the 4checkers engine.
+                        const size_t dash = token.find('-');
+                        const bool numericRange = dash != std::string::npos &&
+                            token.find_first_not_of("0123456789-") == std::string::npos;
+                        if (numericRange)
                         {
-                            return false;
+                            if (token.find('-', dash + 1) != std::string::npos)
+                                return false;
+                            char* firstEnd = nullptr;
+                            char* lastEnd = nullptr;
+                            const std::string firstText = token.substr(0, dash);
+                            const std::string lastText = token.substr(dash + 1);
+                            const long first = std::strtol(firstText.c_str(), &firstEnd, 10);
+                            const long last = std::strtol(lastText.c_str(), &lastEnd, 10);
+                            if (!firstEnd || firstEnd == firstText.c_str() || *firstEnd != '\0' ||
+                                !lastEnd || lastEnd == lastText.c_str() || *lastEnd != '\0' ||
+                                first < 1 || last > 32 || first > last)
+                                return false;
+                            for (long number = first; number <= last; ++number)
+                            {
+                                if (!place(color, king ? PieceType::King : PieceType::Pawn,
+                                    CheckersSquareFromNumber(static_cast<int>(number))))
+                                    return false;
+                            }
                         }
-
-                        const Square square = CheckersSquareFromNumber(static_cast<int>(number));
-                        if (!square.valid() || outBoard[square.row][square.col].type != PieceType::None)
-                            return false;
-                        outBoard[square.row][square.col] = Piece{
-                            king ? PieceType::King : PieceType::Pawn,
-                            color
-                        };
+                        else
+                        {
+                            Square square{};
+                            if (!TryParseCheckersPlacementToken(Utf8ToWide(token), square) ||
+                                !place(color, king ? PieceType::King : PieceType::Pawn, square))
+                            {
+                                return false;
+                            }
+                        }
                     }
 
                     if (pieceEnd == std::string::npos)
@@ -15056,11 +15174,18 @@ private:
 
     void CancelLivePieceAnimation()
     {
+        const bool wasActive = livePieceAnimationActive_;
         livePieceAnimationActive_ = false;
         livePieceAnimationPiece_ = Piece{};
         livePieceAnimationFrom_ = {};
         livePieceAnimationTo_ = {};
         livePieceAnimationPath_.clear();
+
+        // Some cancellation paths run outside WM_TIMER (board reset, navigation,
+        // mode/rule changes). Make the final authoritative board visible immediately
+        // instead of leaving the last temporary animation base board on screen.
+        if (wasActive && hwnd_ && !closing_.load())
+            InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
     FogVisibilityMask BuildFogVisibilityMask(const Board& state, PieceColor perspective) const
@@ -15465,12 +15590,15 @@ private:
             const size_t space = command.find(L' ');
             const std::wstring targetText = TrimWideText(command.substr(space + 1));
             Square target{};
-            wchar_t* end = nullptr;
-            const long number = wcstol(targetText.c_str(), &end, 10);
-            if (boardVariant_ == BoardVariant::Checkers && end && *end == L'\0' && end != targetText.c_str())
-                target = CheckersSquareFromNumber(static_cast<int>(number));
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                if (!TryParseCheckersPlacementToken(targetText, target))
+                    return false;
+            }
             else if (!TryParseBoardCoordinate(targetText, target))
+            {
                 return false;
+            }
             return ApplySpawnOrDelete(Piece{}, target, true, WideToUtf8(command));
         }
 
@@ -15501,14 +15629,15 @@ private:
             if (boardVariant_ == BoardVariant::Checkers && type != PieceType::Pawn && type != PieceType::King)
                 return false;
             Square target{};
-            wchar_t* end = nullptr;
-            const long number = wcstol(targetToken.c_str(), &end, 10);
-            if (boardVariant_ == BoardVariant::Checkers && end && *end == L'\0' && end != targetToken.c_str())
-                target = CheckersSquareFromNumber(static_cast<int>(number));
+            if (boardVariant_ == BoardVariant::Checkers)
+            {
+                if (!TryParseCheckersPlacementToken(targetToken, target))
+                    return false;
+            }
             else if (!TryParseBoardCoordinate(targetToken, target))
+            {
                 return false;
-            if (boardVariant_ == BoardVariant::Checkers && !IsCheckersPlayableSquare(target))
-                return false;
+            }
             return ApplySpawnOrDelete(Piece{ type, color }, target, false, WideToUtf8(command));
         }
 
@@ -32227,16 +32356,33 @@ private:
             {
                 engineStatusText_ = L"4checkers engine move is not legal in the current PDN position: " +
                     Utf8ToWide(reply->uciMove);
+                std::ostringstream legalList;
+                const std::vector<CheckersMove> legalMoves =
+                    GenerateAllCheckersMoves(currentTurn_, board_);
+                for (size_t i = 0; i < legalMoves.size(); ++i)
+                {
+                    if (i > 0)
+                        legalList << ',';
+                    legalList << CheckersMoveToPdn(legalMoves[i]);
+                }
                 AddDebugLogLine("!! rejected illegal 4checkers bestmove from slot " +
                     std::to_string(reply->engineSlot) + ": " + reply->uciMove +
-                    " position " + BuildFen());
+                    " position " + BuildFen() +
+                    " forceJump=" + (forceJumpEnabled_ ? std::string("true") : std::string("false")) +
+                    " legal=[" + legalList.str() + "]");
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return;
             }
 
             const CheckersMove chosen = *legal;
+            const std::string appliedBeforePosition = BuildFen();
             MakeCheckersMove(chosen);
+            const std::string appliedAfterPosition = BuildFen();
+            AddDebugLogLine("[Client] applied 4checkers bestmove slot " +
+                std::to_string(reply->engineSlot) + ": " + reply->uciMove +
+                " | before " + appliedBeforePosition +
+                " | after " + appliedAfterPosition);
             const int historyIndex = static_cast<int>(history_.size()) - 1;
             MarkEngineMoveQualityFast(historyIndex, reply);
             ClearSelection();
