@@ -159,10 +159,15 @@
 // - accepts On/Off, true/false, yes/no, 1/0, numbers, combo strings, and ordinary text values
 // - ignores blank lines, comments, missing options, button options, and the obsolete "default" line
 // - applies one complete block atomically and safely restarts active engine/analysis workers once
+// v98 automatic engine-side player names:
+// - names every engine-controlled side as EngineName-ProfileName when a profile is selected
+// - falls back to EngineName-depthN when that slot has no selected option profile
+// - refreshes names after engine loading/selection, profile changes, depth changes, and side swaps
+// - keeps manual Board Configurator names available after the automatic name has been generated
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v97_OptionProfiles_20260720";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v98_EnginePlayerNames_20260720";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -3480,6 +3485,7 @@ private:
                 // ReadAnalysisEngineSettings().
                 if (id == ID_LINES_COUNT_EDIT || id == ID_ENGINE_TIMEOUT_EDIT ||
                     id == ID_ENGINE_THREADS_EDIT || id == ID_CLOCK_EDIT ||
+                    id == ID_DEPTH_EDIT || id == ID_SECONDARY_DEPTH_EDIT ||
                     id == ID_HUMAN_DEPTH_OFFSET_EDIT || id == ID_MOVE_DELAY_EDIT ||
                     id == ID_BOARD_CONFIG_WHITE_NAME_EDIT || id == ID_BOARD_CONFIG_BLACK_NAME_EDIT ||
                     IsCustomOptionEditId(id))
@@ -3501,6 +3507,12 @@ private:
             {
                 if (!suppressOptionProfileComboChange_ && HIWORD(wParam) == CBN_SELCHANGE)
                     ApplySelectedOptionProfileToSlot(id == ID_SECONDARY_OPTION_PROFILE_COMBO ? 2 : 1, true, true);
+                return 0;
+            }
+            if (id == ID_DEPTH_EDIT || id == ID_SECONDARY_DEPTH_EDIT)
+            {
+                if (!suppressControlChangeRestart_ && HIWORD(wParam) == EN_CHANGE)
+                    RefreshEngineAssignedPlayerNames(true);
                 return 0;
             }
             if (id == ID_MAX_STRENGTH_CHECK || id == ID_SECONDARY_MAX_STRENGTH_CHECK)
@@ -3727,6 +3739,7 @@ private:
             }
             if (id == ID_REMOTE_PLAY_AS_ENGINE_CHECK)
             {
+                RefreshEngineAssignedPlayerNames(IsRemotePlayAsEngineEnabled());
                 engineStatusText_ = IsRemotePlayAsEngineEnabled()
                     ? L"Remote Play: primary engine will play your side."
                     : L"Remote Play: manual client moves enabled.";
@@ -5460,6 +5473,7 @@ private:
             if (IsCheckersVariant(boardVariant_) && history_.empty())
                 currentTurn_ = PieceColor::Black;
 
+            RefreshEngineAssignedPlayerNames(true);
             UpdateEngineSideLabels();
             if (IsCheckersVariant(boardVariant_))
             {
@@ -5487,6 +5501,7 @@ private:
 
         // Engine 1v1 retains its original Primary/Secondary assignment behavior.
         primaryEnginePlaysWhite_ = !primaryEnginePlaysWhite_;
+        RefreshEngineAssignedPlayerNames(true);
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
         RequestPlayEngineRestartDeferred(L"engine side assignment changed", 0,
@@ -7897,6 +7912,7 @@ private:
         suppressControlChangeRestart_ = previousSuppress;
 
         RefreshOptionProfileCombos(false);
+        RefreshEngineAssignedPlayerNames(true);
 
         if (optionProfilePrimaryDepth_ > 0 || optionProfileSecondaryDepth_ > 0)
         {
@@ -7943,6 +7959,7 @@ private:
         const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
         if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
         {
+            RefreshEngineAssignedPlayerNames(true);
             if (updateStatus)
             {
                 engineStatusText_ = slot == 2
@@ -8081,6 +8098,8 @@ private:
                 ScheduleMaybeStartEngineMove();
             }
         }
+
+        RefreshEngineAssignedPlayerNames(true);
 
         if (updateStatus)
         {
@@ -10791,6 +10810,7 @@ private:
             ApplyEngineEloRangesToEdits();
             RefreshCustomOptionControls();
             RestartSelectedEngines(false);
+            RefreshEngineAssignedPlayerNames(true);
             if (history_.empty())
                 RefreshPgnPlayerNamesForNewGame();
             return;
@@ -10856,6 +10876,9 @@ private:
             if (analysisEngineReady_)
                 ApplyUciConfigToAnalysisEngine();
         }
+
+        if ((result.slot == 1 && engineReady_) || (result.slot == 2 && secondaryEngineReady_))
+            RefreshEngineAssignedPlayerNames(true);
 
         if (engineReady_ || secondaryEngineReady_ || analysisEngineReady_)
         {
@@ -11078,6 +11101,7 @@ private:
             false,
             false);
         RestartSelectedEngines();
+        RefreshEngineAssignedPlayerNames(true);
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
     }
@@ -26776,6 +26800,7 @@ private:
         }
 
         appMode_ = mode;
+        RefreshEngineAssignedPlayerNames(AppModeUsesPlayingEngine(appMode_));
         if (appMode_ == AppMode::RemotePlay && boardVariant_ != BoardVariant::Standard)
         {
             boardVariant_ = BoardVariant::Standard;
@@ -26919,6 +26944,8 @@ private:
 
         playerColor_ = color;
         engineColor_ = Opponent(playerColor_);
+        RefreshEngineAssignedPlayerNames(appMode_ == AppMode::PlayStockfish ||
+            (appMode_ == AppMode::RemotePlay && IsRemotePlayAsEngineEnabled()));
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
 
@@ -26949,18 +26976,95 @@ private:
         }
     }
 
+    std::string SelectedOptionProfileNameForSlot(int slot) const
+    {
+        HWND combo = slot == 2 ? secondaryOptionProfileCombo_ : primaryOptionProfileCombo_;
+        if (!combo)
+            return {};
+        const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
+            return {};
+        return optionProfiles_[static_cast<size_t>(selected - 1)].name;
+    }
+
+    std::string EnginePlayerNameForSlot(int slot) const
+    {
+        const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+        if (!candidate || candidate->displayName.empty())
+            return {};
+
+        std::string name = NormalizeConfiguredPlayerName(WideToUtf8(candidate->displayName));
+        if (name.empty())
+            return {};
+
+        const std::string profile = NormalizeConfiguredPlayerName(SelectedOptionProfileNameForSlot(slot));
+        if (!profile.empty())
+            return name + "-" + profile;
+
+        const int depth = ReadDepthEditForEngine(slot == 2 ? secondaryDepthEdit_ : depthEdit_);
+        return name + "-depth" + std::to_string(depth);
+    }
+
+    void RefreshEngineAssignedPlayerNames(bool clearManualOverrides)
+    {
+        std::string nextWhite;
+        std::string nextBlack;
+        auto assign = [&](PieceColor side, int slot) {
+            const std::string value = EnginePlayerNameForSlot(slot);
+            if (value.empty())
+                return;
+            if (side == PieceColor::White)
+                nextWhite = value;
+            else if (side == PieceColor::Black)
+                nextBlack = value;
+            };
+
+        if (appMode_ == AppMode::EngineVsEngine)
+        {
+            assign(EngineSideForSlot(1), 1);
+            assign(EngineSideForSlot(2), 2);
+        }
+        else if (appMode_ == AppMode::PlayStockfish)
+        {
+            assign(engineColor_, 1);
+        }
+        else if (appMode_ == AppMode::RemotePlay && IsRemotePlayAsEngineEnabled())
+        {
+            assign(playerColor_, 1);
+        }
+
+        automaticEngineWhiteName_ = nextWhite;
+        automaticEngineBlackName_ = nextBlack;
+
+        bool clearedManual = false;
+        if (clearManualOverrides && !automaticEngineWhiteName_.empty() && !configuredWhiteName_.empty())
+        {
+            configuredWhiteName_.clear();
+            clearedManual = true;
+        }
+        if (clearManualOverrides && !automaticEngineBlackName_.empty() && !configuredBlackName_.empty())
+        {
+            configuredBlackName_.clear();
+            clearedManual = true;
+        }
+        if (clearedManual)
+            SaveConfiguredPlayerNamesFile();
+
+        UpdateBoardConfiguratorPlayerNameControls();
+    }
+
     std::string DynamicPgnPlayerName(PieceColor side) const
     {
         if (appMode_ == AppMode::EngineVsEngine)
         {
-            return WideToUtf8(SelectedEngineDisplayName(EngineSlotForSide(side)));
+            return EnginePlayerNameForSlot(EngineSlotForSide(side));
         }
 
         if (appMode_ == AppMode::PlayStockfish)
         {
             if (side == playerColor_)
                 return "Human";
-            return WideToUtf8(SelectedEngineDisplayName(1));
+            return EnginePlayerNameForSlot(1);
         }
 
         if (appMode_ == AppMode::RemotePlay)
@@ -26968,7 +27072,7 @@ private:
             if (side == playerColor_)
             {
                 if (IsRemotePlayAsEngineEnabled())
-                    return WideToUtf8(SelectedEngineDisplayName(1));
+                    return EnginePlayerNameForSlot(1);
                 return "Human";
             }
             return "Remote Opponent";
@@ -26993,6 +27097,10 @@ private:
             return configuredWhiteName_;
         if (side == PieceColor::Black && !configuredBlackName_.empty())
             return configuredBlackName_;
+        if (side == PieceColor::White && !automaticEngineWhiteName_.empty())
+            return automaticEngineWhiteName_;
+        if (side == PieceColor::Black && !automaticEngineBlackName_.empty())
+            return automaticEngineBlackName_;
         if (side == PieceColor::White && !pgnWhiteName_.empty())
             return pgnWhiteName_;
         if (side == PieceColor::Black && !pgnBlackName_.empty())
@@ -35669,6 +35777,8 @@ private:
     std::string pgnBlackName_;
     std::string configuredWhiteName_;
     std::string configuredBlackName_;
+    std::string automaticEngineWhiteName_;
+    std::string automaticEngineBlackName_;
 
     ComPtr<IDirectSound8> directSound_;
     CachedDirectSound moveSound_;
