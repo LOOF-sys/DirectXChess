@@ -164,10 +164,16 @@
 // - falls back to EngineName-depthN when that slot has no selected option profile
 // - refreshes names after engine loading/selection, profile changes, depth changes, and side swaps
 // - keeps manual Board Configurator names available after the automatic name has been generated
+// v99 profile-owned first-class engine settings:
+// - allows every named profile block to specify its own depth, overriding the slot default depth
+// - restores primary/secondary default depth when a profile omits depth or is changed to (none)
+// - maps client-owned UCI settings (Threads, Elo, UCI_LimitStrength, MultiPV) into their UI controls
+// - also maps engine timeout, randomize-lines, Force Jump, and Majority aliases into client controls
+// - applies advertised custom UCI options and first-class controls in one transaction/restart
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v98_EnginePlayerNames_20260720";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v99_ProfileOwnedSettings_20260720";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -7609,6 +7615,100 @@ private:
         return _stricmp(a.c_str(), b.c_str()) == 0;
     }
 
+    static std::string CanonicalOptionProfileKey(const std::string& name)
+    {
+        const std::string lower = LowerAsciiText(TrimAscii(name));
+        std::string key;
+        key.reserve(lower.size());
+        for (unsigned char ch : lower)
+        {
+            if (std::isalnum(ch))
+                key.push_back(static_cast<char>(ch));
+        }
+        return key;
+    }
+
+    static bool IsOptionProfileDepthKey(const std::string& key)
+    {
+        return key == "depth" || key == "searchdepth" ||
+            key == "movedepth" || key == "enginedepth";
+    }
+
+    static bool TryParseOptionProfileInteger(
+        const std::string& text,
+        long long minimum,
+        long long maximum,
+        int& value)
+    {
+        const std::string trimmed = TrimAscii(text);
+        if (trimmed.empty())
+            return false;
+
+        char* end = nullptr;
+        const long long parsed = std::strtoll(trimmed.c_str(), &end, 10);
+        if (end == trimmed.c_str() || *end != '\0' || parsed < minimum || parsed > maximum)
+            return false;
+
+        value = static_cast<int>(parsed);
+        return true;
+    }
+
+    static bool TryParseOptionProfileBoolean(const std::string& text, bool& value)
+    {
+        const std::string lower = LowerAsciiText(TrimAscii(text));
+        if (lower == "true" || lower == "1" || lower == "yes" ||
+            lower == "on" || lower == "enabled" || lower == "enable")
+        {
+            value = true;
+            return true;
+        }
+        if (lower == "false" || lower == "0" || lower == "no" ||
+            lower == "off" || lower == "disabled" || lower == "disable")
+        {
+            value = false;
+            return true;
+        }
+        return false;
+    }
+
+    bool SetOptionProfileEditInteger(HWND edit, int value)
+    {
+        if (!edit)
+            return false;
+
+        const std::wstring desired = std::to_wstring(value);
+        wchar_t current[64]{};
+        GetWindowTextW(edit, current, static_cast<int>(_countof(current)));
+        if (desired == current)
+            return false;
+
+        SetWindowTextW(edit, desired.c_str());
+        return true;
+    }
+
+    bool SetOptionProfileCheckValue(HWND check, bool checked)
+    {
+        if (!check)
+            return false;
+        const LRESULT desired = checked ? BST_CHECKED : BST_UNCHECKED;
+        if (SendMessageW(check, BM_GETCHECK, 0, 0) == desired)
+            return false;
+        SendMessageW(check, BM_SETCHECK, desired, 0);
+        return true;
+    }
+
+    int DefaultOptionProfileDepthForSlot(int slot) const
+    {
+        return slot == 2 ? optionProfileSecondaryDepth_ : optionProfilePrimaryDepth_;
+    }
+
+    bool ApplyOptionProfileDepthForSlot(int slot, int depth)
+    {
+        if (depth <= 0)
+            return false;
+        return SetOptionProfileEditInteger(slot == 2 ? secondaryDepthEdit_ : depthEdit_, depth);
+    }
+
     static bool TryParseOptionProfileDepthDirective(const std::string& line, int& slot, int& depth)
     {
         std::istringstream input(line);
@@ -7927,9 +8027,9 @@ private:
         engineStatusText_ += std::to_wstring(optionProfiles_.size());
         engineStatusText_ += L" option profiles";
         if (optionProfilePrimaryDepth_ > 0)
-            engineStatusText_ += L" | Primary depth " + std::to_wstring(optionProfilePrimaryDepth_);
+            engineStatusText_ += L" | Primary default depth " + std::to_wstring(optionProfilePrimaryDepth_);
         if (optionProfileSecondaryDepth_ > 0)
-            engineStatusText_ += L" | Secondary depth " + std::to_wstring(optionProfileSecondaryDepth_);
+            engineStatusText_ += L" | Secondary default depth " + std::to_wstring(optionProfileSecondaryDepth_);
         if (ignoredLines > 0)
             engineStatusText_ += L" | ignored " + std::to_wstring(ignoredLines) + L" unrecognized lines";
         engineStatusText_ += L". Choose a profile beside Primary or Secondary.";
@@ -7957,14 +8057,34 @@ private:
             return;
 
         const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        const int defaultDepth = DefaultOptionProfileDepthForSlot(slot);
         if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
         {
+            const bool previousSuppress = suppressControlChangeRestart_;
+            suppressControlChangeRestart_ = true;
+            const bool depthChanged = ApplyOptionProfileDepthForSlot(slot, defaultDepth);
+            suppressControlChangeRestart_ = previousSuppress;
+
             RefreshEngineAssignedPlayerNames(true);
+            if (applyNow && depthChanged)
+            {
+                const std::wstring reason = slot == 2
+                    ? L"Secondary option profile disabled; default depth restored"
+                    : L"Primary option profile disabled; default depth restored";
+                RequestPlayEngineRestartDeferred(reason, 50, AppModeUsesPlayingEngine(appMode_));
+                RequestAnalysisRestartDeferred(reason, false);
+                ScheduleMaybeStartEngineMove();
+            }
+
             if (updateStatus)
             {
                 engineStatusText_ = slot == 2
-                    ? L"Secondary option profile disabled."
-                    : L"Primary option profile disabled.";
+                    ? L"Secondary option profile disabled"
+                    : L"Primary option profile disabled";
+                if (defaultDepth > 0)
+                    engineStatusText_ += L"; default depth " + std::to_wstring(defaultDepth) + L" restored";
+                engineStatusText_ += L".";
+                UpdateControlEnabledState();
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
             }
@@ -7986,18 +8106,251 @@ private:
 
         const auto& edits = slot == 2 ? secondaryCustomOptionEdits_ : primaryCustomOptionEdits_;
         const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+        HWND slotEloEdit = slot == 2 ? secondaryEloEdit_ : eloEdit_;
+        HWND slotMaxStrengthCheck = slot == 2 ? secondaryMaxStrengthCheck_ : maxStrengthCheck_;
+        HWND slotEngineCombo = slot == 2 ? secondaryEngineCombo_ : primaryEngineCombo_;
+
         int matched = 0;
+        int customMatched = 0;
+        int clientOwnedMatched = 0;
         int missing = 0;
         int skippedButtons = 0;
         int invalidValues = 0;
+        int defaultDepthApplied = 0;
+        bool settingsChanged = false;
+        bool threadsChanged = false;
         bool forceJumpChanged = false;
         bool majorityChanged = false;
+
+        // The file-level primary/secondary depth is a fallback. A depth inside the
+        // selected block replaces it. Reapplying the fallback first prevents a prior
+        // profile's depth from leaking into a block that intentionally omits depth.
+        int effectiveDepth = defaultDepth;
+        bool profileHasDepth = false;
+        bool profileDepthValid = false;
+        for (const OptionProfileEntry& entry : profile.entries)
+        {
+            const std::string key = CanonicalOptionProfileKey(entry.name);
+            if (!IsOptionProfileDepthKey(key))
+                continue;
+
+            profileHasDepth = true;
+            int parsedDepth = 0;
+            if (TryParseOptionProfileInteger(entry.value, 1,
+                static_cast<long long>(std::numeric_limits<int>::max()), parsedDepth))
+            {
+                effectiveDepth = parsedDepth;
+                profileDepthValid = true;
+            }
+            else
+            {
+                ++invalidValues;
+            }
+        }
 
         const bool previousSuppress = suppressControlChangeRestart_;
         suppressControlChangeRestart_ = true;
 
+        if (effectiveDepth > 0)
+        {
+            settingsChanged = ApplyOptionProfileDepthForSlot(slot, effectiveDepth) || settingsChanged;
+            if (profileHasDepth && profileDepthValid)
+            {
+                ++matched;
+                ++clientOwnedMatched;
+            }
+            else if ((!profileHasDepth || !profileDepthValid) && defaultDepth > 0)
+            {
+                defaultDepthApplied = 1;
+            }
+        }
+
         for (const OptionProfileEntry& entry : profile.entries)
         {
+            const std::string key = CanonicalOptionProfileKey(entry.name);
+            if (IsOptionProfileDepthKey(key))
+                continue;
+
+            if (key == "threads" || key == "thread" || key == "threadcount" || key == "enginethreads")
+            {
+                int value = 0;
+                if (!TryParseOptionProfileInteger(entry.value, 1, 512, value))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                const bool changed = SetOptionProfileEditInteger(engineThreadsEdit_, value);
+                settingsChanged = changed || settingsChanged;
+                threadsChanged = changed || threadsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "multipv" || key == "lines" || key == "linecount" || key == "analysislines")
+            {
+                int value = 0;
+                if (!TryParseOptionProfileInteger(entry.value, 1, 256, value))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileEditInteger(linesCountEdit_, value) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "elo" || key == "ucielo" || key == "engineelo")
+            {
+                const std::string lowerValue = LowerAsciiText(TrimAscii(entry.value));
+                if (lowerValue == "max" || lowerValue == "maximum" || lowerValue == "unlimited")
+                {
+                    settingsChanged = SetOptionProfileCheckValue(slotMaxStrengthCheck, true) || settingsChanged;
+                    ++matched;
+                    ++clientOwnedMatched;
+                    continue;
+                }
+
+                if (!SelectedEngineSupportsElo(slotEngineCombo))
+                {
+                    ++missing;
+                    continue;
+                }
+
+                int value = 0;
+                if (!TryParseOptionProfileInteger(entry.value,
+                    candidate->eloMin, candidate->eloMax, value))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileEditInteger(slotEloEdit, value) || settingsChanged;
+                settingsChanged = SetOptionProfileCheckValue(slotMaxStrengthCheck, false) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "maxstrength" || key == "maximumstrength")
+            {
+                bool enabled = false;
+                if (!TryParseOptionProfileBoolean(entry.value, enabled))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                if (!enabled && !SelectedEngineSupportsElo(slotEngineCombo))
+                {
+                    ++missing;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileCheckValue(slotMaxStrengthCheck, enabled) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "ucilimitstrength" || key == "limitstrength")
+            {
+                bool limited = false;
+                if (!TryParseOptionProfileBoolean(entry.value, limited))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                if (limited && !SelectedEngineSupportsElo(slotEngineCombo))
+                {
+                    ++missing;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileCheckValue(slotMaxStrengthCheck, !limited) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "timeout" || key == "enginetimeout" || key == "searchtimeout" || key == "timeoutseconds")
+            {
+                int value = 0;
+                if (!TryParseOptionProfileInteger(entry.value, 0, 3600, value))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileEditInteger(engineTimeoutEdit_, value) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "timeoutms" || key == "enginetimeoutms" || key == "searchtimeoutms")
+            {
+                int milliseconds = 0;
+                if (!TryParseOptionProfileInteger(entry.value, 0, 3600000, milliseconds))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                const int seconds = milliseconds <= 0 ? 0 : (milliseconds + 999) / 1000;
+                settingsChanged = SetOptionProfileEditInteger(engineTimeoutEdit_, seconds) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "randomizelines" || key == "randomizemultipv")
+            {
+                bool enabled = false;
+                if (!TryParseOptionProfileBoolean(entry.value, enabled))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                settingsChanged = SetOptionProfileCheckValue(randomizeLinesCheck_, enabled) || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "forcejump")
+            {
+                bool enabled = false;
+                if (!TryParseOptionProfileBoolean(entry.value, enabled))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                const bool changed = forceJumpEnabled_ != enabled;
+                forceJumpEnabled_ = enabled;
+                if (forceJumpCheck_)
+                    SendMessageW(forceJumpCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                forceJumpChanged = changed || forceJumpChanged;
+                settingsChanged = changed || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
+            if (key == "majority" || key == "majoritywins")
+            {
+                bool enabled = false;
+                if (!TryParseOptionProfileBoolean(entry.value, enabled))
+                {
+                    ++invalidValues;
+                    continue;
+                }
+                const bool changed = majorityEnabled_ != enabled;
+                majorityEnabled_ = enabled;
+                if (majorityCheck_)
+                    SendMessageW(majorityCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                majorityChanged = changed || majorityChanged;
+                settingsChanged = changed || settingsChanged;
+                ++matched;
+                ++clientOwnedMatched;
+                continue;
+            }
+
             const int index = FindCustomOptionIndexByProfileName(*candidate, entry.name);
             if (index < 0)
             {
@@ -8020,28 +8373,6 @@ private:
                 continue;
             }
 
-            if (CustomOptionIsForceJump(option))
-            {
-                const bool enabled = ParseUciCheckValue(normalized, forceJumpEnabled_);
-                forceJumpChanged = forceJumpEnabled_ != enabled;
-                forceJumpEnabled_ = enabled;
-                if (forceJumpCheck_)
-                    SendMessageW(forceJumpCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-                ++matched;
-                continue;
-            }
-
-            if (CustomOptionIsMajority(option))
-            {
-                const bool enabled = ParseUciCheckValue(normalized, majorityEnabled_);
-                majorityChanged = majorityEnabled_ != enabled;
-                majorityEnabled_ = enabled;
-                if (majorityCheck_)
-                    SendMessageW(majorityCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-                ++matched;
-                continue;
-            }
-
             StoreCustomOptionOverride(slot, option, normalized);
             if (CustomOptionIsType(option, "check"))
             {
@@ -8058,9 +8389,11 @@ private:
                 SetWindowTextW(edits[static_cast<size_t>(index)], value.c_str());
             }
             ++matched;
+            ++customMatched;
         }
 
         suppressControlChangeRestart_ = previousSuppress;
+        EnforceMaxStrengthForEnginesWithoutElo(false);
         if (forceJumpChanged)
             SyncForceJumpCustomOptionControls();
         if (majorityChanged)
@@ -8070,17 +8403,34 @@ private:
         debug << "!! option profile applied to slot " << slot
             << ": name=" << profile.name
             << " matched=" << matched
+            << " client=" << clientOwnedMatched
+            << " custom=" << customMatched
+            << " defaultDepth=" << defaultDepthApplied
             << " missing=" << missing
             << " invalid=" << invalidValues
-            << " buttons=" << skippedButtons;
+            << " buttons=" << skippedButtons
+            << " changed=" << (settingsChanged ? 1 : 0)
+            << " threadsChanged=" << (threadsChanged ? 1 : 0);
         AddDebugLogLine(debug.str());
 
-        if (applyNow && matched > 0)
+        if (applyNow && (matched > 0 || defaultDepthApplied > 0))
         {
-            if (!EngineLifecycleWorkersIdle() || fullEngineRestartPending_)
+            const std::wstring reason = L"option profile selected: " + Utf8ToWide(profile.name);
+            if (threadsChanged)
+            {
+                // Thread-count changes rebuild the engine worker pool. Keep the same
+                // safe process-restart behavior as editing the top-level Threads box.
+                RequestFullEngineRestartDeferred(
+                    reason + L" (Threads changed)",
+                    true,
+                    50,
+                    AppModeUsesPlayingEngine(appMode_),
+                    AppModeUsesDedicatedAnalysis(appMode_));
+            }
+            else if (!EngineLifecycleWorkersIdle() || fullEngineRestartPending_)
             {
                 RequestFullEngineRestartDeferred(
-                    L"option profile selected: " + Utf8ToWide(profile.name),
+                    reason,
                     true,
                     50,
                     AppModeUsesPlayingEngine(appMode_),
@@ -8106,12 +8456,20 @@ private:
             engineStatusText_ = slot == 2 ? L"Secondary profile " : L"Primary profile ";
             engineStatusText_ += Utf8ToWide(profile.name);
             engineStatusText_ += L": applied " + std::to_wstring(matched);
+            if (profileHasDepth && profileDepthValid)
+                engineStatusText_ += L" | depth " + std::to_wstring(effectiveDepth);
+            else if (defaultDepthApplied > 0)
+                engineStatusText_ += L" | default depth " + std::to_wstring(effectiveDepth);
+            if (clientOwnedMatched > 0)
+                engineStatusText_ += L" | client settings " + std::to_wstring(clientOwnedMatched);
+            if (customMatched > 0)
+                engineStatusText_ += L" | UCI options " + std::to_wstring(customMatched);
             if (missing > 0)
-                engineStatusText_ += L", missing " + std::to_wstring(missing);
+                engineStatusText_ += L" | missing " + std::to_wstring(missing);
             if (invalidValues > 0)
-                engineStatusText_ += L", invalid " + std::to_wstring(invalidValues);
+                engineStatusText_ += L" | invalid " + std::to_wstring(invalidValues);
             if (skippedButtons > 0)
-                engineStatusText_ += L", skipped buttons " + std::to_wstring(skippedButtons);
+                engineStatusText_ += L" | skipped buttons " + std::to_wstring(skippedButtons);
             engineStatusText_ += L".";
             UpdateControlEnabledState();
             UpdateGameStatus();
