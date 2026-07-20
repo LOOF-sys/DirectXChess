@@ -152,10 +152,17 @@
 // - gives every worker its own COM apartment and WIC factory for safe Fant downsampling
 // - keeps GIF palette conversion, GIF frame commit, Media Foundation samples, and audio ordered
 // - falls back to the original sequential renderer if worker creation or worker-local COM fails
+// v97 named custom-option profiles:
+// - loads one text file containing global Primary/Secondary search depths and named option blocks
+// - adds independent profile dropdowns beside the Primary and Secondary custom-option headings
+// - matches profile entries case-insensitively against each selected engine's advertised UCI options
+// - accepts On/Off, true/false, yes/no, 1/0, numbers, combo strings, and ordinary text values
+// - ignores blank lines, comments, missing options, button options, and the obsolete "default" line
+// - applies one complete block atomically and safely restarts active engine/analysis workers once
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v96_MultithreadedExport_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v97_OptionProfiles_20260720";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -248,6 +255,9 @@ static constexpr int ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO = 1074;
 static constexpr int ID_BOARD_CONFIG_WHITE_NAME_EDIT = 1075;
 static constexpr int ID_BOARD_CONFIG_BLACK_NAME_EDIT = 1076;
 static constexpr int ID_EXPORT_THREADS_EDIT = 1077;
+static constexpr int ID_LOAD_OPTIONS_FILE_BUTTON = 1078;
+static constexpr int ID_PRIMARY_OPTION_PROFILE_COMBO = 1079;
+static constexpr int ID_SECONDARY_OPTION_PROFILE_COMBO = 1080;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -752,6 +762,18 @@ struct CustomUciOption
     std::string name;
     std::string type;
     std::string defaultValue;
+};
+
+struct OptionProfileEntry
+{
+    std::string name;
+    std::string value;
+};
+
+struct OptionProfile
+{
+    std::string name;
+    std::vector<OptionProfileEntry> entries;
 };
 
 struct EngineCandidate
@@ -3469,6 +3491,18 @@ private:
                     OnEngineSelectionCommitted(id);
                 return 0;
             }
+            if (id == ID_LOAD_OPTIONS_FILE_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    LoadOptionProfilesFromFileDialog();
+                return 0;
+            }
+            if (id == ID_PRIMARY_OPTION_PROFILE_COMBO || id == ID_SECONDARY_OPTION_PROFILE_COMBO)
+            {
+                if (!suppressOptionProfileComboChange_ && HIWORD(wParam) == CBN_SELCHANGE)
+                    ApplySelectedOptionProfileToSlot(id == ID_SECONDARY_OPTION_PROFILE_COMBO ? 2 : 1, true, true);
+                return 0;
+            }
             if (id == ID_MAX_STRENGTH_CHECK || id == ID_SECONDARY_MAX_STRENGTH_CHECK)
             {
                 EnforceMaxStrengthForEnginesWithoutElo(true);
@@ -4577,6 +4611,14 @@ private:
         uciConfigEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN, 0, 0, 330, 88, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_EDIT), instance_, nullptr);
         customPrimaryHeader_ = CreateWindowExW(0, L"STATIC", L"Primary custom", WS_CHILD, 0, 0, 68, 20, hwnd_, nullptr, instance_, nullptr);
         customSecondaryHeader_ = CreateWindowExW(0, L"STATIC", L"Secondary custom", WS_CHILD, 0, 0, 74, 20, hwnd_, nullptr, instance_, nullptr);
+        loadOptionsFileButton_ = CreateWindowExW(0, L"BUTTON", L"Load options file", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+            0, 0, 124, 20, hwnd_, reinterpret_cast<HMENU>(ID_LOAD_OPTIONS_FILE_BUTTON), instance_, nullptr);
+        primaryOptionProfileCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            0, 0, 120, 180, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_OPTION_PROFILE_COMBO), instance_, nullptr);
+        secondaryOptionProfileCombo_ = CreateWindowExW(0, L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWNLIST,
+            0, 0, 120, 180, hwnd_, reinterpret_cast<HMENU>(ID_SECONDARY_OPTION_PROFILE_COMBO), instance_, nullptr);
         customPrimaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
         customSecondaryPanel_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_ETCHEDFRAME, 0, 0, 100, 100, hwnd_, nullptr, instance_, nullptr);
         customPrimaryScroll_ = CreateWindowExW(0, L"SCROLLBAR", L"", WS_CHILD | WS_VISIBLE | SBS_VERT, 0, 0, 14, 80, hwnd_, reinterpret_cast<HMENU>(ID_PRIMARY_CUSTOM_SCROLL), instance_, nullptr);
@@ -4661,6 +4703,7 @@ private:
         LoadConfiguredPlayerNamesFile();
         UpdateBoardConfiguratorPlayerNameControls();
         ResetGameClockFromInput(false);
+        RefreshOptionProfileCombos(false);
         UpdateControlEnabledState();
 
         RECT rc{};
@@ -4887,6 +4930,7 @@ private:
 
         // Engine custom options: native etched frames/divider are intentionally
         // hidden. Two Direct2D sub-cards replace the unexplained stacked boxes.
+        move(loadOptionsFileButton_, customX + customW - 134, lowerY + 1, 124, 20);
         if (customPrimaryHeader_) ShowWindow(customPrimaryHeader_, SW_HIDE);
         if (customSecondaryHeader_) ShowWindow(customSecondaryHeader_, SW_HIDE);
         if (customPrimaryPanel_) ShowWindow(customPrimaryPanel_, SW_HIDE);
@@ -4902,7 +4946,7 @@ private:
         const int halfCustom = std::max(120, (customInnerRight - customInnerLeft - customGap) / 2);
         const int secondaryLeft = customInnerLeft + halfCustom + customGap;
         const int rowH = 22;
-        const int listTop = customInnerTop + 25;
+        const int listTop = customInnerTop + 28;
         const int listH = std::max(24, std::min(rowH * kVisibleCustomOptionRows + 4, customInnerBottom - listTop - 3));
         const int scrollW = 12;
         const int editW = 50;
@@ -4912,6 +4956,11 @@ private:
         customSecondaryCardRect_ = D2D1::RectF(static_cast<float>(secondaryLeft), static_cast<float>(customInnerTop),
             static_cast<float>(secondaryLeft + halfCustom), static_cast<float>(customInnerBottom));
 
+        const int profileLabelReserve = 58;
+        move(primaryOptionProfileCombo_, customInnerLeft + profileLabelReserve, customInnerTop + 1,
+            std::max(64, halfCustom - profileLabelReserve - 7), 170);
+        move(secondaryOptionProfileCombo_, secondaryLeft + profileLabelReserve, customInnerTop + 1,
+            std::max(64, halfCustom - profileLabelReserve - 7), 170);
         move(customPrimaryScroll_, customInnerLeft + halfCustom - scrollW - 4, listTop + 1, scrollW, listH - 2);
         move(customSecondaryScroll_, secondaryLeft + halfCustom - scrollW - 4, listTop + 1, scrollW, listH - 2);
 
@@ -6878,6 +6927,13 @@ private:
             EnableWindow(uciConfigSaveButton_, engineConfigEnabled);
         if (uciConfigEdit_)
             EnableWindow(uciConfigEdit_, engineConfigEnabled);
+        if (loadOptionsFileButton_)
+            EnableWindow(loadOptionsFileButton_, TRUE);
+        const BOOL optionProfilesEnabled = (haveEngines && !optionProfiles_.empty()) ? TRUE : FALSE;
+        if (primaryOptionProfileCombo_)
+            EnableWindow(primaryOptionProfileCombo_, optionProfilesEnabled);
+        if (secondaryOptionProfileCombo_)
+            EnableWindow(secondaryOptionProfileCombo_, optionProfilesEnabled);
 
         for (HWND edit : primaryCustomOptionEdits_)
             if (edit)
@@ -7531,6 +7587,517 @@ private:
         engineStatusText_ = uciConfigEditingPrimary_ ? L"Editing primary_config.txt UCI options." : L"Editing secondary_config.txt UCI options.";
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    static bool OptionProfileNameEquals(const std::string& a, const std::string& b)
+    {
+        return _stricmp(a.c_str(), b.c_str()) == 0;
+    }
+
+    static bool TryParseOptionProfileDepthDirective(const std::string& line, int& slot, int& depth)
+    {
+        std::istringstream input(line);
+        std::string side;
+        std::string keyword;
+        std::string valueText;
+        std::string trailing;
+        if (!(input >> side >> keyword >> valueText) || (input >> trailing))
+            return false;
+
+        side = LowerAsciiText(side);
+        keyword = LowerAsciiText(keyword);
+        if (keyword != "depth" || (side != "primary" && side != "secondary"))
+            return false;
+
+        char* end = nullptr;
+        const long parsed = std::strtol(valueText.c_str(), &end, 10);
+        if (end == valueText.c_str() || *end != '\0' || parsed <= 0 ||
+            parsed > static_cast<long>(std::numeric_limits<int>::max()))
+        {
+            return false;
+        }
+
+        slot = side == "secondary" ? 2 : 1;
+        depth = static_cast<int>(parsed);
+        return true;
+    }
+
+    static std::string NormalizeOptionProfileValue(
+        const CustomUciOption& option,
+        const std::string& rawValue,
+        bool& valid)
+    {
+        valid = true;
+        std::string value = TrimAscii(rawValue);
+        if (!CustomOptionIsType(option, "check"))
+            return value;
+
+        const std::string lower = LowerAsciiText(value);
+        if (lower == "true" || lower == "1" || lower == "yes" ||
+            lower == "on" || lower == "enabled")
+        {
+            return "true";
+        }
+        if (lower == "false" || lower == "0" || lower == "no" ||
+            lower == "off" || lower == "disabled")
+        {
+            return "false";
+        }
+
+        valid = false;
+        return {};
+    }
+
+    bool ParseOptionProfilesText(
+        const std::string& fileText,
+        std::vector<OptionProfile>& profiles,
+        int& primaryDepth,
+        int& secondaryDepth,
+        int& ignoredLines,
+        std::wstring& errorText) const
+    {
+        profiles.clear();
+        primaryDepth = 0;
+        secondaryDepth = 0;
+        ignoredLines = 0;
+        errorText.clear();
+
+        OptionProfile* current = nullptr;
+        std::istringstream input(fileText);
+        std::string line;
+        int lineNumber = 0;
+
+        while (std::getline(input, line))
+        {
+            ++lineNumber;
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            if (lineNumber == 1 && line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF)
+            {
+                line.erase(0, 3);
+            }
+
+            line = TrimAscii(line);
+            if (line.empty() || line[0] == '#' || line.rfind("//", 0) == 0)
+                continue;
+
+            int depthSlot = 0;
+            int parsedDepth = 0;
+            if (TryParseOptionProfileDepthDirective(line, depthSlot, parsedDepth))
+            {
+                if (depthSlot == 2)
+                    secondaryDepth = parsedDepth;
+                else
+                    primaryDepth = parsedDepth;
+                continue;
+            }
+
+            if (line.back() == ':')
+            {
+                const std::string profileName = TrimAscii(line.substr(0, line.size() - 1));
+                if (profileName.empty())
+                {
+                    ++ignoredLines;
+                    current = nullptr;
+                    continue;
+                }
+
+                current = nullptr;
+                for (OptionProfile& profile : profiles)
+                {
+                    if (OptionProfileNameEquals(profile.name, profileName))
+                    {
+                        current = &profile;
+                        break;
+                    }
+                }
+
+                if (!current)
+                {
+                    if (profiles.size() >= 128)
+                    {
+                        errorText = L"Options file contains more than 128 profile blocks.";
+                        return false;
+                    }
+                    profiles.push_back(OptionProfile{ profileName, {} });
+                    current = &profiles.back();
+                }
+                continue;
+            }
+
+            // Older versions of this file format used a bare "default" line.
+            // It has no behavior now and is deliberately ignored wherever it appears.
+            if (LowerAsciiText(line) == "default")
+                continue;
+
+            if (!current)
+            {
+                ++ignoredLines;
+                continue;
+            }
+
+            size_t separator = line.find('=');
+            std::string optionName;
+            std::string optionValue;
+            if (separator != std::string::npos)
+            {
+                optionName = TrimAscii(line.substr(0, separator));
+                optionValue = TrimAscii(line.substr(separator + 1));
+            }
+            else
+            {
+                separator = line.find_first_of(" \t");
+                if (separator == std::string::npos)
+                {
+                    ++ignoredLines;
+                    continue;
+                }
+                optionName = TrimAscii(line.substr(0, separator));
+                optionValue = TrimAscii(line.substr(separator + 1));
+            }
+
+            if (optionName.empty() || optionValue.empty())
+            {
+                ++ignoredLines;
+                continue;
+            }
+
+            bool replaced = false;
+            for (OptionProfileEntry& entry : current->entries)
+            {
+                if (OptionProfileNameEquals(entry.name, optionName))
+                {
+                    entry.value = optionValue;
+                    replaced = true;
+                    break;
+                }
+            }
+
+            if (!replaced)
+            {
+                if (current->entries.size() >= 256)
+                {
+                    errorText = L"An options profile contains more than 256 entries.";
+                    return false;
+                }
+                current->entries.push_back(OptionProfileEntry{ optionName, optionValue });
+            }
+        }
+
+        if (profiles.empty())
+        {
+            errorText = L"No named option blocks were found. Add a line such as xfast: before its option values.";
+            return false;
+        }
+
+        return true;
+    }
+
+    void RefreshOptionProfileCombos(bool preserveSelection)
+    {
+        auto selectedProfileName = [&](HWND combo) -> std::string {
+            if (!preserveSelection || !combo)
+                return {};
+            const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+            if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
+                return {};
+            return optionProfiles_[static_cast<size_t>(selected - 1)].name;
+            };
+
+        const std::string oldPrimary = selectedProfileName(primaryOptionProfileCombo_);
+        const std::string oldSecondary = selectedProfileName(secondaryOptionProfileCombo_);
+
+        suppressOptionProfileComboChange_ = true;
+        auto populate = [&](HWND combo, const std::string& oldName) {
+            if (!combo)
+                return;
+            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+            SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(none)"));
+
+            int selected = 0;
+            for (size_t i = 0; i < optionProfiles_.size(); ++i)
+            {
+                const std::wstring name = Utf8ToWide(optionProfiles_[i].name);
+                SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
+                if (!oldName.empty() && OptionProfileNameEquals(oldName, optionProfiles_[i].name))
+                    selected = static_cast<int>(i + 1);
+            }
+            SendMessageW(combo, CB_SETCURSEL, selected, 0);
+            };
+        populate(primaryOptionProfileCombo_, oldPrimary);
+        populate(secondaryOptionProfileCombo_, oldSecondary);
+        suppressOptionProfileComboChange_ = false;
+    }
+
+    void LoadOptionProfilesFromFileDialog()
+    {
+        wchar_t path[MAX_PATH]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd_;
+        ofn.lpstrFilter =
+            L"Engine option profiles (*.txt;*.cfg;*.conf)\0*.txt;*.cfg;*.conf\0"
+            L"Text files (*.txt)\0*.txt\0"
+            L"All files (*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+
+        if (!GetOpenFileNameW(&ofn))
+            return;
+
+        const std::string fileText = ReadUtf8TextFile(path);
+        if (fileText.empty())
+        {
+            engineStatusText_ = L"Options file is empty or could not be read.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        std::vector<OptionProfile> parsedProfiles;
+        int parsedPrimaryDepth = 0;
+        int parsedSecondaryDepth = 0;
+        int ignoredLines = 0;
+        std::wstring parseError;
+        if (!ParseOptionProfilesText(
+            fileText,
+            parsedProfiles,
+            parsedPrimaryDepth,
+            parsedSecondaryDepth,
+            ignoredLines,
+            parseError))
+        {
+            engineStatusText_ = L"Options file was not loaded: " + parseError;
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        optionProfiles_ = std::move(parsedProfiles);
+        optionProfilesPath_ = path;
+        optionProfilePrimaryDepth_ = parsedPrimaryDepth;
+        optionProfileSecondaryDepth_ = parsedSecondaryDepth;
+
+        const bool previousSuppress = suppressControlChangeRestart_;
+        suppressControlChangeRestart_ = true;
+        if (optionProfilePrimaryDepth_ > 0 && depthEdit_)
+        {
+            const std::wstring value = std::to_wstring(optionProfilePrimaryDepth_);
+            SetWindowTextW(depthEdit_, value.c_str());
+        }
+        if (optionProfileSecondaryDepth_ > 0 && secondaryDepthEdit_)
+        {
+            const std::wstring value = std::to_wstring(optionProfileSecondaryDepth_);
+            SetWindowTextW(secondaryDepthEdit_, value.c_str());
+        }
+        suppressControlChangeRestart_ = previousSuppress;
+
+        RefreshOptionProfileCombos(false);
+
+        if (optionProfilePrimaryDepth_ > 0 || optionProfileSecondaryDepth_ > 0)
+        {
+            RequestPlayEngineRestartDeferred(
+                L"options-file search depths loaded",
+                50,
+                AppModeUsesPlayingEngine(appMode_));
+            RequestAnalysisRestartDeferred(L"options-file search depths loaded", false);
+        }
+
+        engineStatusText_ = L"Loaded ";
+        engineStatusText_ += std::to_wstring(optionProfiles_.size());
+        engineStatusText_ += L" option profiles";
+        if (optionProfilePrimaryDepth_ > 0)
+            engineStatusText_ += L" | Primary depth " + std::to_wstring(optionProfilePrimaryDepth_);
+        if (optionProfileSecondaryDepth_ > 0)
+            engineStatusText_ += L" | Secondary depth " + std::to_wstring(optionProfileSecondaryDepth_);
+        if (ignoredLines > 0)
+            engineStatusText_ += L" | ignored " + std::to_wstring(ignoredLines) + L" unrecognized lines";
+        engineStatusText_ += L". Choose a profile beside Primary or Secondary.";
+
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    int FindCustomOptionIndexByProfileName(const EngineCandidate& candidate, const std::string& profileName) const
+    {
+        const int count = std::min(static_cast<int>(candidate.customOptions.size()), kMaxCustomOptionInputs);
+        for (int i = 0; i < count; ++i)
+        {
+            if (OptionProfileNameEquals(candidate.customOptions[static_cast<size_t>(i)].name, profileName))
+                return i;
+        }
+        return -1;
+    }
+
+    void ApplySelectedOptionProfileToSlot(int slot, bool applyNow, bool updateStatus)
+    {
+        HWND combo = slot == 2 ? secondaryOptionProfileCombo_ : primaryOptionProfileCombo_;
+        if (!combo)
+            return;
+
+        const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+        if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
+        {
+            if (updateStatus)
+            {
+                engineStatusText_ = slot == 2
+                    ? L"Secondary option profile disabled."
+                    : L"Primary option profile disabled.";
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return;
+        }
+
+        const OptionProfile& profile = optionProfiles_[static_cast<size_t>(selected - 1)];
+        const EngineCandidate* candidate = SelectedEngineCandidateForSlot(slot);
+        if (!candidate)
+        {
+            if (updateStatus)
+            {
+                engineStatusText_ = L"Select a ready engine before applying profile: " + Utf8ToWide(profile.name);
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+            }
+            return;
+        }
+
+        const auto& edits = slot == 2 ? secondaryCustomOptionEdits_ : primaryCustomOptionEdits_;
+        const auto& checks = slot == 2 ? secondaryCustomOptionChecks_ : primaryCustomOptionChecks_;
+        int matched = 0;
+        int missing = 0;
+        int skippedButtons = 0;
+        int invalidValues = 0;
+        bool forceJumpChanged = false;
+        bool majorityChanged = false;
+
+        const bool previousSuppress = suppressControlChangeRestart_;
+        suppressControlChangeRestart_ = true;
+
+        for (const OptionProfileEntry& entry : profile.entries)
+        {
+            const int index = FindCustomOptionIndexByProfileName(*candidate, entry.name);
+            if (index < 0)
+            {
+                ++missing;
+                continue;
+            }
+
+            const CustomUciOption& option = candidate->customOptions[static_cast<size_t>(index)];
+            if (CustomOptionIsType(option, "button"))
+            {
+                ++skippedButtons;
+                continue;
+            }
+
+            bool valueValid = true;
+            const std::string normalized = NormalizeOptionProfileValue(option, entry.value, valueValid);
+            if (!valueValid || normalized.empty())
+            {
+                ++invalidValues;
+                continue;
+            }
+
+            if (CustomOptionIsForceJump(option))
+            {
+                const bool enabled = ParseUciCheckValue(normalized, forceJumpEnabled_);
+                forceJumpChanged = forceJumpEnabled_ != enabled;
+                forceJumpEnabled_ = enabled;
+                if (forceJumpCheck_)
+                    SendMessageW(forceJumpCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                ++matched;
+                continue;
+            }
+
+            if (CustomOptionIsMajority(option))
+            {
+                const bool enabled = ParseUciCheckValue(normalized, majorityEnabled_);
+                majorityChanged = majorityEnabled_ != enabled;
+                majorityEnabled_ = enabled;
+                if (majorityCheck_)
+                    SendMessageW(majorityCheck_, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                ++matched;
+                continue;
+            }
+
+            StoreCustomOptionOverride(slot, option, normalized);
+            if (CustomOptionIsType(option, "check"))
+            {
+                const bool checked = ParseUciCheckValue(normalized, false);
+                if (checks[static_cast<size_t>(index)])
+                {
+                    SendMessageW(checks[static_cast<size_t>(index)], BM_SETCHECK,
+                        checked ? BST_CHECKED : BST_UNCHECKED, 0);
+                }
+            }
+            else if (edits[static_cast<size_t>(index)])
+            {
+                const std::wstring value = Utf8ToWide(normalized);
+                SetWindowTextW(edits[static_cast<size_t>(index)], value.c_str());
+            }
+            ++matched;
+        }
+
+        suppressControlChangeRestart_ = previousSuppress;
+        if (forceJumpChanged)
+            SyncForceJumpCustomOptionControls();
+        if (majorityChanged)
+            SyncMajorityCustomOptionControls();
+
+        std::ostringstream debug;
+        debug << "!! option profile applied to slot " << slot
+            << ": name=" << profile.name
+            << " matched=" << matched
+            << " missing=" << missing
+            << " invalid=" << invalidValues
+            << " buttons=" << skippedButtons;
+        AddDebugLogLine(debug.str());
+
+        if (applyNow && matched > 0)
+        {
+            if (!EngineLifecycleWorkersIdle() || fullEngineRestartPending_)
+            {
+                RequestFullEngineRestartDeferred(
+                    L"option profile selected: " + Utf8ToWide(profile.name),
+                    true,
+                    50,
+                    AppModeUsesPlayingEngine(appMode_),
+                    AppModeUsesDedicatedAnalysis(appMode_));
+            }
+            else
+            {
+                ApplyUciConfigToEngineSlot(slot);
+                if ((slot == 2 && UseSecondaryForAnalysisSelection()) ||
+                    (slot == 1 && !UseSecondaryForAnalysisSelection()))
+                {
+                    ApplyUciConfigToAnalysisEngine();
+                }
+                RestartPositionAnalysisForCurrentMode();
+                ScheduleMaybeStartEngineMove();
+            }
+        }
+
+        if (updateStatus)
+        {
+            engineStatusText_ = slot == 2 ? L"Secondary profile " : L"Primary profile ";
+            engineStatusText_ += Utf8ToWide(profile.name);
+            engineStatusText_ += L": applied " + std::to_wstring(matched);
+            if (missing > 0)
+                engineStatusText_ += L", missing " + std::to_wstring(missing);
+            if (invalidValues > 0)
+                engineStatusText_ += L", invalid " + std::to_wstring(invalidValues);
+            if (skippedButtons > 0)
+                engineStatusText_ += L", skipped buttons " + std::to_wstring(skippedButtons);
+            engineStatusText_ += L".";
+            UpdateControlEnabledState();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
 
     bool IsCustomOptionEditId(int id, int* outSlot = nullptr, int* outIndex = nullptr) const
@@ -10506,6 +11073,10 @@ private:
 
         ApplyEngineEloRangesToEdits();
         RefreshCustomOptionControls();
+        ApplySelectedOptionProfileToSlot(
+            comboId == ID_SECONDARY_ENGINE_COMBO ? 2 : 1,
+            false,
+            false);
         RestartSelectedEngines();
         if (history_.empty())
             RefreshPgnPlayerNamesForNewGame();
@@ -10855,7 +11426,7 @@ private:
             renderTarget_->FillRoundedRectangle(&rounded, subCardBrush.Get());
             renderTarget_->DrawRoundedRectangle(&rounded, borderBrush.Get(), 0.9f);
             renderTarget_->DrawText(title, static_cast<UINT32>(wcslen(title)), subTitleFormat.Get(),
-                D2D1::RectF(rect.left + 7.0f, rect.top + 2.0f, rect.right - 7.0f, rect.top + 22.0f),
+                D2D1::RectF(rect.left + 7.0f, rect.top + 2.0f, std::min(rect.right - 7.0f, rect.left + 57.0f), rect.top + 22.0f),
                 uiTextBrush_.Get());
             if (optionCount <= 0)
             {
@@ -34938,6 +35509,9 @@ private:
     HWND uciConfigEdit_ = nullptr;
     HWND customPrimaryHeader_ = nullptr;
     HWND customSecondaryHeader_ = nullptr;
+    HWND loadOptionsFileButton_ = nullptr;
+    HWND primaryOptionProfileCombo_ = nullptr;
+    HWND secondaryOptionProfileCombo_ = nullptr;
     HWND customPrimaryPanel_ = nullptr;
     HWND customSecondaryPanel_ = nullptr;
     HWND customPrimaryScroll_ = nullptr;
@@ -34967,6 +35541,11 @@ private:
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionChecks_{};
     std::array<HWND, kMaxCustomOptionInputs> secondaryCustomOptionButtons_{};
     std::unordered_map<std::string, std::string> customOptionOverrides_;
+    std::vector<OptionProfile> optionProfiles_;
+    std::wstring optionProfilesPath_;
+    int optionProfilePrimaryDepth_ = 0;
+    int optionProfileSecondaryDepth_ = 0;
+    bool suppressOptionProfileComboChange_ = false;
     std::array<HFONT, kCustomOptionLabelFontCount> customOptionLabelFonts_{};
     HWND drawsCheck_ = nullptr;
     HWND cancelAnalysisButton_ = nullptr;
