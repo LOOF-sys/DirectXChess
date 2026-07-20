@@ -146,10 +146,16 @@
 // - persists optional name overrides beside the executable and preserves them across resets/variants
 // - uses the overrides for PGN, PDN, GIF, MP4, Shorts, captions, and embedded metadata
 // - imports White/Black tags from loaded PGN/PDN when no UI override replaces them
+// v96 multithreaded GIF/MP4 export:
+// - adds a top-bar Export threads input beside Sound, defaulting to 8
+// - renders independent GIF and MP4 frame rasters concurrently in bounded batches
+// - gives every worker its own COM apartment and WIC factory for safe Fant downsampling
+// - keeps GIF palette conversion, GIF frame commit, Media Foundation samples, and audio ordered
+// - falls back to the original sequential renderer if worker creation or worker-local COM fails
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v95_PlayerNames_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v96_MultithreadedExport_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -241,6 +247,7 @@ static constexpr int ID_SAVE_POSITION_BUTTON = 1073;
 static constexpr int ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO = 1074;
 static constexpr int ID_BOARD_CONFIG_WHITE_NAME_EDIT = 1075;
 static constexpr int ID_BOARD_CONFIG_BLACK_NAME_EDIT = 1076;
+static constexpr int ID_EXPORT_THREADS_EDIT = 1077;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -3848,6 +3855,18 @@ private:
                 ToggleSoundsEnabled();
                 return 0;
             }
+            if (id == ID_EXPORT_THREADS_EDIT)
+            {
+                if (HIWORD(wParam) == EN_KILLFOCUS)
+                {
+                    const int threads = ReadExportThreadCount();
+                    engineStatusText_ = L"Export renderer configured for up to " +
+                        std::to_wstring(threads) + L" threads.";
+                    UpdateGameStatus();
+                    InvalidateRect(hwnd_, nullptr, FALSE);
+                }
+                return 0;
+            }
             if (id == ID_LOAD_PGN_BUTTON)
             {
                 LoadPgnFromFileDialog();
@@ -4594,6 +4613,8 @@ private:
         moveDelayEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_MOVE_DELAY_EDIT), instance_, nullptr);
         swapEngineSidesButton_ = CreateWindowExW(0, L"BUTTON", L"Swap W/B", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 102, 24, hwnd_, reinterpret_cast<HMENU>(ID_SWAP_ENGINE_SIDES_BUTTON), instance_, nullptr);
         soundToggleButton_ = CreateWindowExW(0, L"BUTTON", L"Sound: On", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 96, 24, hwnd_, reinterpret_cast<HMENU>(ID_SOUND_TOGGLE_BUTTON), instance_, nullptr);
+        exportThreadsLabel_ = CreateWindowExW(0, L"STATIC", L"Export threads:", WS_CHILD | WS_VISIBLE, 0, 0, 96, 24, hwnd_, nullptr, instance_, nullptr);
+        exportThreadsEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"8", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_EXPORT_THREADS_EDIT), instance_, nullptr);
         humanMoveCheck_ = CreateWindowExW(0, L"BUTTON", L"Human bot", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 78, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_MOVE_CHECK), instance_, nullptr);
         humanEloLabel_ = CreateWindowExW(0, L"STATIC", L"Elo:", WS_CHILD | WS_VISIBLE, 0, 0, 34, 24, hwnd_, nullptr, instance_, nullptr);
         humanEloEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"2400", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 62, 24, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_ELO_EDIT), instance_, nullptr);
@@ -4738,7 +4759,9 @@ private:
         move(loadGifButton_, x, actionTop, 82, controlH); x += 88;
         move(exportGifButton_, x, actionTop, 92, controlH); x += 98;
         move(exportMp4Button_, x, actionTop, 104, controlH); x += 112;
-        move(soundToggleButton_, x, actionTop, 98, controlH);
+        move(soundToggleButton_, x, actionTop, 98, controlH); x += 106;
+        move(exportThreadsLabel_, x, actionTop + 3, 94, controlH); x += 96;
+        move(exportThreadsEdit_, x, actionTop, 44, controlH);
         const bool showExportHint = clientW >= 1540;
         move(exportHintLabel_, clientW - margin - 318, actionTop + 3, 300, controlH);
         ShowWindow(exportHintLabel_, showExportHint ? SW_SHOWNA : SW_HIDE);
@@ -6483,6 +6506,164 @@ private:
             remoteServerThread_.join();
     }
 
+    int ReadExportThreadCount()
+    {
+        exportThreadCount_ = ReadIntEdit(exportThreadsEdit_, exportThreadCount_, 1, 64);
+        return exportThreadCount_;
+    }
+
+    void CaptureExportPlayerNameSnapshots()
+    {
+        // PgnHeaderName may consult engine-selection HWNDs when no explicit name was
+        // configured. Capture both strings on the UI thread before workers start so
+        // frame renderers never send synchronous window messages back to a UI thread
+        // that is waiting for those same workers to join.
+        exportWhiteNameSnapshot_ = PgnHeaderName(PieceColor::White);
+        exportBlackNameSnapshot_ = PgnHeaderName(PieceColor::Black);
+    }
+
+    std::string ExportPlayerNameForRender(PieceColor side) const
+    {
+        if (side == PieceColor::White && !exportWhiteNameSnapshot_.empty())
+            return exportWhiteNameSnapshot_;
+        if (side == PieceColor::Black && !exportBlackNameSnapshot_.empty())
+            return exportBlackNameSnapshot_;
+        return side == PieceColor::White ? "White" : "Black";
+    }
+
+    int EffectiveExportRenderThreads(
+        int requestedThreads,
+        int frameCount,
+        UINT width,
+        UINT height) const
+    {
+        requestedThreads = ClampInt(requestedThreads, 1, 64);
+        frameCount = std::max(1, frameCount);
+
+        // Bound concurrent supersampled rasters to roughly 768 MiB. At the default
+        // 1080p/3x quality this still permits eight workers, while unusually large
+        // custom outputs cannot accidentally allocate several gigabytes at once.
+        const UINT scale = ExportRasterScale(width, height);
+        const unsigned long long outputBytes =
+            static_cast<unsigned long long>(width) * height * 4ull;
+        const unsigned long long highResolutionBytes = scale > 1
+            ? static_cast<unsigned long long>(width) * scale * height * scale * 4ull
+            : 0ull;
+        const unsigned long long bytesPerWorker = std::max<unsigned long long>(
+            1ull, outputBytes + highResolutionBytes);
+        constexpr unsigned long long kParallelRasterBudget = 768ull * 1024ull * 1024ull;
+        const int memoryLimitedThreads = static_cast<int>(std::max<unsigned long long>(
+            1ull, kParallelRasterBudget / bytesPerWorker));
+        return std::max(1, std::min({ requestedThreads, frameCount, memoryLimitedThreads }));
+    }
+
+    bool RenderExportBatchParallel(
+        int firstFrame,
+        int lastFrame,
+        int requestedThreads,
+        const std::function<bool(int, IWICImagingFactory*, std::vector<BYTE>&)>& renderer,
+        std::vector<std::vector<BYTE>>& renderedFrames) const
+    {
+        renderedFrames.clear();
+        if (!renderer || lastFrame < firstFrame)
+            return false;
+
+        const int count = lastFrame - firstFrame + 1;
+        renderedFrames.resize(static_cast<size_t>(count));
+        const int workers = std::max(1, std::min(requestedThreads, count));
+
+        auto renderSequentially = [&]() -> bool {
+            for (int localIndex = 0; localIndex < count; ++localIndex)
+            {
+                if (!renderer(firstFrame + localIndex, wicFactory_.Get(),
+                    renderedFrames[static_cast<size_t>(localIndex)]))
+                {
+                    return false;
+                }
+            }
+            return true;
+            };
+
+        if (workers <= 1)
+            return renderSequentially();
+
+        std::atomic<int> nextLocalIndex{ 0 };
+        std::atomic<bool> workerFailed{ false };
+        bool launchFailed = false;
+        std::vector<std::thread> threads;
+        threads.reserve(static_cast<size_t>(workers));
+
+        try
+        {
+            for (int workerIndex = 0; workerIndex < workers; ++workerIndex)
+            {
+                threads.emplace_back([&, firstFrame, count]() {
+                    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+                    const bool uninitializeCom = SUCCEEDED(comHr);
+                    ComPtr<IWICImagingFactory> localWicFactory;
+                    HRESULT factoryHr = comHr;
+                    if (SUCCEEDED(factoryHr))
+                    {
+                        factoryHr = CoCreateInstance(
+                            CLSID_WICImagingFactory,
+                            nullptr,
+                            CLSCTX_INPROC_SERVER,
+                            IID_PPV_ARGS(localWicFactory.GetAddressOf()));
+                    }
+
+                    if (FAILED(factoryHr) || !localWicFactory)
+                    {
+                        workerFailed.store(true, std::memory_order_release);
+                    }
+                    else
+                    {
+                        for (;;)
+                        {
+                            if (workerFailed.load(std::memory_order_acquire))
+                                break;
+                            const int localIndex = nextLocalIndex.fetch_add(1, std::memory_order_relaxed);
+                            if (localIndex >= count)
+                                break;
+                            if (!renderer(
+                                firstFrame + localIndex,
+                                localWicFactory.Get(),
+                                renderedFrames[static_cast<size_t>(localIndex)]))
+                            {
+                                workerFailed.store(true, std::memory_order_release);
+                                break;
+                            }
+                        }
+                    }
+
+                    localWicFactory.Reset();
+                    if (uninitializeCom)
+                        CoUninitialize();
+                    });
+            }
+        }
+        catch (...)
+        {
+            launchFailed = true;
+            workerFailed.store(true, std::memory_order_release);
+        }
+
+        for (std::thread& worker : threads)
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+
+        if (!launchFailed && !workerFailed.load(std::memory_order_acquire))
+            return true;
+
+        // Retain compatibility on systems where a worker COM apartment or WIC
+        // factory cannot be created. Re-render this bounded batch on the original
+        // UI-thread factory rather than failing the complete export.
+        for (std::vector<BYTE>& framePixels : renderedFrames)
+            framePixels.clear();
+        return renderSequentially();
+    }
+
     void UpdateSoundToggleButton()
     {
         if (soundToggleButton_)
@@ -6740,6 +6921,10 @@ private:
             EnableWindow(swapEngineSidesButton_, haveEngines ? TRUE : FALSE);
         if (soundToggleButton_)
             EnableWindow(soundToggleButton_, TRUE);
+        if (exportThreadsLabel_)
+            EnableWindow(exportThreadsLabel_, TRUE);
+        if (exportThreadsEdit_)
+            EnableWindow(exportThreadsEdit_, TRUE);
         if (exportGifButton_)
             EnableWindow(exportGifButton_, TRUE);
         if (exportMp4Button_)
@@ -29007,8 +29192,8 @@ private:
             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
 
-        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
-        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        const std::wstring whiteName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::Black));
         RECT headerRect = gifExportShowEloAccuracy_
             ? RECT{ margin, 3, static_cast<int>(width) - margin, 32 }
         : RECT{ margin, 8, static_cast<int>(width) - margin, headerHeight - 4 };
@@ -29207,17 +29392,19 @@ private:
         UINT sourceHeight,
         UINT targetWidth,
         UINT targetHeight,
-        std::vector<BYTE>& target) const
+        std::vector<BYTE>& target,
+        IWICImagingFactory* renderFactory = nullptr) const
     {
         target.clear();
-        if (!wicFactory_ || source.empty() || sourceWidth == 0 || sourceHeight == 0 ||
+        IWICImagingFactory* factory = renderFactory ? renderFactory : wicFactory_.Get();
+        if (!factory || source.empty() || sourceWidth == 0 || sourceHeight == 0 ||
             targetWidth == 0 || targetHeight == 0)
             return false;
         if (source.size() < static_cast<size_t>(sourceWidth) * sourceHeight * 4u)
             return false;
 
         ComPtr<IWICBitmap> sourceBitmap;
-        HRESULT hr = wicFactory_->CreateBitmapFromMemory(
+        HRESULT hr = factory->CreateBitmapFromMemory(
             sourceWidth,
             sourceHeight,
             GUID_WICPixelFormat32bppBGRA,
@@ -29229,7 +29416,7 @@ private:
             return false;
 
         ComPtr<IWICBitmapScaler> scaler;
-        hr = wicFactory_->CreateBitmapScaler(scaler.GetAddressOf());
+        hr = factory->CreateBitmapScaler(scaler.GetAddressOf());
         if (FAILED(hr) || !scaler)
             return false;
         hr = scaler->Initialize(sourceBitmap.Get(), targetWidth, targetHeight,
@@ -29256,7 +29443,8 @@ private:
         int frameCount,
         UINT width,
         UINT height,
-        std::vector<BYTE>& pixels) const
+        std::vector<BYTE>& pixels,
+        IWICImagingFactory* renderFactory = nullptr) const
     {
         const UINT scale = ExportRasterScale(width, height);
         if (scale <= 1)
@@ -29266,7 +29454,7 @@ private:
         if (RenderGifFramePixelsNative(frame, frameIndex, frameCount, width, height,
             highResolution, scale) &&
             DownsampleExportPixelsFant(highResolution, width * scale, height * scale,
-                width, height, pixels))
+                width, height, pixels, renderFactory))
         {
             return true;
         }
@@ -29831,8 +30019,8 @@ private:
         GifDrawCenteredText(dc, brandText, brandRect, titleFont, RGB(241, 244, 247),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
-        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        const std::wstring whiteName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::Black));
         std::wstring headerLine = whiteName + L"  vs  " + blackName;
         const std::wstring state = ExportFrameTurnOrResultText(frame);
         if (!state.empty())
@@ -30129,8 +30317,8 @@ private:
         GifDrawCenteredText(dc, brandText, brandRect, titleFont, RGB(240, 244, 246),
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        const std::wstring whiteName = Utf8ToWide(PgnHeaderName(PieceColor::White));
-        const std::wstring blackName = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        const std::wstring whiteName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::White));
+        const std::wstring blackName = Utf8ToWide(ExportPlayerNameForRender(PieceColor::Black));
         RECT playersRect{ static_cast<int>(width) / 3, 5, static_cast<int>(width) - margin, headerH / 2 + 6 };
         GifDrawCenteredText(dc, whiteName + L"  vs  " + blackName, playersRect, titleFont, RGB(245, 247, 249),
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -30318,7 +30506,8 @@ private:
         int frameIndex,
         UINT width,
         UINT height,
-        std::vector<BYTE>& pixels) const
+        std::vector<BYTE>& pixels,
+        IWICImagingFactory* renderFactory = nullptr) const
     {
         const UINT scale = ExportRasterScale(width, height);
         if (scale <= 1)
@@ -30328,7 +30517,7 @@ private:
         if (RenderMp4FramePixelsNative(allFrames, frameIndex, width, height,
             highResolution, scale) &&
             DownsampleExportPixelsFant(highResolution, width * scale, height * scale,
-                width, height, pixels))
+                width, height, pixels, renderFactory))
         {
             return true;
         }
@@ -30696,6 +30885,7 @@ private:
         const std::vector<GifExportFrame>& frames,
         int startFrame,
         int endFrame,
+        int renderThreads,
         bool includeAudio,
         bool& usedSynthesizedAudio,
         HRESULT& failureHr)
@@ -30975,47 +31165,68 @@ private:
             return writeAudioUntilSample(targetSample, forcePartialChunk);
             };
 
-        std::vector<BYTE> pixels;
-        for (int frameIndex = startFrame; SUCCEEDED(hr) && frameIndex <= endFrame; ++frameIndex)
+        renderThreads = std::max(1, renderThreads);
+        const int renderBatchSize = renderThreads;
+        for (int batchStart = startFrame;
+            SUCCEEDED(hr) && batchStart <= endFrame;
+            batchStart += renderBatchSize)
         {
-            if (!RenderMp4FramePixels(frames, frameIndex, width, height, pixels))
+            const int batchEnd = std::min(endFrame, batchStart + renderBatchSize - 1);
+            std::vector<std::vector<BYTE>> renderedBatch;
+            const bool rendered = RenderExportBatchParallel(
+                batchStart,
+                batchEnd,
+                renderThreads,
+                [&](int frameIndex, IWICImagingFactory* factory, std::vector<BYTE>& pixels) {
+                    return RenderMp4FramePixels(
+                        frames, frameIndex, width, height, pixels, factory);
+                },
+                renderedBatch);
+            if (!rendered)
             {
                 hr = E_FAIL;
                 break;
             }
 
-            ComPtr<IMFMediaBuffer> frameBuffer;
-            hr = CreateMp4FrameBuffer(pixels, width, height, frameBuffer);
-            if (FAILED(hr))
-                break;
-
-            const GifExportFrame& frame = frames[static_cast<size_t>(frameIndex)];
-            if (includeAudio &&
-                !frame.isBrilliantPathwayReturn && !frame.playedUci.empty())
+            for (int frameIndex = batchStart;
+                SUCCEEDED(hr) && frameIndex <= batchEnd;
+                ++frameIndex)
             {
-                const Mp4PcmClip* clip = ExportFrameMoveWasCapture(frame)
-                    ? &captureClip
-                    : &moveClip;
-                const LONGLONG startSample =
-                    (videoSampleTime * kAudioSampleRate + kHundredNanosecondsPerSecond / 2) /
-                    kHundredNanosecondsPerSecond;
-                activeAudioEvents.push_back(Mp4AudioEvent{ startSample, clip });
-            }
+                std::vector<BYTE>& pixels =
+                    renderedBatch[static_cast<size_t>(frameIndex - batchStart)];
+                ComPtr<IMFMediaBuffer> frameBuffer;
+                hr = CreateMp4FrameBuffer(pixels, width, height, frameBuffer);
+                if (FAILED(hr))
+                    break;
 
-            const int holdMs = Mp4HoldMillisecondsForFrame(frames, frameIndex, startFrame, endFrame);
-            const int repeatFrames = std::max(1, static_cast<int>(std::llround(
-                static_cast<double>(holdMs) * fps / 1000.0)));
-            for (int repeat = 0; repeat < repeatFrames && SUCCEEDED(hr); ++repeat)
-            {
-                hr = WriteMp4Sample(
-                    writer.Get(),
-                    videoStreamIndex,
-                    frameBuffer.Get(),
-                    videoSampleTime,
-                    frameDuration);
-                videoSampleTime += frameDuration;
-                if (SUCCEEDED(hr) && includeAudio)
-                    hr = writeAudioUntil(videoSampleTime, false);
+                const GifExportFrame& frame = frames[static_cast<size_t>(frameIndex)];
+                if (includeAudio &&
+                    !frame.isBrilliantPathwayReturn && !frame.playedUci.empty())
+                {
+                    const Mp4PcmClip* clip = ExportFrameMoveWasCapture(frame)
+                        ? &captureClip
+                        : &moveClip;
+                    const LONGLONG startSample =
+                        (videoSampleTime * kAudioSampleRate + kHundredNanosecondsPerSecond / 2) /
+                        kHundredNanosecondsPerSecond;
+                    activeAudioEvents.push_back(Mp4AudioEvent{ startSample, clip });
+                }
+
+                const int holdMs = Mp4HoldMillisecondsForFrame(frames, frameIndex, startFrame, endFrame);
+                const int repeatFrames = std::max(1, static_cast<int>(std::llround(
+                    static_cast<double>(holdMs) * fps / 1000.0)));
+                for (int repeat = 0; repeat < repeatFrames && SUCCEEDED(hr); ++repeat)
+                {
+                    hr = WriteMp4Sample(
+                        writer.Get(),
+                        videoStreamIndex,
+                        frameBuffer.Get(),
+                        videoSampleTime,
+                        frameDuration);
+                    videoSampleTime += frameDuration;
+                    if (SUCCEEDED(hr) && includeAudio)
+                        hr = writeAudioUntil(videoSampleTime, false);
+                }
             }
         }
 
@@ -31052,7 +31263,8 @@ private:
         const std::wstring& path,
         const std::vector<GifExportFrame>& frames,
         int startFrame,
-        int endFrame)
+        int endFrame,
+        int renderThreads)
     {
         Mp4WriteResult result;
         result.audioRequested = mp4ExportIncludeAudio_;
@@ -31061,7 +31273,7 @@ private:
         {
             bool unusedSynthesized = false;
             result.ok = WriteAnalysisMp4Attempt(
-                path, frames, startFrame, endFrame, false,
+                path, frames, startFrame, endFrame, renderThreads, false,
                 unusedSynthesized, result.failureHr);
             return result;
         }
@@ -31069,7 +31281,7 @@ private:
         bool synthesizedAudio = false;
         HRESULT audioAttemptHr = S_OK;
         if (WriteAnalysisMp4Attempt(
-            path, frames, startFrame, endFrame, true,
+            path, frames, startFrame, endFrame, renderThreads, true,
             synthesizedAudio, audioAttemptHr))
         {
             result.ok = true;
@@ -31085,7 +31297,7 @@ private:
         bool unusedSynthesized = false;
         HRESULT videoOnlyHr = S_OK;
         if (WriteAnalysisMp4Attempt(
-            path, frames, startFrame, endFrame, false,
+            path, frames, startFrame, endFrame, renderThreads, false,
             unusedSynthesized, videoOnlyHr))
         {
             result.ok = true;
@@ -31153,6 +31365,7 @@ private:
         if (!GetSaveFileNameW(&ofn))
             return;
 
+        CaptureExportPlayerNameSnapshots();
         std::vector<GifExportFrame> frames = BuildGifExportFrames();
         if (frames.empty())
         {
@@ -31190,6 +31403,15 @@ private:
             maxPly);
         const int startFrame = ExportStartFrameForPly(frames, selectedStartPly);
         const int endFrame = std::max(startFrame, ExportEndFrameForPly(frames, selectedEndPly));
+        const UINT outputRenderWidth = mp4ExportYoutubeShorts_
+            ? 1080u : static_cast<UINT>(std::max(1280, mp4ExportWidth_ & ~1));
+        const UINT outputRenderHeight = mp4ExportYoutubeShorts_
+            ? 1920u : static_cast<UINT>(std::max(720, mp4ExportHeight_ & ~1));
+        const int renderThreads = EffectiveExportRenderThreads(
+            ReadExportThreadCount(),
+            endFrame - startFrame + 1,
+            outputRenderWidth,
+            outputRenderHeight);
 
         int pathwayFrameCount = 0;
         for (int i = startFrame; i <= endFrame && i < static_cast<int>(frames.size()); ++i)
@@ -31201,19 +31423,22 @@ private:
         if (mp4ExportYoutubeShorts_)
         {
             engineStatusText_ = mp4ExportIncludeAudio_
-                ? L"Encoding 9:16 YouTube Shorts H.264 MP4 with AAC move/capture audio..."
-                : L"Encoding 9:16 YouTube Shorts H.264 MP4 (video only)...";
+                ? L"Encoding 9:16 YouTube Shorts H.264 MP4 with AAC move/capture audio"
+                : L"Encoding 9:16 YouTube Shorts H.264 MP4 (video only)";
         }
         else
         {
             engineStatusText_ = mp4ExportIncludeAudio_
-                ? L"Encoding horizontal H.264 MP4 with AAC move/capture audio..."
-                : L"Encoding horizontal H.264 MP4 (video only)...";
+                ? L"Encoding horizontal H.264 MP4 with AAC move/capture audio"
+                : L"Encoding horizontal H.264 MP4 (video only)";
         }
+        engineStatusText_ += L" using " + std::to_wstring(renderThreads) +
+            L" parallel frame-render threads...";
         UpdateGameStatus();
         RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 
-        const Mp4WriteResult writeResult = WriteAnalysisMp4(path, frames, startFrame, endFrame);
+        const Mp4WriteResult writeResult = WriteAnalysisMp4(
+            path, frames, startFrame, endFrame, renderThreads);
         const bool ok = writeResult.ok;
         bool metadataOk = true;
         if (ok && mp4ExportEmbedPgn_)
@@ -31232,7 +31457,8 @@ private:
                 L" positions / " + std::to_wstring(endFrame - startFrame + 1) +
                 L" playback frames @ " + std::to_wstring(outputWidth) + L"x" +
                 std::to_wstring(outputHeight) + L" / " +
-                std::to_wstring(mp4ExportFps_) + L" fps / H.264";
+                std::to_wstring(mp4ExportFps_) + L" fps / H.264 / " +
+                std::to_wstring(renderThreads) + L" render threads";
 
             engineStatusText_ += mp4ExportYoutubeShorts_
                 ? L" / YouTube Shorts 9:16"
@@ -31345,7 +31571,10 @@ private:
         writer->SetMetadataByName(L"/grctlext/Disposal", &value);
     }
 
-    bool WriteAnimatedGif(const std::wstring& path, const std::vector<GifExportFrame>& frames)
+    bool WriteAnimatedGif(
+        const std::wstring& path,
+        const std::vector<GifExportFrame>& frames,
+        int renderThreads)
     {
         if (!wicFactory_ || path.empty() || frames.empty())
             return false;
@@ -31504,110 +31733,120 @@ private:
         if (gifExportEmbedPgn_)
             GifSetPgnMetadata(encoder.Get(), BuildPgnText());
 
-        std::vector<BYTE> pixels;
-        for (size_t i = 0; i < frames.size(); ++i)
+        renderThreads = std::max(1, renderThreads);
+        const size_t renderBatchSize = static_cast<size_t>(renderThreads);
+        for (size_t batchStart = 0; batchStart < frames.size(); batchStart += renderBatchSize)
         {
-            if (!RenderGifFramePixels(frames[i], static_cast<int>(i), static_cast<int>(frames.size()),
-                kGifWidth, kGifHeight, pixels))
+            const size_t batchEnd = std::min(frames.size(), batchStart + renderBatchSize);
+            std::vector<std::vector<BYTE>> renderedBatch;
+            if (!RenderExportBatchParallel(
+                static_cast<int>(batchStart),
+                static_cast<int>(batchEnd - 1),
+                renderThreads,
+                [&](int frameIndex, IWICImagingFactory* factory, std::vector<BYTE>& pixels) {
+                    return RenderGifFramePixels(
+                        frames[static_cast<size_t>(frameIndex)],
+                        frameIndex,
+                        static_cast<int>(frames.size()),
+                        kGifWidth,
+                        kGifHeight,
+                        pixels,
+                        factory);
+                },
+                renderedBatch))
             {
                 return false;
             }
 
-            ComPtr<IWICBitmap> sourceBitmap;
-            hr = createBitmapFromPixels(pixels, sourceBitmap);
-            if (FAILED(hr))
-                return false;
-
-            ComPtr<IWICFormatConverter> converter;
-            hr = wicFactory_->CreateFormatConverter(converter.GetAddressOf());
-            if (FAILED(hr))
-                return false;
-
-            // Reuse the global palette for every frame so color indexes remain
-            // stable during optimization/transcoding. Error diffusion retains more
-            // antialiased edge and text detail after the supersampled frame is reduced
-            // to GIF's 256-color limit; all rendered pixels are opaque at this stage.
-            hr = converter->Initialize(
-                sourceBitmap.Get(),
-                GUID_WICPixelFormat8bppIndexed,
-                WICBitmapDitherTypeErrorDiffusion,
-                globalPalette.Get(),
-                0.0,
-                WICBitmapPaletteTypeCustom);
-            if (FAILED(hr))
+            for (size_t i = batchStart; i < batchEnd; ++i)
             {
-                // Very old WIC implementations may not expose error diffusion
-                // for a supplied global palette. Preserve export compatibility
-                // by retrying the same palette without dithering.
+                std::vector<BYTE>& pixels = renderedBatch[i - batchStart];
+                ComPtr<IWICBitmap> sourceBitmap;
+                hr = createBitmapFromPixels(pixels, sourceBitmap);
+                if (FAILED(hr))
+                    return false;
+
+                ComPtr<IWICFormatConverter> converter;
+                hr = wicFactory_->CreateFormatConverter(converter.GetAddressOf());
+                if (FAILED(hr))
+                    return false;
+
+                // Palette conversion and encoder commit remain intentionally ordered.
+                // The expensive supersampled BGRA frame rasters above are produced by
+                // independent workers, while GIF frame indexes and delays stay stable.
                 hr = converter->Initialize(
                     sourceBitmap.Get(),
                     GUID_WICPixelFormat8bppIndexed,
-                    WICBitmapDitherTypeNone,
+                    WICBitmapDitherTypeErrorDiffusion,
                     globalPalette.Get(),
                     0.0,
                     WICBitmapPaletteTypeCustom);
+                if (FAILED(hr))
+                {
+                    hr = converter->Initialize(
+                        sourceBitmap.Get(),
+                        GUID_WICPixelFormat8bppIndexed,
+                        WICBitmapDitherTypeNone,
+                        globalPalette.Get(),
+                        0.0,
+                        WICBitmapPaletteTypeCustom);
+                }
+                if (FAILED(hr))
+                    return false;
+
+                ComPtr<IWICBitmapFrameEncode> gifFrame;
+                ComPtr<IPropertyBag2> frameProperties;
+                hr = encoder->CreateNewFrame(gifFrame.GetAddressOf(), frameProperties.GetAddressOf());
+                if (FAILED(hr))
+                    return false;
+                hr = gifFrame->Initialize(frameProperties.Get());
+                if (FAILED(hr))
+                    return false;
+                hr = gifFrame->SetSize(kGifWidth, kGifHeight);
+                if (FAILED(hr))
+                    return false;
+                hr = gifFrame->SetResolution(96.0, 96.0);
+                if (FAILED(hr))
+                    return false;
+
+                WICPixelFormatGUID format = GUID_WICPixelFormat8bppIndexed;
+                hr = gifFrame->SetPixelFormat(&format);
+                if (FAILED(hr) || !IsEqualGUID(format, GUID_WICPixelFormat8bppIndexed))
+                    return false;
+
+                int delayMs = gifExportMoveDelayMs_;
+                if (i == 0)
+                    delayMs = gifExportStartDelayMs_;
+                if (i + 1 == frames.size() && !frames[i].brilliantPathway)
+                {
+                    delayMs = frames.size() == 1
+                        ? std::max(gifExportStartDelayMs_, gifExportFinalDelayMs_)
+                        : gifExportFinalDelayMs_;
+                }
+
+                double pauseMultiplier = 1.0;
+                if (i > 0 && frames[i].qualityKind == MoveQualityKind::Brilliant)
+                    pauseMultiplier *= gifExportBrilliantPauseMultiplier_;
+                else if (i > 0 && frames[i].qualityKind == MoveQualityKind::Blunder)
+                    pauseMultiplier *= gifExportBlunderPauseMultiplier_;
+                if (std::isfinite(frames[i].holdMultiplier) && frames[i].holdMultiplier > 0.0)
+                    pauseMultiplier *= frames[i].holdMultiplier;
+                if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0)
+                    delayMs = static_cast<int>(std::llround(static_cast<double>(delayMs) * pauseMultiplier));
+
+                if (i + 1 == frames.size() && frames[i].brilliantPathway)
+                    delayMs = std::max(delayMs, gifExportFinalDelayMs_);
+
+                const UINT delay = std::min<UINT>(65535u,
+                    static_cast<UINT>(std::max(1, (ClampInt(delayMs, 10, 655350) + 5) / 10)));
+                GifSetFrameMetadata(gifFrame.Get(), delay);
+                hr = gifFrame->WriteSource(converter.Get(), nullptr);
+                if (FAILED(hr))
+                    return false;
+                hr = gifFrame->Commit();
+                if (FAILED(hr))
+                    return false;
             }
-            if (FAILED(hr))
-                return false;
-
-            ComPtr<IWICBitmapFrameEncode> gifFrame;
-            ComPtr<IPropertyBag2> frameProperties;
-            hr = encoder->CreateNewFrame(gifFrame.GetAddressOf(), frameProperties.GetAddressOf());
-            if (FAILED(hr))
-                return false;
-            hr = gifFrame->Initialize(frameProperties.Get());
-            if (FAILED(hr))
-                return false;
-            hr = gifFrame->SetSize(kGifWidth, kGifHeight);
-            if (FAILED(hr))
-                return false;
-            hr = gifFrame->SetResolution(96.0, 96.0);
-            if (FAILED(hr))
-                return false;
-
-            WICPixelFormatGUID format = GUID_WICPixelFormat8bppIndexed;
-            hr = gifFrame->SetPixelFormat(&format);
-            if (FAILED(hr) || !IsEqualGUID(format, GUID_WICPixelFormat8bppIndexed))
-                return false;
-
-            int delayMs = gifExportMoveDelayMs_;
-            if (i == 0)
-                delayMs = gifExportStartDelayMs_;
-            if (i + 1 == frames.size() && !frames[i].brilliantPathway)
-            {
-                delayMs = frames.size() == 1
-                    ? std::max(gifExportStartDelayMs_, gifExportFinalDelayMs_)
-                    : gifExportFinalDelayMs_;
-            }
-
-            double pauseMultiplier = 1.0;
-            if (i > 0 && frames[i].qualityKind == MoveQualityKind::Brilliant)
-                pauseMultiplier *= gifExportBrilliantPauseMultiplier_;
-            else if (i > 0 && frames[i].qualityKind == MoveQualityKind::Blunder)
-                pauseMultiplier *= gifExportBlunderPauseMultiplier_;
-            if (std::isfinite(frames[i].holdMultiplier) && frames[i].holdMultiplier > 0.0)
-                pauseMultiplier *= frames[i].holdMultiplier;
-            if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0)
-                delayMs = static_cast<int>(std::llround(static_cast<double>(delayMs) * pauseMultiplier));
-
-            // A pathway's final gray-board move is held for exactly twice the
-            // normal move interval. If it also ends the file, never shorten the
-            // user's final-pause setting.
-            if (i + 1 == frames.size() && frames[i].brilliantPathway)
-                delayMs = std::max(delayMs, gifExportFinalDelayMs_);
-
-            const UINT delay = std::min<UINT>(65535u,
-                static_cast<UINT>(std::max(1, (ClampInt(delayMs, 10, 655350) + 5) / 10)));
-
-            // Write metadata before pixel data so every decoder sees the frame's
-            // timing and disposal information as part of the frame descriptor.
-            GifSetFrameMetadata(gifFrame.Get(), delay);
-            hr = gifFrame->WriteSource(converter.Get(), nullptr);
-            if (FAILED(hr))
-                return false;
-            hr = gifFrame->Commit();
-            if (FAILED(hr))
-                return false;
         }
 
         return SUCCEEDED(encoder->Commit());
@@ -31630,6 +31869,7 @@ private:
         if (!GetSaveFileNameW(&ofn))
             return;
 
+        CaptureExportPlayerNameSnapshots();
         std::vector<GifExportFrame> frames = BuildGifExportFrames();
         if (frames.empty())
         {
@@ -31651,13 +31891,27 @@ private:
             gifExportPieceAnimations_,
             gifExportSmoothEval_,
             6);
-        const bool ok = WriteAnimatedGif(path, frames);
+        const UINT gifRenderWidth = static_cast<UINT>(std::max(160, gifExportWidth_));
+        const UINT gifRenderHeight = static_cast<UINT>(std::max(180, gifExportHeight_));
+        const int renderThreads = EffectiveExportRenderThreads(
+            ReadExportThreadCount(),
+            static_cast<int>(frames.size()),
+            gifRenderWidth,
+            gifRenderHeight);
+        engineStatusText_ = L"Rendering GIF with " + std::to_wstring(renderThreads) +
+            L" parallel frame-render threads...";
+        UpdateGameStatus();
+        RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        const bool ok = WriteAnimatedGif(path, frames, renderThreads);
         SetCursor(previousCursor);
         EnableWindow(exportGifButton_, TRUE);
 
         if (ok)
         {
-            engineStatusText_ = L"GIF exported: " + std::to_wstring(frames.size()) + L" frames @ " + std::to_wstring(gifExportWidth_) + L"x" + std::to_wstring(gifExportHeight_);
+            engineStatusText_ = L"GIF exported: " + std::to_wstring(frames.size()) +
+                L" frames @ " + std::to_wstring(gifExportWidth_) + L"x" +
+                std::to_wstring(gifExportHeight_) + L" / " +
+                std::to_wstring(renderThreads) + L" render threads";
             if (gifExportShowBrilliantPathway_ && pathwayStats.brilliantMoves > 0)
             {
                 engineStatusText_ += L" / " + std::to_wstring(pathwayStats.simulationsAdded) + L" best-line simulations";
@@ -34546,6 +34800,11 @@ private:
     HWND moveDelayEdit_ = nullptr;
     HWND swapEngineSidesButton_ = nullptr;
     HWND soundToggleButton_ = nullptr;
+    HWND exportThreadsLabel_ = nullptr;
+    HWND exportThreadsEdit_ = nullptr;
+    int exportThreadCount_ = 8;
+    std::string exportWhiteNameSnapshot_;
+    std::string exportBlackNameSnapshot_;
     HWND humanMoveCheck_ = nullptr;
     HWND humanEloLabel_ = nullptr;
     HWND humanEloEdit_ = nullptr;
