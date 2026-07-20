@@ -141,10 +141,15 @@
 // - keeps Black as the opening side regardless of player color or board orientation
 // - preserves the variant through PDN tags, history, navigation, Board Edit, GIF, and MP4 export
 // - retains Force Jump, Majority wins, 64-square movement, captures, and promotion behavior
+// v95 Board Configurator player names:
+// - adds editable White and Black player-name fields directly to the Board Configurator
+// - persists optional name overrides beside the executable and preserves them across resets/variants
+// - uses the overrides for PGN, PDN, GIF, MP4, Shorts, captions, and embedded metadata
+// - imports White/Black tags from loaded PGN/PDN when no UI override replaces them
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v94_ComplexCheckers_20260719";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v95_PlayerNames_20260719";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -234,6 +239,8 @@ static constexpr int ID_FORCE_JUMP_CHECK = 1071;
 static constexpr int ID_MAJORITY_CHECK = 1072;
 static constexpr int ID_SAVE_POSITION_BUTTON = 1073;
 static constexpr int ID_BOARD_VARIANT_COMPLEX_CHECKERS_RADIO = 1074;
+static constexpr int ID_BOARD_CONFIG_WHITE_NAME_EDIT = 1075;
+static constexpr int ID_BOARD_CONFIG_BLACK_NAME_EDIT = 1076;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -2564,6 +2571,7 @@ public:
 
     void ForceTerminateEverythingNow()
     {
+        CommitBoardConfiguratorPlayerNames(false);
         SaveHumanTimeInstantSettingsFile();
 
         // Absolute hard-close path.  Do not run remote-server cleanup, save paths,
@@ -2601,6 +2609,7 @@ public:
             return;
         }
 
+        CommitBoardConfiguratorPlayerNames(false);
         SaveHumanTimeInstantSettingsFile();
 
         const bool alreadyStarted = shutdownStarted_.exchange(true, std::memory_order_acq_rel);
@@ -3442,7 +3451,9 @@ private:
                 // ReadAnalysisEngineSettings().
                 if (id == ID_LINES_COUNT_EDIT || id == ID_ENGINE_TIMEOUT_EDIT ||
                     id == ID_ENGINE_THREADS_EDIT || id == ID_CLOCK_EDIT ||
-                    id == ID_HUMAN_DEPTH_OFFSET_EDIT || id == ID_MOVE_DELAY_EDIT || IsCustomOptionEditId(id))
+                    id == ID_HUMAN_DEPTH_OFFSET_EDIT || id == ID_MOVE_DELAY_EDIT ||
+                    id == ID_BOARD_CONFIG_WHITE_NAME_EDIT || id == ID_BOARD_CONFIG_BLACK_NAME_EDIT ||
+                    IsCustomOptionEditId(id))
                     return 0;
             }
             if (id == ID_PRIMARY_ENGINE_COMBO || id == ID_SECONDARY_ENGINE_COMBO)
@@ -3489,6 +3500,17 @@ private:
             if (id == ID_BOARD_CONFIG_APPLY_BUTTON)
             {
                 ApplyBoardConfiguratorMoveText();
+                return 0;
+            }
+            if (id == ID_BOARD_CONFIG_WHITE_NAME_EDIT || id == ID_BOARD_CONFIG_BLACK_NAME_EDIT)
+            {
+                if (!suppressControlChangeRestart_)
+                {
+                    if (HIWORD(wParam) == EN_CHANGE)
+                        CommitBoardConfiguratorPlayerNames(false, false);
+                    else if (HIWORD(wParam) == EN_KILLFOCUS)
+                        CommitBoardConfiguratorPlayerNames(true, true);
+                }
                 return 0;
             }
             if (id == ID_BOARD_VARIANT_STANDARD_RADIO ||
@@ -3985,6 +4007,13 @@ private:
             if (wParam == VK_RETURN && GetFocus() == boardConfigMoveEdit_)
             {
                 ApplyBoardConfiguratorMoveText();
+                return 0;
+            }
+            if (wParam == VK_RETURN &&
+                (GetFocus() == boardConfigWhiteNameEdit_ || GetFocus() == boardConfigBlackNameEdit_))
+            {
+                CommitBoardConfiguratorPlayerNames(true);
+                SetFocus(hwnd_);
                 return 0;
             }
             if (wParam == VK_ESCAPE)
@@ -4578,6 +4607,12 @@ private:
         boardConfigMoveLabel_ = CreateWindowExW(0, L"STATIC", L"Move / spawn syntax", WS_CHILD | WS_VISIBLE, 0, 0, 180, 20, hwnd_, nullptr, instance_, nullptr);
         boardConfigMoveEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 160, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_MOVE_EDIT), instance_, nullptr);
         boardConfigApplyButton_ = CreateWindowExW(0, L"BUTTON", L"Apply", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 64, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_APPLY_BUTTON), instance_, nullptr);
+        boardConfigWhiteNameLabel_ = CreateWindowExW(0, L"STATIC", L"White", WS_CHILD | WS_VISIBLE, 0, 0, 42, 20, hwnd_, nullptr, instance_, nullptr);
+        boardConfigWhiteNameEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 92, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_WHITE_NAME_EDIT), instance_, nullptr);
+        boardConfigBlackNameLabel_ = CreateWindowExW(0, L"STATIC", L"Black", WS_CHILD | WS_VISIBLE, 0, 0, 42, 20, hwnd_, nullptr, instance_, nullptr);
+        boardConfigBlackNameEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 92, 24, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_CONFIG_BLACK_NAME_EDIT), instance_, nullptr);
+        SendMessageW(boardConfigWhiteNameEdit_, EM_SETLIMITTEXT, 64, 0);
+        SendMessageW(boardConfigBlackNameEdit_, EM_SETLIMITTEXT, 64, 0);
         boardVariantStandardRadio_ = CreateWindowExW(0, L"BUTTON", L"Standard", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | WS_GROUP, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_STANDARD_RADIO), instance_, nullptr);
         boardVariantFogRadio_ = CreateWindowExW(0, L"BUTTON", L"Fog of war", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_FOG_RADIO), instance_, nullptr);
         boardVariantCheckersRadio_ = CreateWindowExW(0, L"BUTTON", L"Checkers", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 100, 22, hwnd_, reinterpret_cast<HMENU>(ID_BOARD_VARIANT_CHECKERS_RADIO), instance_, nullptr);
@@ -4602,6 +4637,8 @@ private:
         LoadUciConfigEditorText();
         UpdateUciConfigSwitchButtonText();
         LoadHumanTimeInstantSettingsFile();
+        LoadConfiguredPlayerNamesFile();
+        UpdateBoardConfiguratorPlayerNameControls();
         ResetGameClockFromInput(false);
         UpdateControlEnabledState();
 
@@ -6741,6 +6778,10 @@ private:
             EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardConfigApplyButton_)
             EnableWindow(boardConfigApplyButton_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+        if (boardConfigWhiteNameEdit_)
+            EnableWindow(boardConfigWhiteNameEdit_, TRUE);
+        if (boardConfigBlackNameEdit_)
+            EnableWindow(boardConfigBlackNameEdit_, TRUE);
         if (forceJumpCheck_)
             EnableWindow(forceJumpCheck_,
                 (appMode_ != AppMode::RemotePlay && IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
@@ -6933,6 +6974,97 @@ private:
         GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
         const std::wstring dir = DirectoryOf(modulePath);
         return dir + (primary ? L"\\primary_config.txt" : L"\\secondary_config.txt");
+    }
+
+    std::wstring ConfiguredPlayerNamesFilePath() const
+    {
+        wchar_t modulePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        return DirectoryOf(modulePath) + L"\\player_names.txt";
+    }
+
+    static std::string NormalizeConfiguredPlayerName(std::string value)
+    {
+        value = TrimAscii(value);
+        value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char ch) {
+            return ch < 0x20 || ch == 0x7F;
+            }), value.end());
+        return TrimAscii(value);
+    }
+
+    void UpdateBoardConfiguratorPlayerNameControls()
+    {
+        if (!boardConfigWhiteNameEdit_ || !boardConfigBlackNameEdit_)
+            return;
+
+        const bool previousSuppress = suppressControlChangeRestart_;
+        suppressControlChangeRestart_ = true;
+        const std::wstring white = Utf8ToWide(PgnHeaderName(PieceColor::White));
+        const std::wstring black = Utf8ToWide(PgnHeaderName(PieceColor::Black));
+        SetWindowTextW(boardConfigWhiteNameEdit_, white.c_str());
+        SetWindowTextW(boardConfigBlackNameEdit_, black.c_str());
+        suppressControlChangeRestart_ = previousSuppress;
+    }
+
+    void SaveConfiguredPlayerNamesFile() const
+    {
+        std::ostringstream out;
+        out << "# DirectXChess player-name overrides; blank values use game/engine defaults\n";
+        out << "white=" << configuredWhiteName_ << '\n';
+        out << "black=" << configuredBlackName_ << '\n';
+        WriteUtf8TextFile(ConfiguredPlayerNamesFilePath(), out.str());
+    }
+
+    void LoadConfiguredPlayerNamesFile()
+    {
+        configuredWhiteName_.clear();
+        configuredBlackName_.clear();
+        const std::string text = ReadUtf8TextFile(ConfiguredPlayerNamesFilePath());
+        std::istringstream input(text);
+        std::string line;
+        while (std::getline(input, line))
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            line = TrimAscii(line);
+            if (line.empty() || line[0] == '#' || line.rfind("//", 0) == 0)
+                continue;
+            const size_t equals = line.find('=');
+            if (equals == std::string::npos)
+                continue;
+            const std::string key = LowerAsciiText(TrimAscii(line.substr(0, equals)));
+            const std::string value = NormalizeConfiguredPlayerName(line.substr(equals + 1));
+            if (key == "white")
+                configuredWhiteName_ = value;
+            else if (key == "black")
+                configuredBlackName_ = value;
+        }
+    }
+
+    void CommitBoardConfiguratorPlayerNames(bool updateStatus, bool rewriteControls = true)
+    {
+        if (!boardConfigWhiteNameEdit_ || !boardConfigBlackNameEdit_)
+            return;
+
+        wchar_t whiteBuffer[256]{};
+        wchar_t blackBuffer[256]{};
+        GetWindowTextW(boardConfigWhiteNameEdit_, whiteBuffer, static_cast<int>(_countof(whiteBuffer)));
+        GetWindowTextW(boardConfigBlackNameEdit_, blackBuffer, static_cast<int>(_countof(blackBuffer)));
+        configuredWhiteName_ = NormalizeConfiguredPlayerName(WideToUtf8(whiteBuffer));
+        configuredBlackName_ = NormalizeConfiguredPlayerName(WideToUtf8(blackBuffer));
+        SaveConfiguredPlayerNamesFile();
+        if (rewriteControls)
+            UpdateBoardConfiguratorPlayerNameControls();
+
+        if (updateStatus)
+        {
+            engineStatusText_ = L"Export player names updated: ";
+            engineStatusText_ += Utf8ToWide(PgnHeaderName(PieceColor::White));
+            engineStatusText_ += L" vs ";
+            engineStatusText_ += Utf8ToWide(PgnHeaderName(PieceColor::Black));
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
 
     std::wstring HumanTimeInstantSettingsFilePath() const
@@ -10473,7 +10605,7 @@ private:
         boardConfiguratorTop_ = boardTop_;
         boardConfiguratorHeight_ = boardSize_;
         boardConfiguratorVisible_ =
-            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 210.0f;
+            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 325.0f;
 
         LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
@@ -10657,6 +10789,8 @@ private:
         const bool visible = boardConfiguratorVisible_;
         for (HWND control : {
             boardConfigMoveLabel_, boardConfigMoveEdit_, boardConfigApplyButton_,
+                boardConfigWhiteNameLabel_, boardConfigWhiteNameEdit_,
+                boardConfigBlackNameLabel_, boardConfigBlackNameEdit_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
                 boardVariantComplexCheckersRadio_, forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
         {
@@ -10682,7 +10816,20 @@ private:
         move(boardConfigMoveEdit_, left, top + 21, std::max(52, width - buttonW - 7), 24);
         move(boardConfigApplyButton_, right - buttonW, top + 21, buttonW, 24);
 
+        // Player names share one compact row, even at the minimum configurator width.
+        // They are metadata/presentation settings only and never alter side assignment.
         int y = top + 64;
+        const int nameGap = 7;
+        const int nameHalf = std::max(1, (width - nameGap) / 2);
+        const int nameLabelW = std::min(42, std::max(32, nameHalf / 3));
+        move(boardConfigWhiteNameLabel_, left, y + 3, nameLabelW, 20);
+        move(boardConfigWhiteNameEdit_, left + nameLabelW, y,
+            std::max(1, nameHalf - nameLabelW), 24);
+        const int blackLeft = left + nameHalf + nameGap;
+        move(boardConfigBlackNameLabel_, blackLeft, y + 3, nameLabelW, 20);
+        move(boardConfigBlackNameEdit_, blackLeft + nameLabelW, y,
+            std::max(1, width - nameHalf - nameGap - nameLabelW), 24);
+        y += 28;
         // Standard and Fog share one row so adding Complex Checkers does not push
         // the animation controls below the configurator on compact windows.
         const int variantGap = 6;
@@ -10745,11 +10892,9 @@ private:
             D2D1::RectF(panel.left + 12.0f, panel.top + 7.0f, panel.right - 8.0f, panel.top + 31.0f),
             uiTextBrush_.Get());
 
-        // The native controls end around panel.top + 238. On compact windows the
-        // board can be only 256 px high, so drawing a bottom-anchored help block
-        // would cover the Piece animations / Smooth eval controls. Only render the
-        // explanatory paragraph when a separate footer region actually exists.
-        const float helpTop = panel.top + 278.0f;
+        // Player-name controls add one compact row. Only render help text when a
+        // separate footer remains below every native Board Configurator control.
+        const float helpTop = panel.top + 306.0f;
         if (helpTop + 34.0f <= panel.bottom - 10.0f)
         {
             std::wstring help;
@@ -26083,10 +26228,15 @@ private:
     {
         pgnWhiteName_ = DynamicPgnPlayerName(PieceColor::White);
         pgnBlackName_ = DynamicPgnPlayerName(PieceColor::Black);
+        UpdateBoardConfiguratorPlayerNameControls();
     }
 
     std::string PgnHeaderName(PieceColor side) const
     {
+        if (side == PieceColor::White && !configuredWhiteName_.empty())
+            return configuredWhiteName_;
+        if (side == PieceColor::Black && !configuredBlackName_.empty())
+            return configuredBlackName_;
         if (side == PieceColor::White && !pgnWhiteName_.empty())
             return pgnWhiteName_;
         if (side == PieceColor::Black && !pgnBlackName_.empty())
@@ -26608,6 +26758,17 @@ private:
 
         outFen = BuildFenFromBoardFields(board, side, castling, ep, halfmove, fullmove);
         return true;
+    }
+
+    void LoadPgnPlayerNamesFromTags(const std::string& text)
+    {
+        const std::string white = NormalizeConfiguredPlayerName(PgnTagValue(text, "White"));
+        const std::string black = NormalizeConfiguredPlayerName(PgnTagValue(text, "Black"));
+        if (!white.empty())
+            pgnWhiteName_ = white;
+        if (!black.empty())
+            pgnBlackName_ = black;
+        UpdateBoardConfiguratorPlayerNameControls();
     }
 
     std::string PgnCustomStartFen(const std::string& pgn) const
@@ -32995,6 +33156,7 @@ private:
         const int restoredAnalysis = RestoreAnalysisResumePayload(pdn);
         if (restoredAnalysis > 0)
             engineStatusText_ += L" | restored " + std::to_wstring(restoredAnalysis) + L" analyzed moves";
+        LoadPgnPlayerNamesFromTags(pdn);
 
         boardEditedPosition_ = false;
         viewedPly_ = -1;
@@ -33116,6 +33278,7 @@ private:
         const int restoredAnalysis = explicitCustomPgn ? 0 : RestoreAnalysisResumePayload(pgn);
         if (restoredAnalysis > 0)
             engineStatusText_ += L" | restored " + std::to_wstring(restoredAnalysis) + L" analyzed moves";
+        LoadPgnPlayerNamesFromTags(pgn);
 
         boardEditedPosition_ = false;
         viewedPly_ = -1;
@@ -34483,6 +34646,10 @@ private:
     HWND boardConfigMoveLabel_ = nullptr;
     HWND boardConfigMoveEdit_ = nullptr;
     HWND boardConfigApplyButton_ = nullptr;
+    HWND boardConfigWhiteNameLabel_ = nullptr;
+    HWND boardConfigWhiteNameEdit_ = nullptr;
+    HWND boardConfigBlackNameLabel_ = nullptr;
+    HWND boardConfigBlackNameEdit_ = nullptr;
     HWND boardVariantStandardRadio_ = nullptr;
     HWND boardVariantFogRadio_ = nullptr;
     HWND boardVariantCheckersRadio_ = nullptr;
@@ -34662,6 +34829,8 @@ private:
     int pgnMoveAnalysisPendingMaxDepth_ = 0;
     std::string pgnWhiteName_;
     std::string pgnBlackName_;
+    std::string configuredWhiteName_;
+    std::string configuredBlackName_;
 
     ComPtr<IDirectSound8> directSound_;
     CachedDirectSound moveSound_;
