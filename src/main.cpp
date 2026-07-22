@@ -198,10 +198,16 @@
 // - shows a one-second completion banner and leaves the solved puzzle idle with its history available
 // - displays the puzzle player's color above the board
 // - adds Board Configurator Hint and Show Solution buttons; solution playback advances every 650 ms
+// v105 doubled puzzle complexity:
+// - doubles the requested player-solution length at every Elo, from 4 moves at 400 to 12 moves at 3200
+// - creates substantially denser chess/checkers boards and more kings, decoys, and legal alternatives at high Elo
+// - requires GM positions to provide broad move choice or genuinely long forced checkers capture chains
+// - increases the isolated Puzzle search depth without changing any Primary, Secondary, or Analysis engine setting
+// - adds client-side two-ply defensive lookahead when an engine PV is short or unavailable
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v104_PuzzleFeedbackHints_20260722";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v105_DoubledPuzzleComplexity_20260722";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -2986,7 +2992,7 @@ private:
         int halfmove = 0;
         int fullmove = 1;
         int elo = 1600;
-        int searchDepth = 14;
+        int searchDepth = 20;
         int attempts = 0;
         bool engineEvaluated = false;
         bool hasMate = false;
@@ -25885,17 +25891,31 @@ private:
     {
         elo = ClampInt(elo, 400, 3200);
         const int span = elo - 400;
-        const int base = IsCheckersVariant(variant) ? 8 : 10;
-        const int extra = IsCheckersVariant(variant)
-            ? static_cast<int>(std::llround(static_cast<double>(span) * 10.0 / 2800.0))
-            : static_cast<int>(std::llround(static_cast<double>(span) * 10.0 / 2800.0));
-        return ClampInt(base + extra, base, IsCheckersVariant(variant) ? 18 : 20);
+
+        // Search depth is increased conservatively because chess-tree cost grows
+        // exponentially. Combined with twice the solution length, denser boards,
+        // and two-ply client lookahead, this is well beyond a literal 2x increase
+        // in generated puzzle work while remaining practical on ordinary systems.
+        if (IsCheckersVariant(variant))
+        {
+            const int extra = static_cast<int>(std::llround(
+                static_cast<double>(span) * 14.0 / 2800.0));
+            return ClampInt(12 + extra, 12, 26);
+        }
+
+        const int extra = static_cast<int>(std::llround(
+            static_cast<double>(span) * 16.0 / 2800.0));
+        return ClampInt(14 + extra, 14, 30);
     }
 
     static int PuzzleRequestedUserMovesFromElo(int elo)
     {
         elo = ClampInt(elo, 400, 3200);
-        return ClampInt(2 + (elo - 400) / 700, 2, 6);
+
+        // Preserve the old Elo bands but exactly double the number of player
+        // decisions required: 2..6 becomes 4..12.
+        const int formerMoves = ClampInt(2 + (elo - 400) / 700, 2, 6);
+        return formerMoves * 2;
     }
 
 
@@ -26094,7 +26114,7 @@ private:
         // Puzzle generation deliberately starts from an empty board. It does not
         // inspect board_, history_, the last game, opening data, or engine output.
         // The only inputs are the selected variant/rules, Elo, and fresh RNG state.
-        for (int attempt = 0; attempt < 512; ++attempt)
+        for (int attempt = 0; attempt < 1024; ++attempt)
         {
             Board state{};
             PieceColor turn = coin(rng) == 0 ? PieceColor::White : PieceColor::Black;
@@ -26117,10 +26137,13 @@ private:
 
                 const int progress = ClampInt((elo - 400) / 350, 0, 8);
                 const int maxPerSide = variant == BoardVariant::ComplexCheckers ? 16 : 12;
-                const int baseCount = ClampInt(3 + progress, 3, maxPerSide - 1);
-                std::uniform_int_distribution<int> countJitter(-1, 2);
-                int whiteCount = ClampInt(baseCount + countJitter(rng), 2, maxPerSide);
-                int blackCount = ClampInt(baseCount + countJitter(rng), 2, maxPerSide);
+
+                // Roughly double the active checker population at the lower and
+                // middle levels, then approach a full army at master/GM levels.
+                const int baseCount = ClampInt(5 + progress * 2, 5, maxPerSide);
+                std::uniform_int_distribution<int> countJitter(-1, 1);
+                int whiteCount = ClampInt(baseCount + countJitter(rng), 4, maxPerSide);
+                int blackCount = ClampInt(baseCount + countJitter(rng), 4, maxPerSide);
                 if (whiteCount + blackCount > static_cast<int>(available.size()) - 4)
                 {
                     const int allowed = std::max(4, static_cast<int>(available.size()) - 4);
@@ -26129,7 +26152,7 @@ private:
                 }
 
                 size_t cursor = 0;
-                const int kingChance = ClampInt(8 + progress * 5, 8, 48);
+                const int kingChance = ClampInt(12 + progress * 8, 12, 76);
                 const auto placeSide = [&](PieceColor color, int count, Board& target, size_t& index) {
                     int placed = 0;
                     while (placed < count && index < available.size())
@@ -26177,11 +26200,32 @@ private:
                 }
 
                 // Easy puzzles should present an obvious concrete idea. Harder
-                // puzzles may begin with a quieter best move among many choices.
+                // puzzles require either many plausible legal choices or a deep
+                // forced capture chain. This keeps Force Jump positions difficult
+                // without rejecting a genuinely complex forced sequence.
                 if (elo <= 1500 && tacticalMoves == 0)
                     continue;
                 if (elo <= 900 && longestCapture == 0)
                     continue;
+
+                const int minimumChoiceCount = elo >= 3000 ? 6 :
+                    (elo >= 2600 ? 5 : (elo >= 2000 ? 4 : 1));
+                const int minimumLongCapture = elo >= 3000 ? 4 :
+                    (elo >= 2400 ? 3 : 2);
+                if (elo >= 2000 &&
+                    static_cast<int>(legal.size()) < minimumChoiceCount &&
+                    longestCapture < minimumLongCapture)
+                {
+                    continue;
+                }
+
+                if (!forceJump && elo >= 2600)
+                {
+                    const int quietChoices =
+                        static_cast<int>(legal.size()) - tacticalMoves;
+                    if (quietChoices < 3)
+                        continue;
+                }
 
                 outBoard = state;
                 outTurn = turn;
@@ -26215,13 +26259,15 @@ private:
             state[blackKing.row][blackKing.col] = { PieceType::King, PieceColor::Black };
 
             const int progress = ClampInt((elo - 400) / 280, 0, 10);
-            const int totalExtraPieces = ClampInt(6 + progress + coin(rng) * 2, 6, 20);
+            const int totalExtraPieces = ClampInt(
+                12 + progress * 2 + coin(rng) * 3, 12, 28);
             static constexpr PieceType pieceBag[] = {
-                PieceType::Pawn, PieceType::Pawn, PieceType::Pawn, PieceType::Pawn,
-                PieceType::Knight, PieceType::Knight,
-                PieceType::Bishop, PieceType::Bishop,
+                PieceType::Pawn, PieceType::Pawn, PieceType::Pawn,
+                PieceType::Pawn, PieceType::Pawn,
+                PieceType::Knight, PieceType::Knight, PieceType::Knight,
+                PieceType::Bishop, PieceType::Bishop, PieceType::Bishop,
                 PieceType::Rook, PieceType::Rook,
-                PieceType::Queen
+                PieceType::Queen, PieceType::Queen
             };
             std::uniform_int_distribution<int> bagDist(0, static_cast<int>(_countof(pieceBag)) - 1);
 
@@ -26253,7 +26299,7 @@ private:
                 if (!placed)
                     break;
             }
-            if (whiteExtras < 2 || blackExtras < 2)
+            if (whiteExtras < 5 || blackExtras < 5)
                 continue;
 
             // A legal FEN may have the side to move in check, but the non-moving
@@ -26295,6 +26341,21 @@ private:
                 continue;
             if (elo <= 800 && tacticalMoves > 4)
                 continue;
+
+            // High-rated positions must contain enough decoys and defensive
+            // resources that the correct move cannot be found by scanning only
+            // one or two obvious candidates.
+            const int minimumLegalChoices = elo >= 3000 ? 14 :
+                (elo >= 2600 ? 11 : (elo >= 2000 ? 8 : 1));
+            if (static_cast<int>(legal.size()) < minimumLegalChoices)
+                continue;
+            if (elo >= 2600)
+            {
+                const int quietChoices =
+                    static_cast<int>(legal.size()) - tacticalMoves;
+                if (quietChoices < 5)
+                    continue;
+            }
 
             outBoard = state;
             outTurn = turn;
@@ -26350,11 +26411,15 @@ private:
         BoardVariant variant,
         const std::string& enginePv,
         int maxPly,
+        int elo,
         bool forceJump,
         std::mt19937& rng) const
     {
         std::vector<std::string> result;
         maxPly = std::max(1, maxPly);
+        elo = ClampInt(elo, 400, 3200);
+        const int lookaheadWeightPercent = ClampInt(
+            35 + ((elo - 400) * 60) / 2800, 35, 95);
 
         // First consume the one optional engine PV. Invalid or short output is not
         // a generation failure; the client finishes the line with its legal,
@@ -26431,9 +26496,43 @@ private:
                     const std::vector<CheckersMove> replies =
                         GeneratePuzzleCheckersMoves(Opponent(turn), after, forceJump);
                     if (replies.empty())
+                    {
                         score += 20000LL;
+                    }
                     else
+                    {
                         score -= static_cast<long long>(replies.size()) * 4LL;
+
+                        // Two-ply defensive lookahead: discount a move when the
+                        // opponent has a strong immediate capture, promotion, or
+                        // material-swing response. The weight rises with Elo.
+                        long long strongestReply = 0;
+                        for (const CheckersMove& replyMove : replies)
+                        {
+                            Board afterReply = after;
+                            ApplyCheckersMoveToBoard(afterReply, replyMove);
+                            long long replyScore =
+                                static_cast<long long>(replyMove.captured.size()) * 1200LL;
+                            if (replyMove.promotes)
+                                replyScore += 550LL;
+
+                            const PieceColor replyColor = Opponent(turn);
+                            const int replyOwnBefore =
+                                PuzzleMaterialForColor(after, variant, replyColor);
+                            const int replyEnemyBefore =
+                                PuzzleMaterialForColor(after, variant, turn);
+                            const int replyOwnAfter =
+                                PuzzleMaterialForColor(afterReply, variant, replyColor);
+                            const int replyEnemyAfter =
+                                PuzzleMaterialForColor(afterReply, variant, turn);
+                            replyScore += static_cast<long long>(
+                                (replyOwnAfter - replyEnemyAfter) -
+                                (replyOwnBefore - replyEnemyBefore)) * 220LL;
+                            strongestReply = std::max(strongestReply, replyScore);
+                        }
+                        score -= strongestReply *
+                            static_cast<long long>(lookaheadWeightPercent) / 100LL;
+                    }
 
                     if (score > bestScore)
                     {
@@ -26495,9 +26594,70 @@ private:
                     const std::vector<std::string> replies =
                         ChesskitLegalUciMovesFromBoard(after, Opponent(turn), afterEnPassant);
                     if (replies.empty())
+                    {
                         score += givesCheck ? 30000LL : -500LL;
+                    }
                     else
+                    {
                         score -= static_cast<long long>(replies.size()) * 3LL;
+
+                        // Two-ply defensive lookahead for client-only continuation.
+                        // It estimates the strongest immediate opponent resource
+                        // rather than selecting solely by the current move's gain.
+                        long long strongestReply = 0;
+                        const PieceColor replyColor = Opponent(turn);
+                        for (const std::string& replyText : replies)
+                        {
+                            const Square replyFrom = UciToSquare(replyText, 0);
+                            const Square replyTo = UciToSquare(replyText, 2);
+                            if (!replyFrom.valid() || !replyTo.valid())
+                                continue;
+
+                            const Piece replyMoving =
+                                after[replyFrom.row][replyFrom.col];
+                            Piece replyCaptured =
+                                after[replyTo.row][replyTo.col];
+                            if (replyMoving.type == PieceType::Pawn &&
+                                afterEnPassant.valid() &&
+                                replyTo == afterEnPassant &&
+                                replyFrom.col != replyTo.col &&
+                                replyCaptured.type == PieceType::None)
+                            {
+                                replyCaptured =
+                                    after[replyFrom.row][replyTo.col];
+                            }
+
+                            Board afterReply = after;
+                            Square replyEnPassant = afterEnPassant;
+                            ChesskitApplyUciMoveToBoard(
+                                afterReply, replyText, replyEnPassant);
+
+                            long long replyScore =
+                                static_cast<long long>(
+                                    ChesskitPieceUnitValue(replyCaptured.type)) * 1100LL;
+                            replyScore -= static_cast<long long>(
+                                ChesskitPieceUnitValue(replyMoving.type)) * 8LL;
+                            if (replyText.size() >= 5)
+                                replyScore += 900LL;
+                            if (IsKingInCheck(afterReply, turn))
+                                replyScore += 500LL;
+
+                            const int replyOwnBefore =
+                                PuzzleMaterialForColor(after, variant, replyColor);
+                            const int replyEnemyBefore =
+                                PuzzleMaterialForColor(after, variant, turn);
+                            const int replyOwnAfter =
+                                PuzzleMaterialForColor(afterReply, variant, replyColor);
+                            const int replyEnemyAfter =
+                                PuzzleMaterialForColor(afterReply, variant, turn);
+                            replyScore += static_cast<long long>(
+                                (replyOwnAfter - replyEnemyAfter) -
+                                (replyOwnBefore - replyEnemyBefore)) * 180LL;
+                            strongestReply = std::max(strongestReply, replyScore);
+                        }
+                        score -= strongestReply *
+                            static_cast<long long>(lookaheadWeightPercent) / 100LL;
+                    }
 
                     const int ownBefore = PuzzleMaterialForColor(state, variant, turn);
                     const int enemyBefore = PuzzleMaterialForColor(state, variant, Opponent(turn));
@@ -26605,7 +26765,8 @@ private:
 
         const int maxPly = std::max(1, reply->requestedUserMoves * 2 - 1);
         std::vector<std::string> line = BuildPuzzleSolutionLine(
-            candidate, turn, enPassant, variant, topPv, maxPly, forceJump, rng);
+            candidate, turn, enPassant, variant, topPv, maxPly, elo,
+            forceJump, rng);
         if (line.empty())
         {
             reply->error = L"The generated position had no playable solution move.";
@@ -26642,8 +26803,8 @@ private:
             const bool mateForMover =
                 ChesskitMateIsForMover(topHasMate, topWhiteMate, topWhiteScore, turn);
             reply->summary = mateForMover
-                ? L"wild client-generated position | engine found a mating line"
-                : L"wild client-generated position | one engine best-line search";
+                ? L"2x-complex wild position | engine found a mating line"
+                : L"2x-complex wild position | deeper one-line engine search";
         }
         else
         {
@@ -26651,7 +26812,7 @@ private:
             reply->whiteMate = 0;
             reply->whiteScoreCp = 0;
             reply->summary =
-                L"wild client-generated position | client tactical solution";
+                L"2x-complex wild position | two-ply client tactical solution";
         }
 
         return reply.release();
