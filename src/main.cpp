@@ -170,10 +170,17 @@
 // - maps client-owned UCI settings (Threads, Elo, UCI_LimitStrength, MultiPV) into their UI controls
 // - also maps engine timeout, randomize-lines, Force Jump, and Majority aliases into client controls
 // - applies advertised custom UCI options and first-class controls in one transaction/restart
+// v100 generated puzzle mode:
+// - adds a top-level Puzzles mode and a Board Configurator Puzzles section
+// - accepts puzzle Elo 400..3200 and maps it to search depth, PV length, and tactical ambiguity
+// - generates legal engine-ranked positions for Standard chess, Checkers, and Complex Checkers
+// - preserves Force Jump and Majority during checkers generation and solution verification
+// - enforces the solution line, automatically plays predetermined opponent replies, and supports reset/retry
+// - keeps generated puzzle games exportable through the existing PGN/PDN, GIF, and MP4 paths
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v99_ProfileOwnedSettings_20260720";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v100_Puzzles_20260721";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -188,6 +195,8 @@ static constexpr UINT WM_STARTUP_ENGINE_READY = WM_APP + 107;
 static constexpr UINT WM_STARTUP_ENGINE_DONE = WM_APP + 108;
 static constexpr UINT WM_STARTUP_SLOT_READY = WM_APP + 109;
 static constexpr UINT WM_PLAY_ENGINE_IDLE = WM_APP + 110;
+static constexpr UINT WM_PUZZLE_READY = WM_APP + 111;
+static constexpr UINT WM_PUZZLE_OPPONENT_MOVE = WM_APP + 112;
 
 static constexpr int ID_ELO_EDIT = 1001;
 static constexpr int ID_MAX_STRENGTH_CHECK = 1002;
@@ -269,6 +278,9 @@ static constexpr int ID_EXPORT_THREADS_EDIT = 1077;
 static constexpr int ID_LOAD_OPTIONS_FILE_BUTTON = 1078;
 static constexpr int ID_PRIMARY_OPTION_PROFILE_COMBO = 1079;
 static constexpr int ID_SECONDARY_OPTION_PROFILE_COMBO = 1080;
+static constexpr int ID_MODE_PUZZLES_RADIO = 1081;
+static constexpr int ID_PUZZLE_ELO_EDIT = 1082;
+static constexpr int ID_PLAY_PUZZLE_BUTTON = 1083;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -2377,6 +2389,7 @@ enum class AppMode
     EngineVsEngine,
     RemotePlay,
     CustomPlay,
+    Puzzles,
     NoOperation
 };
 
@@ -2929,6 +2942,30 @@ private:
 
         Square from() const { return path.empty() ? Square{} : path.front(); }
         Square to() const { return path.empty() ? Square{} : path.back(); }
+    };
+
+    struct PuzzleReply
+    {
+        unsigned int token = 0;
+        bool ok = false;
+        BoardVariant variant = BoardVariant::Standard;
+        Board board{};
+        PieceColor turn = PieceColor::White;
+        CastlingRights castling{};
+        Square enPassant{};
+        int halfmove = 0;
+        int fullmove = 1;
+        int elo = 1600;
+        int searchDepth = 14;
+        int attempts = 0;
+        bool hasMate = false;
+        int whiteMate = 0;
+        int whiteScoreCp = 0;
+        int bestMoveGapCp = 0;
+        int requestedUserMoves = 0;
+        std::vector<std::string> solutionMoves;
+        std::wstring summary;
+        std::wstring error;
     };
 
     struct GifExportFrame
@@ -3494,6 +3531,7 @@ private:
                     id == ID_DEPTH_EDIT || id == ID_SECONDARY_DEPTH_EDIT ||
                     id == ID_HUMAN_DEPTH_OFFSET_EDIT || id == ID_MOVE_DELAY_EDIT ||
                     id == ID_BOARD_CONFIG_WHITE_NAME_EDIT || id == ID_BOARD_CONFIG_BLACK_NAME_EDIT ||
+                    id == ID_PUZZLE_ELO_EDIT ||
                     IsCustomOptionEditId(id))
                     return 0;
             }
@@ -3513,6 +3551,18 @@ private:
             {
                 if (!suppressOptionProfileComboChange_ && HIWORD(wParam) == CBN_SELCHANGE)
                     ApplySelectedOptionProfileToSlot(id == ID_SECONDARY_OPTION_PROFILE_COMBO ? 2 : 1, true, true);
+                return 0;
+            }
+            if (id == ID_PLAY_PUZZLE_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    StartPuzzleGeneration();
+                return 0;
+            }
+            if (id == ID_PUZZLE_ELO_EDIT)
+            {
+                if (!suppressControlChangeRestart_ && HIWORD(wParam) == EN_KILLFOCUS)
+                    ReadPuzzleElo();
                 return 0;
             }
             if (id == ID_DEPTH_EDIT || id == ID_SECONDARY_DEPTH_EDIT)
@@ -3540,7 +3590,8 @@ private:
             }
             if (id == ID_MODE_PLAY_STOCKFISH_RADIO || id == ID_MODE_ANALYZE_POSITION_RADIO ||
                 id == ID_MODE_ENGINE_VS_ENGINE_RADIO || id == ID_MODE_REMOTE_PLAY_RADIO ||
-                id == ID_MODE_CUSTOM_PLAY_RADIO || id == ID_MODE_NO_OPERATION_RADIO)
+                id == ID_MODE_CUSTOM_PLAY_RADIO || id == ID_MODE_PUZZLES_RADIO ||
+                id == ID_MODE_NO_OPERATION_RADIO)
             {
                 AppMode mode = AppMode::PlayStockfish;
                 if (id == ID_MODE_ANALYZE_POSITION_RADIO)
@@ -3551,6 +3602,8 @@ private:
                     mode = AppMode::RemotePlay;
                 else if (id == ID_MODE_CUSTOM_PLAY_RADIO)
                     mode = AppMode::CustomPlay;
+                else if (id == ID_MODE_PUZZLES_RADIO)
+                    mode = AppMode::Puzzles;
                 else if (id == ID_MODE_NO_OPERATION_RADIO)
                     mode = AppMode::NoOperation;
                 OnAppModeChanged(mode);
@@ -3616,13 +3669,15 @@ private:
                 RequestPlayEngineRestartDeferred(L"Force Jump rule changed", 50,
                     IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation &&
-                    appMode_ != AppMode::CustomPlay);
+                    appMode_ != AppMode::CustomPlay &&
+                    appMode_ != AppMode::Puzzles);
                 engineStatusText_ = forceJumpEnabled_
                     ? L"Force Jump enabled: a capture is compulsory whenever one exists."
                     : L"Force Jump disabled: normal checker moves remain legal when captures exist.";
 
                 if (IsCheckersVariant(boardVariant_) &&
-                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay &&
+                    appMode_ != AppMode::Puzzles)
                 {
                     RequestAnalysisRestartDeferred(L"Force Jump rule changed", true);
                 }
@@ -3645,13 +3700,15 @@ private:
                 RequestPlayEngineRestartDeferred(L"Majority rule changed", 50,
                     IsCheckersVariant(boardVariant_) &&
                     appMode_ != AppMode::NoOperation &&
-                    appMode_ != AppMode::CustomPlay);
+                    appMode_ != AppMode::CustomPlay &&
+                    appMode_ != AppMode::Puzzles);
                 engineStatusText_ = majorityEnabled_
                     ? L"Majority wins enabled: a Checkers draw is won by the side with more checkers; equal material remains drawn."
                     : L"Majority wins disabled: Checkers draws remain draws.";
 
                 if (IsCheckersVariant(boardVariant_) &&
-                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+                    appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay &&
+                    appMode_ != AppMode::Puzzles)
                 {
                     RequestAnalysisRestartDeferred(L"Majority rule changed", true);
                 }
@@ -4081,6 +4138,11 @@ private:
                 ApplyBoardConfiguratorMoveText();
                 return 0;
             }
+            if (wParam == VK_RETURN && GetFocus() == puzzleEloEdit_)
+            {
+                StartPuzzleGeneration();
+                return 0;
+            }
             if (wParam == VK_RETURN &&
                 (GetFocus() == boardConfigWhiteNameEdit_ || GetFocus() == boardConfigBlackNameEdit_))
             {
@@ -4095,6 +4157,11 @@ private:
             }
             if (wParam == 'R')
             {
+                if (appMode_ == AppMode::Puzzles && puzzleActive_)
+                {
+                    ResetCurrentPuzzlePosition();
+                    return 0;
+                }
                 ResetBoard();
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
@@ -4126,6 +4193,18 @@ private:
             OnPgnMoveAnalysisWorkerIdle(static_cast<unsigned int>(wParam));
             return 0;
         }
+
+        case WM_PUZZLE_READY:
+        {
+            PuzzleReply* reply = reinterpret_cast<PuzzleReply*>(lParam);
+            OnPuzzleReady(reply);
+            delete reply;
+            return 0;
+        }
+
+        case WM_PUZZLE_OPPONENT_MOVE:
+            ApplyPuzzleOpponentMove();
+            return 0;
 
         case WM_REMOTE_HTTP:
         {
@@ -4602,6 +4681,7 @@ private:
         modeEngineVsEngineRadio_ = CreateWindowExW(0, L"BUTTON", L"Engine 1v1", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 110, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_ENGINE_VS_ENGINE_RADIO), instance_, nullptr);
         modeRemotePlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Remote Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_REMOTE_PLAY_RADIO), instance_, nullptr);
         modeCustomPlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Custom play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 124, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_CUSTOM_PLAY_RADIO), instance_, nullptr);
+        modePuzzlesRadio_ = CreateWindowExW(0, L"BUTTON", L"Puzzles", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 94, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_PUZZLES_RADIO), instance_, nullptr);
         modeNoOperationRadio_ = CreateWindowExW(0, L"BUTTON", L"Board edit", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 118, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_NO_OPERATION_RADIO), instance_, nullptr);
         showLinesCheck_ = CreateWindowExW(0, L"STATIC", L"Lines:", WS_CHILD | WS_VISIBLE, 0, 0, 46, 24, hwnd_, nullptr, instance_, nullptr);
         linesCountEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_LINES_COUNT_EDIT), instance_, nullptr);
@@ -4703,6 +4783,11 @@ private:
         smoothEvalCheck_ = CreateWindowExW(0, L"BUTTON", L"Smooth eval", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_SMOOTH_EVAL_CHECK), instance_, nullptr);
         forceJumpCheck_ = CreateWindowExW(0, L"BUTTON", L"Force Jump", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 120, 22, hwnd_, reinterpret_cast<HMENU>(ID_FORCE_JUMP_CHECK), instance_, nullptr);
         majorityCheck_ = CreateWindowExW(0, L"BUTTON", L"Majority wins", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 138, 22, hwnd_, reinterpret_cast<HMENU>(ID_MAJORITY_CHECK), instance_, nullptr);
+        puzzleSectionLabel_ = CreateWindowExW(0, L"STATIC", L"Puzzles", WS_CHILD | WS_VISIBLE, 0, 0, 80, 20, hwnd_, nullptr, instance_, nullptr);
+        puzzleEloLabel_ = CreateWindowExW(0, L"STATIC", L"Elo", WS_CHILD | WS_VISIBLE, 0, 0, 30, 20, hwnd_, nullptr, instance_, nullptr);
+        puzzleEloEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1600", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_PUZZLE_ELO_EDIT), instance_, nullptr);
+        puzzlePlayButton_ = CreateWindowExW(0, L"BUTTON", L"Play Puzzle", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 98, 24, hwnd_, reinterpret_cast<HMENU>(ID_PLAY_PUZZLE_BUTTON), instance_, nullptr);
+        SendMessageW(puzzleEloEdit_, EM_SETLIMITTEXT, 4, 0);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
         SendMessageW(secondaryMaxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -4841,6 +4926,8 @@ private:
         move(modeRemotePlayRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modeCustomPlayRadio_, 124);
         move(modeCustomPlayRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modePuzzlesRadio_, 92);
+        move(modePuzzlesRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modeNoOperationRadio_, 112);
         move(modeNoOperationRadio_, x, modeRow1, w, controlH);
 
@@ -5157,7 +5244,8 @@ private:
         // for CPU/TT resources and was the source of interleaved, misleading UCI logs.
         return mode != AppMode::EngineVsEngine &&
             mode != AppMode::NoOperation &&
-            mode != AppMode::CustomPlay;
+            mode != AppMode::CustomPlay &&
+            mode != AppMode::Puzzles;
     }
 
     bool EngineLifecycleWorkersIdle() const
@@ -6121,6 +6209,10 @@ private:
                 SendMessageW(modeAnalyzePositionRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (modeEngineVsEngineRadio_)
                 SendMessageW(modeEngineVsEngineRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (modeCustomPlayRadio_)
+                SendMessageW(modeCustomPlayRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (modePuzzlesRadio_)
+                SendMessageW(modePuzzlesRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (modeNoOperationRadio_)
                 SendMessageW(modeNoOperationRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (playWhiteRadio_)
@@ -6986,7 +7078,8 @@ private:
         if (randomizeLinesCheck_)
             EnableWindow(randomizeLinesCheck_, engineConfigEnabled);
         if (evaluateMovesCheck_)
-            EnableWindow(evaluateMovesCheck_, (haveEngines && analysisCompatible && appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay) ? TRUE : FALSE);
+            EnableWindow(evaluateMovesCheck_, (haveEngines && analysisCompatible && appMode_ != AppMode::NoOperation &&
+                appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles) ? TRUE : FALSE);
         if (fullContinuousAnalysisCheck_)
             EnableWindow(fullContinuousAnalysisCheck_, (haveEngines && analysisCompatible && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (remoteEvalCheck_)
@@ -7028,14 +7121,15 @@ private:
         if (humanDepthOffsetDownButton_)
             EnableWindow(humanDepthOffsetDownButton_, humanDepthOffsetEnabled ? TRUE : FALSE);
 
+        const BOOL puzzleControlsUnlocked = puzzleGenerating_ ? FALSE : TRUE;
         if (boardVariantStandardRadio_)
-            EnableWindow(boardVariantStandardRadio_, TRUE);
+            EnableWindow(boardVariantStandardRadio_, puzzleControlsUnlocked);
         if (boardVariantFogRadio_)
-            EnableWindow(boardVariantFogRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+            EnableWindow(boardVariantFogRadio_, (appMode_ == AppMode::RemotePlay || puzzleGenerating_) ? FALSE : TRUE);
         if (boardVariantCheckersRadio_)
-            EnableWindow(boardVariantCheckersRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+            EnableWindow(boardVariantCheckersRadio_, (appMode_ == AppMode::RemotePlay || puzzleGenerating_) ? FALSE : TRUE);
         if (boardVariantComplexCheckersRadio_)
-            EnableWindow(boardVariantComplexCheckersRadio_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+            EnableWindow(boardVariantComplexCheckersRadio_, (appMode_ == AppMode::RemotePlay || puzzleGenerating_) ? FALSE : TRUE);
         if (boardConfigMoveEdit_)
             EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
         if (boardConfigApplyButton_)
@@ -7046,10 +7140,18 @@ private:
             EnableWindow(boardConfigBlackNameEdit_, TRUE);
         if (forceJumpCheck_)
             EnableWindow(forceJumpCheck_,
-                (appMode_ != AppMode::RemotePlay && IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
+                (appMode_ != AppMode::RemotePlay && !puzzleGenerating_ && !puzzleActive_ &&
+                    IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
         if (majorityCheck_)
             EnableWindow(majorityCheck_,
-                (appMode_ != AppMode::RemotePlay && IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
+                (appMode_ != AppMode::RemotePlay && !puzzleGenerating_ && !puzzleActive_ &&
+                    IsCheckersVariant(boardVariant_)) ? TRUE : FALSE);
+        if (puzzleEloLabel_)
+            EnableWindow(puzzleEloLabel_, puzzleGenerating_ ? FALSE : TRUE);
+        if (puzzleEloEdit_)
+            EnableWindow(puzzleEloEdit_, puzzleGenerating_ ? FALSE : TRUE);
+        if (puzzlePlayButton_)
+            EnableWindow(puzzlePlayButton_, (haveEngines && analysisCompatible && !puzzleGenerating_ && boardVariant_ != BoardVariant::FogOfWar) ? TRUE : FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -11743,7 +11845,7 @@ private:
         boardConfiguratorTop_ = boardTop_;
         boardConfiguratorHeight_ = boardSize_;
         boardConfiguratorVisible_ =
-            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 325.0f;
+            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 370.0f;
 
         LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
@@ -11930,7 +12032,8 @@ private:
                 boardConfigWhiteNameLabel_, boardConfigWhiteNameEdit_,
                 boardConfigBlackNameLabel_, boardConfigBlackNameEdit_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
-                boardVariantComplexCheckersRadio_, forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_ })
+                boardVariantComplexCheckersRadio_, forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_,
+                puzzleSectionLabel_, puzzleEloLabel_, puzzleEloEdit_, puzzlePlayButton_ })
         {
             SetBoardConfiguratorControlVisible(control, visible);
         }
@@ -11983,7 +12086,13 @@ private:
         move(forceJumpCheck_, left, y, width, 22); y += 25;
         move(majorityCheck_, left, y, width, 22); y += 30;
         move(pieceAnimationsCheck_, left, y, width, 22); y += 25;
-        move(smoothEvalCheck_, left, y, width, 22);
+        move(smoothEvalCheck_, left, y, width, 22); y += 28;
+
+        move(puzzleSectionLabel_, left, y, width, 20); y += 22;
+        const int puzzleButtonW = std::min(104, std::max(88, width / 2));
+        move(puzzleEloLabel_, left, y + 3, 28, 20);
+        move(puzzleEloEdit_, left + 30, y, std::max(42, width - puzzleButtonW - 38), 24);
+        move(puzzlePlayButton_, right - puzzleButtonW, y, puzzleButtonW, 24);
     }
 
     void DrawBoardConfigurator()
@@ -12032,11 +12141,17 @@ private:
 
         // Player-name controls add one compact row. Only render help text when a
         // separate footer remains below every native Board Configurator control.
-        const float helpTop = panel.top + 306.0f;
+        const float helpTop = panel.top + 382.0f;
         if (helpTop + 34.0f <= panel.bottom - 10.0f)
         {
             std::wstring help;
-            if (IsCheckersVariant(boardVariant_))
+            if (appMode_ == AppMode::Puzzles)
+            {
+                help = puzzleGenerating_
+                    ? L"Generating an engine-ranked puzzle. Difficulty controls search depth, solution length, and best-move ambiguity."
+                    : L"Puzzles use the selected board variant and analysis engine. Correct moves advance the line; opponent replies are played automatically.";
+            }
+            else if (IsCheckersVariant(boardVariant_))
             {
                 help = boardVariant_ == BoardVariant::ComplexCheckers
                     ? L"Complex Checkers starts with 16 checkers per side on the full back two ranks. "
@@ -12120,6 +12235,7 @@ private:
         case AppMode::EngineVsEngine: modeText = L"Engine 1v1"; break;
         case AppMode::RemotePlay: modeText = L"Remote Play"; break;
         case AppMode::CustomPlay: modeText = L"Custom play"; break;
+        case AppMode::Puzzles: modeText = L"Puzzles"; break;
         case AppMode::NoOperation: modeText = L"Board editor"; break;
         default: modeText = L"Play"; break;
         }
@@ -14574,6 +14690,9 @@ private:
         const std::string uci = MoveToUci(chosen);
         const bool wasCapture = chosen.enPassant || board_[chosen.to.row][chosen.to.col].type != PieceType::None;
 
+        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(uci))
+            return;
+
         if (appMode_ == AppMode::RemotePlay)
         {
             if (!BeginRemoteLocalMove(uci, beforeFen))
@@ -14604,6 +14723,12 @@ private:
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
         const int historyIndex = static_cast<int>(history_.size()) - 1;
+
+        if (appMode_ == AppMode::Puzzles)
+        {
+            AdvancePuzzleAfterAppliedMove();
+            return;
+        }
 
         const bool wantsMoveReview = WantsMoveReviewAnalysis();
         if (wantsMoveReview)
@@ -14651,12 +14776,21 @@ private:
         const int materialBefore = MaterialScoreFor(mover);
         const std::string notation = CheckersMoveToPdn(chosen);
 
+        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(notation))
+            return;
+
         MakeCheckersMove(chosen);
         const std::string afterPosition = BuildFen();
         ClearSelection();
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
         const int historyIndex = static_cast<int>(history_.size()) - 1;
+
+        if (appMode_ == AppMode::Puzzles)
+        {
+            AdvancePuzzleAfterAppliedMove();
+            return;
+        }
 
         const bool wantsMoveReview = WantsMoveReviewAnalysis();
         if (wantsMoveReview)
@@ -14983,6 +15117,10 @@ private:
         if (appMode_ == AppMode::AnalyzePosition)
             return piece.color == currentTurn_;
 
+        if (appMode_ == AppMode::Puzzles)
+            return puzzleActive_ && !puzzleGenerating_ && !puzzleAwaitingOpponent_ &&
+            !puzzleSolved_ && currentTurn_ == puzzlePlayerColor_ && piece.color == currentTurn_;
+
         return false;
     }
 
@@ -15125,6 +15263,17 @@ private:
             if (playableDragPiece_.color != currentTurn_)
             {
                 reason = L"Dragged piece is not the side to move.";
+                return false;
+            }
+            return true;
+        }
+
+        if (appMode_ == AppMode::Puzzles)
+        {
+            if (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ || puzzleSolved_ ||
+                currentTurn_ != puzzlePlayerColor_ || playableDragPiece_.color != currentTurn_)
+            {
+                reason = L"Puzzle move is not available yet.";
                 return false;
             }
             return true;
@@ -15556,6 +15705,23 @@ private:
         if (appMode_ == AppMode::EngineVsEngine)
         {
             PlayInvalidSound();
+            return;
+        }
+        if (appMode_ == AppMode::Puzzles &&
+            (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ || puzzleSolved_ ||
+                currentTurn_ != puzzlePlayerColor_))
+        {
+            PlayInvalidSound();
+            if (puzzleGenerating_)
+                engineStatusText_ = L"Puzzle generation is still running.";
+            else if (puzzleAwaitingOpponent_)
+                engineStatusText_ = L"Puzzle opponent reply is being applied.";
+            else if (puzzleSolved_)
+                engineStatusText_ = L"Puzzle solved. Press Play Puzzle for another.";
+            else
+                engineStatusText_ = L"Press Play Puzzle in the Board Configurator.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
         if (appMode_ == AppMode::PlayStockfish && (engineThinking_ || currentTurn_ == engineColor_))
@@ -17555,6 +17721,9 @@ private:
 
     void SetBoardVariant(BoardVariant variant, bool resetPosition)
     {
+        if (appMode_ == AppMode::Puzzles)
+            ClearPuzzleState(true, false);
+
         if (appMode_ == AppMode::RemotePlay && variant != BoardVariant::Standard)
         {
             variant = BoardVariant::Standard;
@@ -17577,7 +17746,7 @@ private:
 
         boardVariant_ = variant;
         RequestPlayEngineRestartDeferred(L"board variant changed", 50,
-            appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay);
+            appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles);
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK,
             variant == BoardVariant::Standard ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(boardVariantFogRadio_, BM_SETCHECK,
@@ -17614,7 +17783,7 @@ private:
                 engineStatusText_ = L"Chess/Fog selected. Choose a chess engine; 4checkers engines are blocked here.";
             }
         }
-        else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+        else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles)
         {
             StartPositionAnalysis(BuildFen());
         }
@@ -17622,7 +17791,7 @@ private:
         // Playing and analysing are separate responsibilities. A mismatched
         // optional analysis selector must never suppress the primary 4checkers
         // engine's Black opening move when the human selected White.
-        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay)
+        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles)
             ScheduleMaybeStartEngineMove();
 
         UpdateGameStatus();
@@ -17979,6 +18148,40 @@ private:
         {
             gameOver_ = false;
             statusText_ = L"Board edit: right-click to place/delete pieces, or drag pieces to swap squares. No engine/rule validation is running.";
+            return;
+        }
+
+        if (appMode_ == AppMode::Puzzles)
+        {
+            if (puzzleGenerating_)
+            {
+                gameOver_ = false;
+                statusText_ = L"Puzzles | generating Elo " + std::to_wstring(puzzleElo_) + L" position...";
+                return;
+            }
+            if (!puzzleActive_)
+            {
+                gameOver_ = false;
+                statusText_ = L"Puzzles | set Elo and press Play Puzzle";
+                return;
+            }
+            if (puzzleSolved_)
+            {
+                gameOver_ = true;
+                statusText_ = L"Puzzle solved | Elo " + std::to_wstring(puzzleElo_) +
+                    L" | " + std::to_wstring(puzzleRequiredUserMoves_) + L" correct moves";
+                return;
+            }
+
+            gameOver_ = false;
+            const int moveNumber = std::min(puzzleRequiredUserMoves_, puzzleCompletedUserMoves_ + 1);
+            statusText_ = L"Puzzle Elo " + std::to_wstring(puzzleElo_) + L" | ";
+            if (puzzleAwaitingOpponent_ || currentTurn_ != puzzlePlayerColor_)
+                statusText_ += L"opponent reply";
+            else
+                statusText_ += L"find move " + std::to_wstring(moveNumber) + L"/" + std::to_wstring(puzzleRequiredUserMoves_);
+            statusText_ += forceJumpEnabled_ && IsCheckersVariant(boardVariant_) ? L" | Force Jump" : L"";
+            statusText_ += majorityEnabled_ && IsCheckersVariant(boardVariant_) ? L" | Majority wins" : L"";
             return;
         }
 
@@ -23436,7 +23639,8 @@ private:
 
     void StartMoveAnalysis(const std::string& beforeFen, const std::string& afterFen, PieceColor mover, const std::string& playedUci, int materialBefore, int materialAfter, int historyIndex, bool batchMode = false)
     {
-        if (appMode_ == AppMode::CustomPlay || appMode_ == AppMode::NoOperation)
+        if (appMode_ == AppMode::CustomPlay || appMode_ == AppMode::NoOperation ||
+            appMode_ == AppMode::Puzzles)
             return;
         if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
             return;
@@ -25505,6 +25709,945 @@ private:
         return true;
     }
 
+    int ReadPuzzleElo()
+    {
+        puzzleElo_ = ReadIntEdit(puzzleEloEdit_, puzzleElo_ > 0 ? puzzleElo_ : 1600, 400, 3200);
+        return puzzleElo_;
+    }
+
+    static int PuzzleSearchDepthFromElo(int elo, BoardVariant variant)
+    {
+        elo = ClampInt(elo, 400, 3200);
+        const int span = elo - 400;
+        const int base = IsCheckersVariant(variant) ? 8 : 10;
+        const int extra = IsCheckersVariant(variant)
+            ? static_cast<int>(std::llround(static_cast<double>(span) * 10.0 / 2800.0))
+            : static_cast<int>(std::llround(static_cast<double>(span) * 10.0 / 2800.0));
+        return ClampInt(base + extra, base, IsCheckersVariant(variant) ? 18 : 20);
+    }
+
+    static int PuzzleRequestedUserMovesFromElo(int elo)
+    {
+        elo = ClampInt(elo, 400, 3200);
+        return ClampInt(2 + (elo - 400) / 700, 2, 6);
+    }
+
+    static int PuzzleTargetGapCpFromElo(int elo, BoardVariant variant)
+    {
+        elo = ClampInt(elo, 400, 3200);
+        const int highGap = IsCheckersVariant(variant) ? 180 : 320;
+        const int lowGap = IsCheckersVariant(variant) ? 18 : 35;
+        return highGap - static_cast<int>(std::llround(
+            static_cast<double>(elo - 400) * static_cast<double>(highGap - lowGap) / 2800.0));
+    }
+
+    static int PuzzleMinimumAdvantageCpFromElo(int elo, BoardVariant variant)
+    {
+        elo = ClampInt(elo, 400, 3200);
+        const int easy = IsCheckersVariant(variant) ? 90 : 240;
+        const int hard = IsCheckersVariant(variant) ? 12 : 45;
+        return easy - static_cast<int>(std::llround(
+            static_cast<double>(elo - 400) * static_cast<double>(easy - hard) / 2800.0));
+    }
+
+    Board PuzzleInitialBoard(BoardVariant variant) const
+    {
+        Board state{};
+        if (variant == BoardVariant::ComplexCheckers)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                state[0][col] = { PieceType::Pawn, PieceColor::Black };
+                state[1][col] = { PieceType::Pawn, PieceColor::Black };
+                state[6][col] = { PieceType::Pawn, PieceColor::White };
+                state[7][col] = { PieceType::Pawn, PieceColor::White };
+            }
+            return state;
+        }
+        if (variant == BoardVariant::Checkers)
+        {
+            for (int number = 1; number <= 12; ++number)
+            {
+                const Square square = CheckersSquareFromNumber(number);
+                state[square.row][square.col] = { PieceType::Pawn, PieceColor::Black };
+            }
+            for (int number = 21; number <= 32; ++number)
+            {
+                const Square square = CheckersSquareFromNumber(number);
+                state[square.row][square.col] = { PieceType::Pawn, PieceColor::White };
+            }
+            return state;
+        }
+
+        const PieceType backRank[8] = {
+            PieceType::Rook, PieceType::Knight, PieceType::Bishop, PieceType::Queen,
+            PieceType::King, PieceType::Bishop, PieceType::Knight, PieceType::Rook
+        };
+        for (int col = 0; col < 8; ++col)
+        {
+            state[0][col] = { backRank[col], PieceColor::Black };
+            state[1][col] = { PieceType::Pawn, PieceColor::Black };
+            state[6][col] = { PieceType::Pawn, PieceColor::White };
+            state[7][col] = { backRank[col], PieceColor::White };
+        }
+        return state;
+    }
+
+    static void CollectPuzzleCheckersCapturesRecursive(
+        const Board& state,
+        Square from,
+        Piece moving,
+        std::vector<Square> path,
+        std::vector<Square> captured,
+        std::vector<CheckersMove>& output)
+    {
+        bool extended = false;
+        const int forward = moving.color == PieceColor::White ? -1 : 1;
+        const int directions[4][2] = {
+            { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+        };
+
+        for (const auto& direction : directions)
+        {
+            if (moving.type == PieceType::Pawn && direction[0] != forward)
+                continue;
+            const Square jumped{ from.row + direction[0], from.col + direction[1] };
+            const Square landing{ from.row + direction[0] * 2, from.col + direction[1] * 2 };
+            if (!jumped.valid() || !landing.valid())
+                continue;
+            const Piece victim = state[jumped.row][jumped.col];
+            if (!IsCheckersPiece(victim) || victim.color == moving.color)
+                continue;
+            if (std::find(captured.begin(), captured.end(), jumped) != captured.end())
+                continue;
+            if (state[landing.row][landing.col].type != PieceType::None)
+                continue;
+
+            extended = true;
+            Board next = state;
+            next[from.row][from.col] = Piece{};
+            next[landing.row][landing.col] = moving;
+            std::vector<Square> nextPath = path;
+            nextPath.push_back(landing);
+            std::vector<Square> nextCaptured = captured;
+            nextCaptured.push_back(jumped);
+
+            const bool promotes = moving.type == PieceType::Pawn &&
+                ((moving.color == PieceColor::White && landing.row == 0) ||
+                    (moving.color == PieceColor::Black && landing.row == 7));
+            if (promotes)
+            {
+                CheckersMove move{};
+                move.path = std::move(nextPath);
+                move.captured = std::move(nextCaptured);
+                move.capture = true;
+                move.promotes = true;
+                output.push_back(std::move(move));
+                continue;
+            }
+            CollectPuzzleCheckersCapturesRecursive(next, landing, moving,
+                std::move(nextPath), std::move(nextCaptured), output);
+        }
+
+        if (!extended && !captured.empty())
+        {
+            CheckersMove move{};
+            move.path = std::move(path);
+            move.captured = std::move(captured);
+            move.capture = true;
+            output.push_back(std::move(move));
+        }
+    }
+
+    static std::vector<CheckersMove> GeneratePuzzleCheckersMoves(
+        PieceColor color,
+        const Board& state,
+        bool forceJump)
+    {
+        std::vector<CheckersMove> captures;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece piece = state[row][col];
+                if (piece.color != color || !IsCheckersPiece(piece))
+                    continue;
+                const Square from{ row, col };
+                CollectPuzzleCheckersCapturesRecursive(state, from, piece, { from }, {}, captures);
+            }
+        }
+        if (!captures.empty() && forceJump)
+            return captures;
+
+        std::vector<CheckersMove> normal;
+        const int directions[4][2] = {
+            { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 }
+        };
+        const int forward = color == PieceColor::White ? -1 : 1;
+        for (int row = 0; row < 8; ++row)
+        {
+            for (int col = 0; col < 8; ++col)
+            {
+                const Piece piece = state[row][col];
+                if (piece.color != color || !IsCheckersPiece(piece))
+                    continue;
+                for (const auto& direction : directions)
+                {
+                    if (piece.type == PieceType::Pawn && direction[0] != forward)
+                        continue;
+                    const Square to{ row + direction[0], col + direction[1] };
+                    if (!to.valid() || state[to.row][to.col].type != PieceType::None)
+                        continue;
+                    CheckersMove move{};
+                    move.path = { Square{ row, col }, to };
+                    move.capture = false;
+                    move.promotes = piece.type == PieceType::Pawn &&
+                        ((piece.color == PieceColor::White && to.row == 0) ||
+                            (piece.color == PieceColor::Black && to.row == 7));
+                    normal.push_back(std::move(move));
+                }
+            }
+        }
+        if (!forceJump && !captures.empty())
+        {
+            captures.insert(captures.end(), normal.begin(), normal.end());
+            return captures;
+        }
+        return normal;
+    }
+
+    static PieceColor PuzzleMaterialLeader(const Board& state, BoardVariant variant)
+    {
+        int white = 0;
+        int black = 0;
+        for (const auto& row : state)
+        {
+            for (const Piece& piece : row)
+            {
+                int value = 0;
+                if (IsCheckersVariant(variant))
+                    value = piece.type == PieceType::King ? 2 : (piece.type == PieceType::Pawn ? 1 : 0);
+                else
+                    value = ChesskitPieceUnitValue(piece.type);
+                if (piece.color == PieceColor::White)
+                    white += value;
+                else if (piece.color == PieceColor::Black)
+                    black += value;
+            }
+        }
+        if (white > black)
+            return PieceColor::White;
+        if (black > white)
+            return PieceColor::Black;
+        return PieceColor::None;
+    }
+
+    bool BuildRandomPuzzleCandidate(
+        BoardVariant variant,
+        int elo,
+        std::mt19937& rng,
+        bool forceJump,
+        Board& outBoard,
+        PieceColor& outTurn,
+        Square& outEnPassant,
+        int& outHalfmove,
+        int& outFullmove) const
+    {
+        Board state = PuzzleInitialBoard(variant);
+        PieceColor turn = IsCheckersVariant(variant) ? PieceColor::Black : PieceColor::White;
+        Square enPassant{};
+        const int progress = ClampInt((elo - 400) / 250, 0, 12);
+        const int basePlies = IsCheckersVariant(variant) ? 8 + progress : 12 + progress;
+        std::uniform_int_distribution<int> extraDist(0, IsCheckersVariant(variant) ? 8 : 12);
+        const int targetPlies = basePlies + extraDist(rng);
+        int completed = 0;
+
+        for (int ply = 0; ply < targetPlies; ++ply)
+        {
+            if (IsCheckersVariant(variant))
+            {
+                std::vector<CheckersMove> legal = GeneratePuzzleCheckersMoves(turn, state, forceJump);
+                if (legal.empty())
+                    break;
+                std::vector<size_t> captures;
+                for (size_t i = 0; i < legal.size(); ++i)
+                    if (legal[i].capture)
+                        captures.push_back(i);
+                size_t index = 0;
+                const int captureBias = ClampInt(78 - (elo - 400) / 55, 28, 78);
+                std::uniform_int_distribution<int> percent(0, 99);
+                if (!captures.empty() && percent(rng) < captureBias)
+                {
+                    std::uniform_int_distribution<size_t> choose(0, captures.size() - 1);
+                    index = captures[choose(rng)];
+                }
+                else
+                {
+                    std::uniform_int_distribution<size_t> choose(0, legal.size() - 1);
+                    index = choose(rng);
+                }
+                ApplyCheckersMoveToBoard(state, legal[index]);
+            }
+            else
+            {
+                std::vector<std::string> legal = ChesskitLegalUciMovesFromBoard(state, turn, enPassant);
+                if (legal.empty())
+                    break;
+                std::vector<size_t> captures;
+                for (size_t i = 0; i < legal.size(); ++i)
+                {
+                    const Square from = UciToSquare(legal[i], 0);
+                    const Square to = UciToSquare(legal[i], 2);
+                    if (!from.valid() || !to.valid())
+                        continue;
+                    const Piece moving = state[from.row][from.col];
+                    const bool capture = state[to.row][to.col].type != PieceType::None ||
+                        (moving.type == PieceType::Pawn && enPassant.valid() && to == enPassant && from.col != to.col);
+                    if (capture)
+                        captures.push_back(i);
+                }
+                size_t index = 0;
+                const int captureBias = ClampInt(70 - (elo - 400) / 60, 24, 70);
+                std::uniform_int_distribution<int> percent(0, 99);
+                if (!captures.empty() && percent(rng) < captureBias)
+                {
+                    std::uniform_int_distribution<size_t> choose(0, captures.size() - 1);
+                    index = captures[choose(rng)];
+                }
+                else
+                {
+                    std::uniform_int_distribution<size_t> choose(0, legal.size() - 1);
+                    index = choose(rng);
+                }
+                ChesskitApplyUciMoveToBoard(state, legal[index], enPassant);
+            }
+            turn = Opponent(turn);
+            ++completed;
+        }
+
+        if (completed < 6)
+            return false;
+
+        const PieceColor leader = PuzzleMaterialLeader(state, variant);
+        if (leader != PieceColor::None && leader != turn)
+        {
+            // Generated puzzles may choose the materially advantaged side, but never
+            // create a chess FEN where the non-moving king is already in check. If
+            // the side is changed, the random playout's en-passant square no longer
+            // belongs to the generated position and must be cleared.
+            const bool leaderTurnIsStructurallyLegal = IsCheckersVariant(variant) ||
+                !IsKingInCheck(state, Opponent(leader));
+            if (leaderTurnIsStructurallyLegal)
+            {
+                turn = leader;
+                enPassant = {};
+            }
+        }
+
+        if (IsCheckersVariant(variant))
+        {
+            if (GeneratePuzzleCheckersMoves(turn, state, forceJump).empty())
+                turn = Opponent(turn);
+            if (GeneratePuzzleCheckersMoves(turn, state, forceJump).empty())
+                return false;
+        }
+        else
+        {
+            if (ChesskitLegalUciMovesFromBoard(state, turn, enPassant).empty())
+                turn = Opponent(turn);
+            if (ChesskitLegalUciMovesFromBoard(state, turn, enPassant).empty())
+                return false;
+        }
+
+        outBoard = state;
+        outTurn = turn;
+        outEnPassant = IsCheckersVariant(variant) ? Square{} : enPassant;
+        outHalfmove = 0;
+        outFullmove = std::max(1, 1 + completed / 2);
+        return true;
+    }
+
+    std::vector<std::string> ValidatePuzzlePv(
+        Board state,
+        PieceColor turn,
+        Square enPassant,
+        BoardVariant variant,
+        const std::string& pv,
+        int maxPly,
+        bool forceJump) const
+    {
+        std::vector<std::string> result;
+        const std::vector<std::string> tokens = SplitUciPvMoves(pv);
+        for (const std::string& token : tokens)
+        {
+            if (static_cast<int>(result.size()) >= maxPly)
+                break;
+            if (IsCheckersVariant(variant))
+            {
+                std::vector<Square> path;
+                bool capture = false;
+                if (!TryParseCheckersPathToken(Utf8ToWide(token), path, capture))
+                    break;
+                const std::vector<CheckersMove> legal = GeneratePuzzleCheckersMoves(turn, state, forceJump);
+                const auto found = std::find_if(legal.begin(), legal.end(), [&](const CheckersMove& move) {
+                    return move.path == path;
+                    });
+                if (found == legal.end())
+                    break;
+                result.push_back(CheckersMoveToPdn(*found));
+                ApplyCheckersMoveToBoard(state, *found);
+            }
+            else
+            {
+                const std::vector<std::string> legal = ChesskitLegalUciMovesFromBoard(state, turn, enPassant);
+                const auto found = std::find_if(legal.begin(), legal.end(), [&](const std::string& move) {
+                    return LowerAsciiText(move) == LowerAsciiText(token);
+                    });
+                if (found == legal.end())
+                    break;
+                result.push_back(*found);
+                ChesskitApplyUciMoveToBoard(state, *found, enPassant);
+            }
+            turn = Opponent(turn);
+        }
+        if (!result.empty() && (result.size() % 2) == 0)
+            result.pop_back();
+        return result;
+    }
+
+    PuzzleReply* GeneratePuzzle(
+        unsigned int token,
+        BoardVariant variant,
+        int elo,
+        EngineSettings settings,
+        bool forceJump,
+        bool majority,
+        StockfishEngine* engine)
+    {
+        std::unique_ptr<PuzzleReply> reply(new PuzzleReply{});
+        reply->token = token;
+        reply->variant = variant;
+        reply->elo = elo;
+        reply->searchDepth = settings.depth;
+        reply->requestedUserMoves = PuzzleRequestedUserMovesFromElo(elo);
+
+        const unsigned int seed = static_cast<unsigned int>(GetTickCount64()) ^
+            (token * 2654435761u) ^ static_cast<unsigned int>(elo * 131u) ^
+            static_cast<unsigned int>(variant) * 97531u;
+        std::mt19937 rng(seed);
+        const int attempts = ClampInt(4 + (elo - 400) / 1400, 4, 6);
+        const int targetGap = PuzzleTargetGapCpFromElo(elo, variant);
+        const int minimumAdvantage = PuzzleMinimumAdvantageCpFromElo(elo, variant);
+        const int maxPly = reply->requestedUserMoves * 2 - 1;
+        long long bestRank = std::numeric_limits<long long>::min();
+        PuzzleReply best{};
+
+        for (int attempt = 0; attempt < attempts; ++attempt)
+        {
+            if (closing_.load() || token != puzzleGenerationToken_.load(std::memory_order_acquire))
+            {
+                reply->error = L"Puzzle generation was cancelled.";
+                return reply.release();
+            }
+
+            Board candidate{};
+            PieceColor turn = PieceColor::White;
+            Square enPassant{};
+            int halfmove = 0;
+            int fullmove = 1;
+            if (!BuildRandomPuzzleCandidate(variant, elo, rng, forceJump,
+                candidate, turn, enPassant, halfmove, fullmove))
+                continue;
+
+            const std::string position = IsCheckersVariant(variant)
+                ? BuildCheckersPdnFen(candidate, turn)
+                : ChesskitBuildFenFromBoard(candidate, turn, enPassant, halfmove, fullmove);
+            StockfishAnalysisResult analysis = AnalyzePositionWithPolicy(engine, position, settings, 3, true);
+            if (!analysis.ok || analysis.engineError || analysis.timedOut)
+                continue;
+
+            std::string topPv;
+            if (!analysis.lines.empty() && !analysis.lines[0].pv.empty())
+                topPv = analysis.lines[0].pv;
+            else
+                topPv = analysis.bestMove;
+            std::vector<std::string> line = ValidatePuzzlePv(candidate, turn, enPassant,
+                variant, topPv, maxPly, forceJump);
+            if (line.size() < 3)
+                continue;
+
+            int topWhiteScore = analysis.ScoreForComparisons();
+            bool topHasMate = analysis.hasMate;
+            int topWhiteMate = analysis.whiteMate;
+            if (!analysis.lines.empty() && !analysis.lines[0].pv.empty())
+            {
+                topWhiteScore = ChesskitLineScoreForComparison(analysis.lines[0]);
+                topHasMate = analysis.lines[0].hasMate;
+                topWhiteMate = analysis.lines[0].whiteMate;
+            }
+            const int topMoverScore = ChesskitScoreForMover(topWhiteScore, turn);
+            const bool mateForMover = ChesskitMateIsForMover(topHasMate, topWhiteMate, topWhiteScore, turn);
+
+            int gapCp = targetGap;
+            if (analysis.lines.size() >= 2 && !analysis.lines[1].pv.empty())
+            {
+                const int secondWhiteScore = ChesskitLineScoreForComparison(analysis.lines[1]);
+                gapCp = std::max(0, topMoverScore - ChesskitScoreForMover(secondWhiteScore, turn));
+            }
+
+            const int actualUserMoves = static_cast<int>((line.size() + 1) / 2);
+            const PieceColor materialLeader = PuzzleMaterialLeader(candidate, variant);
+            const bool majorityPass = !IsCheckersVariant(variant) || !majority ||
+                mateForMover || materialLeader == turn;
+            const bool advantagePass = (mateForMover || topMoverScore >= minimumAdvantage) && majorityPass;
+            if (!advantagePass)
+                continue;
+            if (!mateForMover && actualUserMoves < reply->requestedUserMoves)
+                continue;
+
+            const int lineDistance = std::abs(actualUserMoves - reply->requestedUserMoves);
+            const int gapDistance = std::abs(gapCp - targetGap);
+            long long rank = 1000000LL;
+            rank += mateForMover ? 180000LL : 0LL;
+            const long long scoreWeight = static_cast<long long>(topMoverScore) * 40LL;
+            rank += std::min(150000LL, std::max(-50000LL, scoreWeight));
+            rank += static_cast<long long>(line.size()) * 8000LL;
+            rank -= static_cast<long long>(lineDistance) * 40000LL;
+            rank -= static_cast<long long>(gapDistance) * 250LL;
+            if (IsCheckersVariant(variant) && majority && materialLeader == turn)
+                rank += 25000LL;
+
+            if (rank <= bestRank)
+                continue;
+
+            bestRank = rank;
+            best = PuzzleReply{};
+            best.token = token;
+            best.ok = true;
+            best.variant = variant;
+            best.board = candidate;
+            best.turn = turn;
+            best.castling = CastlingRights{};
+            best.enPassant = enPassant;
+            best.halfmove = halfmove;
+            best.fullmove = fullmove;
+            best.elo = elo;
+            best.searchDepth = settings.depth;
+            best.attempts = attempt + 1;
+            best.hasMate = topHasMate;
+            best.whiteMate = topWhiteMate;
+            best.whiteScoreCp = analysis.whiteScoreCp;
+            best.bestMoveGapCp = gapCp;
+            best.requestedUserMoves = reply->requestedUserMoves;
+            best.solutionMoves = std::move(line);
+            best.summary = mateForMover
+                ? L"forced winning line"
+                : L"advantage-building line";
+
+            const int acceptableGapDistance = std::max(25, targetGap / 2);
+            if ((mateForMover || actualUserMoves >= reply->requestedUserMoves) &&
+                gapDistance <= acceptableGapDistance)
+                break;
+        }
+
+        if (bestRank == std::numeric_limits<long long>::min())
+        {
+            reply->attempts = attempts;
+            reply->error = L"No suitable legal puzzle was found. Try again, lower the Elo, or verify that the selected engine supports this board variant.";
+            return reply.release();
+        }
+        return new PuzzleReply(std::move(best));
+    }
+
+    void ClearPuzzleState(bool cancelGeneration, bool updateUi = true)
+    {
+        if (cancelGeneration)
+            ++puzzleGenerationToken_;
+        puzzleGenerating_ = false;
+        puzzleActive_ = false;
+        puzzleSolved_ = false;
+        puzzleAwaitingOpponent_ = false;
+        puzzleApplyingOpponent_ = false;
+        puzzleSolutionMoves_.clear();
+        puzzleSolutionIndex_ = 0;
+        puzzleCompletedUserMoves_ = 0;
+        puzzleRequiredUserMoves_ = 0;
+        puzzlePlayerColor_ = PieceColor::None;
+        if (updateUi)
+        {
+            UpdateControlEnabledState();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+    }
+
+    void StartPuzzleGeneration()
+    {
+        if (puzzleGenerating_)
+            return;
+
+        const int elo = ReadPuzzleElo();
+        if (boardVariant_ == BoardVariant::FogOfWar)
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Puzzles currently support Standard chess, Checkers, and Complex Checkers. Select one of those board variants.";
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        if (!AnalysisSelectionSupportsBoardVariant(boardVariant_))
+        {
+            PlayInvalidSound();
+            engineStatusText_ = IsCheckersVariant(boardVariant_)
+                ? L"Puzzle generation requires a compatible selected 4checkers analysis engine."
+                : L"Puzzle generation requires a compatible selected chess analysis engine.";
+            UpdateControlEnabledState();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        if (appMode_ != AppMode::Puzzles)
+            OnAppModeChanged(AppMode::Puzzles);
+
+        CancelAllAnalysisTokens();
+        if (!AnalysisEngineReady() && !StartAnalysisEngine())
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Could not start the selected analysis engine for puzzle generation.";
+            UpdateControlEnabledState();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        const unsigned int token = ++puzzleGenerationToken_;
+        puzzleGenerating_ = true;
+        puzzleActive_ = false;
+        puzzleSolved_ = false;
+        puzzleAwaitingOpponent_ = false;
+        puzzleSolutionMoves_.clear();
+        puzzleSolutionIndex_ = 0;
+        puzzleCompletedUserMoves_ = 0;
+        puzzleRequiredUserMoves_ = PuzzleRequestedUserMovesFromElo(elo);
+        puzzleElo_ = elo;
+        ClearSelection();
+
+        EngineSettings settings = ReadAnalysisEngineSettings();
+        settings.maximumStrength = true;
+        settings.depth = PuzzleSearchDepthFromElo(elo, boardVariant_);
+        settings.humanMove = false;
+        settings.humanTime = false;
+        settings.instantReply = false;
+        settings.randomizeLines = false;
+        settings.randomizeLineCount = 1;
+        settings.clockEnabled = false;
+        settings.humanClockEnabled = false;
+        settings.moveDelayMs = 0;
+        settings.retryLowerDepth = false;
+        settings.timeoutMs = settings.timeoutMs <= 0
+            ? 8000
+            : ClampInt(settings.timeoutMs, 1000, 15000);
+
+        const BoardVariant variant = boardVariant_;
+        const bool forceJump = forceJumpEnabled_;
+        const bool majority = majorityEnabled_;
+        StockfishEngine* engine = AnalysisEngine();
+        if (!engine)
+        {
+            puzzleGenerating_ = false;
+            engineStatusText_ = L"The selected analysis engine is unavailable for puzzle generation.";
+            UpdateControlEnabledState();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+        engineStatusText_ = L"Generating " + std::wstring(IsCheckersVariant(variant) ? L"checkers" : L"chess") +
+            L" puzzle at Elo " + std::to_wstring(elo) + L"...";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+
+        std::thread([this, token, variant, elo, settings, forceJump, majority, engine]() mutable {
+            AnalysisJobGuard analysisJob(analysisJobCount_);
+            PuzzleReply* reply = GeneratePuzzle(token, variant, elo, settings,
+                forceJump, majority, engine);
+            if (!closing_.load())
+            {
+                if (!PostMessageW(hwnd_, WM_PUZZLE_READY, token,
+                    reinterpret_cast<LPARAM>(reply)))
+                    delete reply;
+            }
+            else
+            {
+                delete reply;
+            }
+            }).detach();
+    }
+
+    void InstallPuzzlePosition(const PuzzleReply& reply)
+    {
+        boardVariant_ = reply.variant;
+        board_ = reply.board;
+        initialBoard_ = reply.board;
+        viewedBoard_ = reply.board;
+        viewedPly_ = -1;
+        currentTurn_ = reply.turn;
+        castlingRights_ = reply.castling;
+        enPassantTarget_ = reply.enPassant;
+        halfmoveClock_ = reply.halfmove;
+        fullmoveNumber_ = reply.fullmove;
+        history_.clear();
+        ClearMoveQualityStats();
+        ClearOptionalDrawState();
+        lastMoveFromSquare_ = {};
+        lastMoveToSquare_ = {};
+        lastMoveBadgeSquare_ = {};
+        lastMoveQualityKind_ = MoveQualityKind::None;
+        lastMoveWasEngineTopChoice_ = false;
+        lastMoveQualityText_.clear();
+        analysisLineTexts_.clear();
+        analysisLinePvs_.clear();
+        analysisArrowFrom_ = {};
+        analysisArrowTo_ = {};
+        analysisWhiteArrowFrom_ = {};
+        analysisWhiteArrowTo_ = {};
+        analysisBlackArrowFrom_ = {};
+        analysisBlackArrowTo_ = {};
+        gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        gameResultText_.clear();
+        boardEditedPosition_ = true;
+        ClearSelection();
+        ClearPlayableDrag();
+        ClearPendingPremove();
+        CancelLivePieceAnimation();
+        UpdateMoveNavButtons();
+
+        puzzleStartBoard_ = reply.board;
+        puzzleStartTurn_ = reply.turn;
+        puzzleStartCastling_ = reply.castling;
+        puzzleStartEnPassant_ = reply.enPassant;
+        puzzleStartHalfmove_ = reply.halfmove;
+        puzzleStartFullmove_ = reply.fullmove;
+        puzzlePlayerColor_ = reply.turn;
+        playerColor_ = reply.turn;
+        engineColor_ = Opponent(playerColor_);
+        SendMessageW(playWhiteRadio_, BM_SETCHECK, playerColor_ == PieceColor::White ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(playBlackRadio_, BM_SETCHECK, playerColor_ == PieceColor::Black ? BST_CHECKED : BST_UNCHECKED, 0);
+        UpdateEngineSideLabels();
+
+        evalValid_ = true;
+        evalHasMate_ = reply.hasMate;
+        evalWhiteMate_ = reply.whiteMate;
+        evalWhiteCp_ = reply.whiteScoreCp;
+        evalText_ = FormatSearchEvalText(true, reply.hasMate,
+            reply.whiteMate, reply.whiteScoreCp);
+        SnapSmoothEvalToCurrentTarget();
+    }
+
+    void OnPuzzleReady(PuzzleReply* reply)
+    {
+        if (!reply)
+            return;
+        if (reply->token != puzzleGenerationToken_.load(std::memory_order_acquire) ||
+            appMode_ != AppMode::Puzzles)
+            return;
+
+        puzzleGenerating_ = false;
+        if (!reply->ok || reply->solutionMoves.size() < 3)
+        {
+            puzzleActive_ = false;
+            puzzleSolved_ = false;
+            engineStatusText_ = reply->error.empty()
+                ? L"Puzzle generation failed. Press Play Puzzle to try another position."
+                : reply->error;
+            UpdateControlEnabledState();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        InstallPuzzlePosition(*reply);
+        puzzleSolutionMoves_ = reply->solutionMoves;
+        puzzleSolutionIndex_ = 0;
+        puzzleCompletedUserMoves_ = 0;
+        puzzleRequiredUserMoves_ = static_cast<int>((puzzleSolutionMoves_.size() + 1) / 2);
+        puzzleActive_ = true;
+        puzzleSolved_ = false;
+        puzzleAwaitingOpponent_ = false;
+        puzzleElo_ = reply->elo;
+        engineStatusText_ = L"Puzzle ready | Elo " + std::to_wstring(reply->elo) +
+            L" | depth " + std::to_wstring(reply->searchDepth) +
+            L" | " + std::to_wstring(puzzleRequiredUserMoves_) + L" moves to find" +
+            L" | gap " + std::to_wstring(reply->bestMoveGapCp) + L" cp" +
+            L" | candidate " + std::to_wstring(reply->attempts) + L" | " + reply->summary;
+        if (IsCheckersVariant(boardVariant_))
+        {
+            engineStatusText_ += forceJumpEnabled_ ? L" | Force Jump" : L" | optional captures";
+            engineStatusText_ += majorityEnabled_ ? L" | Majority wins" : L" | normal draws";
+        }
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+
+    bool PuzzleMoveMatchesExpected(const std::string& move) const
+    {
+        if (!puzzleActive_ || puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+            return false;
+        return VariantMoveTextEqual(move,
+            puzzleSolutionMoves_[puzzleSolutionIndex_], boardVariant_);
+    }
+
+    bool ValidatePuzzleUserMove(const std::string& move)
+    {
+        if (appMode_ != AppMode::Puzzles)
+            return true;
+        if (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ ||
+            puzzleSolved_ || currentTurn_ != puzzlePlayerColor_)
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Puzzle move is not available yet.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return false;
+        }
+        if (!PuzzleMoveMatchesExpected(move))
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Incorrect puzzle move. The position was not changed; try another move.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return false;
+        }
+        return true;
+    }
+
+    void AdvancePuzzleAfterAppliedMove()
+    {
+        if (appMode_ != AppMode::Puzzles || !puzzleActive_ || puzzleSolved_)
+            return;
+
+        ++puzzleSolutionIndex_;
+        ++puzzleCompletedUserMoves_;
+        if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+        {
+            puzzleSolved_ = true;
+            puzzleAwaitingOpponent_ = false;
+            gameOver_ = true;
+            engineStatusText_ = L"Puzzle solved at Elo " + std::to_wstring(puzzleElo_) +
+                L" in " + std::to_wstring(puzzleCompletedUserMoves_) + L" correct moves.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        puzzleAwaitingOpponent_ = true;
+        engineStatusText_ = L"Correct. Applying the predetermined opponent reply...";
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        PostMessageW(hwnd_, WM_PUZZLE_OPPONENT_MOVE, 0, 0);
+    }
+
+    void ApplyPuzzleOpponentMove()
+    {
+        if (appMode_ != AppMode::Puzzles || !puzzleActive_ || puzzleSolved_ ||
+            !puzzleAwaitingOpponent_ || puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+            return;
+
+        const std::string expected = puzzleSolutionMoves_[puzzleSolutionIndex_];
+        puzzleApplyingOpponent_ = true;
+        bool applied = false;
+        bool capture = false;
+        if (IsCheckersVariant(boardVariant_))
+        {
+            std::vector<Square> path;
+            if (TryParseCheckersPathToken(Utf8ToWide(expected), path, capture))
+            {
+                const CheckersMove* legal = FindLegalCheckersMoveByPath(path);
+                if (legal)
+                {
+                    MakeCheckersMove(*legal, true, false);
+                    applied = true;
+                }
+            }
+        }
+        else
+        {
+            Move move{};
+            if (FindLegalMoveFromUci(expected, move))
+            {
+                capture = move.enPassant || board_[move.to.row][move.to.col].type != PieceType::None;
+                MakeMove(move);
+                applied = true;
+            }
+        }
+        puzzleApplyingOpponent_ = false;
+
+        if (!applied)
+        {
+            puzzleActive_ = false;
+            puzzleAwaitingOpponent_ = false;
+            engineStatusText_ = L"Puzzle line became invalid while applying the opponent reply. Generate another puzzle.";
+            UpdateGameStatus();
+            UpdateControlEnabledState();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        PlayMoveSound(capture);
+        ++puzzleSolutionIndex_;
+        puzzleAwaitingOpponent_ = false;
+        ClearSelection();
+        if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+        {
+            puzzleSolved_ = true;
+            gameOver_ = true;
+            engineStatusText_ = L"Puzzle solved at Elo " + std::to_wstring(puzzleElo_) + L".";
+        }
+        else
+        {
+            engineStatusText_ = L"Opponent played " + Utf8ToWide(expected) +
+                L". Find move " + std::to_wstring(puzzleCompletedUserMoves_ + 1) +
+                L"/" + std::to_wstring(puzzleRequiredUserMoves_) + L".";
+        }
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ResetCurrentPuzzlePosition()
+    {
+        if (!puzzleActive_)
+            return;
+        board_ = puzzleStartBoard_;
+        initialBoard_ = puzzleStartBoard_;
+        viewedBoard_ = puzzleStartBoard_;
+        viewedPly_ = -1;
+        currentTurn_ = puzzleStartTurn_;
+        castlingRights_ = puzzleStartCastling_;
+        enPassantTarget_ = puzzleStartEnPassant_;
+        halfmoveClock_ = puzzleStartHalfmove_;
+        fullmoveNumber_ = puzzleStartFullmove_;
+        history_.clear();
+        ClearMoveQualityStats();
+        ClearOptionalDrawState();
+        puzzleSolutionIndex_ = 0;
+        puzzleCompletedUserMoves_ = 0;
+        puzzleSolved_ = false;
+        puzzleAwaitingOpponent_ = false;
+        gameOver_ = false;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        gameResultText_.clear();
+        lastMoveFromSquare_ = {};
+        lastMoveToSquare_ = {};
+        ClearSelection();
+        CancelLivePieceAnimation();
+        UpdateMoveNavButtons();
+        engineStatusText_ = L"Puzzle reset. Find move 1/" + std::to_wstring(puzzleRequiredUserMoves_) + L".";
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+
     void StartVariationMoveAnalysis(const std::string& beforeFen, const std::string& afterFen, PieceColor mover, const std::string& playedUci, int materialBefore, int materialAfter)
     {
         if (!AnalysisEngineReady() || closing_.load() || !variationActive_)
@@ -26420,7 +27563,7 @@ private:
         if (!IsMoveEvaluationEnabled() || !AnalysisEngineReady() || history_.empty())
             return;
         if (appMode_ == AppMode::CustomPlay || appMode_ == AppMode::NoOperation ||
-            !AnalysisSelectionSupportsBoardVariant(boardVariant_))
+            appMode_ == AppMode::Puzzles || !AnalysisSelectionSupportsBoardVariant(boardVariant_))
             return;
 
         if (analysisRestartPending_)
@@ -27157,6 +28300,11 @@ private:
             ClearLiveMoveBadge();
         }
 
+        if (mode != AppMode::Puzzles)
+            ClearPuzzleState(true, false);
+        else if (appMode_ != AppMode::Puzzles)
+            ClearPuzzleState(true, false);
+
         appMode_ = mode;
         RefreshEngineAssignedPlayerNames(AppModeUsesPlayingEngine(appMode_));
         if (appMode_ == AppMode::RemotePlay && boardVariant_ != BoardVariant::Standard)
@@ -27219,6 +28367,7 @@ private:
         SendMessageW(modeEngineVsEngineRadio_, BM_SETCHECK, appMode_ == AppMode::EngineVsEngine ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeRemotePlayRadio_, BM_SETCHECK, appMode_ == AppMode::RemotePlay ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeCustomPlayRadio_, BM_SETCHECK, appMode_ == AppMode::CustomPlay ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(modePuzzlesRadio_, BM_SETCHECK, appMode_ == AppMode::Puzzles ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeNoOperationRadio_, BM_SETCHECK, appMode_ == AppMode::NoOperation ? BST_CHECKED : BST_UNCHECKED, 0);
         UpdateControlEnabledState();
 
@@ -27245,6 +28394,22 @@ private:
             ++moveAnalysisToken_;
             analysisThinking_ = false;
             engineStatusText_ = L"Custom play: piece color chooses the mover; saved PGN actions use W:/B: and impossible moves may spawn pieces.";
+            ClearSelection();
+        }
+        else if (appMode_ == AppMode::Puzzles)
+        {
+            ++positionAnalysisToken_;
+            ++moveAnalysisToken_;
+            analysisThinking_ = false;
+            analysisLineTexts_.clear();
+            analysisLinePvs_.clear();
+            analysisArrowFrom_ = {};
+            analysisArrowTo_ = {};
+            analysisWhiteArrowFrom_ = {};
+            analysisWhiteArrowTo_ = {};
+            analysisBlackArrowFrom_ = {};
+            analysisBlackArrowTo_ = {};
+            engineStatusText_ = L"Puzzles mode: choose Standard chess, Checkers, or Complex Checkers, set Elo, then press Play Puzzle.";
             ClearSelection();
         }
         else if (appMode_ == AppMode::NoOperation)
@@ -34717,7 +35882,7 @@ private:
         } guard(maybeStartEngineMoveActive_);
 
         if (appMode_ == AppMode::AnalyzePosition || appMode_ == AppMode::NoOperation ||
-            appMode_ == AppMode::CustomPlay)
+            appMode_ == AppMode::CustomPlay || appMode_ == AppMode::Puzzles)
             return;
 
         TryApplyPendingFullEngineRestart();
@@ -35938,6 +37103,7 @@ private:
     HWND modeEngineVsEngineRadio_ = nullptr;
     HWND modeRemotePlayRadio_ = nullptr;
     HWND modeCustomPlayRadio_ = nullptr;
+    HWND modePuzzlesRadio_ = nullptr;
     HWND modeNoOperationRadio_ = nullptr;
     HWND boardConfigMoveLabel_ = nullptr;
     HWND boardConfigMoveEdit_ = nullptr;
@@ -35954,6 +37120,10 @@ private:
     HWND smoothEvalCheck_ = nullptr;
     HWND forceJumpCheck_ = nullptr;
     HWND majorityCheck_ = nullptr;
+    HWND puzzleSectionLabel_ = nullptr;
+    HWND puzzleEloLabel_ = nullptr;
+    HWND puzzleEloEdit_ = nullptr;
+    HWND puzzlePlayButton_ = nullptr;
     HWND showLinesCheck_ = nullptr;
     HWND linesCountEdit_ = nullptr;
     HWND randomizeLinesCheck_ = nullptr;
@@ -36195,6 +37365,24 @@ private:
     bool smoothEvalEnabled_ = true;
     bool forceJumpEnabled_ = true;
     bool majorityEnabled_ = false;
+    std::atomic<unsigned int> puzzleGenerationToken_{ 0 };
+    bool puzzleGenerating_ = false;
+    bool puzzleActive_ = false;
+    bool puzzleSolved_ = false;
+    bool puzzleAwaitingOpponent_ = false;
+    bool puzzleApplyingOpponent_ = false;
+    int puzzleElo_ = 1600;
+    int puzzleSolutionIndex_ = 0;
+    int puzzleCompletedUserMoves_ = 0;
+    int puzzleRequiredUserMoves_ = 0;
+    PieceColor puzzlePlayerColor_ = PieceColor::None;
+    std::vector<std::string> puzzleSolutionMoves_;
+    Board puzzleStartBoard_{};
+    PieceColor puzzleStartTurn_ = PieceColor::White;
+    CastlingRights puzzleStartCastling_{};
+    Square puzzleStartEnPassant_{};
+    int puzzleStartHalfmove_ = 0;
+    int puzzleStartFullmove_ = 1;
     bool livePieceAnimationActive_ = false;
     DWORD livePieceAnimationStartTick_ = 0;
     DWORD livePieceAnimationDurationMs_ = 220;
