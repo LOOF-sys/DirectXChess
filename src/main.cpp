@@ -204,10 +204,15 @@
 // - requires GM positions to provide broad move choice or genuinely long forced checkers capture chains
 // - increases the isolated Puzzle search depth without changing any Primary, Secondary, or Analysis engine setting
 // - adds client-side two-ply defensive lookahead when an engine PV is short or unavailable
+// v106 Brilliant export parsing and Blunder explanation cards:
+// - treats `line` as a standalone keyword so `decline` can never be truncated to `dec` in exports
+// - stores the opponent punishment line and a concise mate/material/evaluation reason for Blunders
+// - adds a red Blunder Why card to live review, GIF, horizontal MP4, and Shorts exports
+// - makes explanation-line moves clickable in the live panel and defaults Blunder export holds to one second
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v105_DoubledPuzzleComplexity_20260722";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v106_BlunderExplanations_20260722";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -2468,6 +2473,8 @@ struct AnalysisReply
     bool engineTopMove = false;
     int qualityLossCp = 0;
     std::wstring brilliantWhyText;
+    std::wstring blunderWhyText;
+    std::string blunderLinePv;
     int pgnMoveNextDepth = 0;
     bool pgnFullAnalysisComplete = false;
     bool focusedMoveOnly = false;
@@ -2550,6 +2557,8 @@ struct MoveRecord
     bool analysisTerminal = false;
     std::wstring qualityText;
     std::wstring brilliantWhyText;
+    std::wstring blunderWhyText;
+    std::string blunderLinePv;
 };
 
 struct MoveQualityResult
@@ -3074,6 +3083,8 @@ private:
         std::vector<std::wstring> topLineTexts;
         std::vector<std::string> topLinePvs;
         std::wstring brilliantWhyText;
+        std::wstring blunderWhyText;
+        std::string blunderLinePv;
         std::wstring brilliantSimulationLineText;
         bool brilliantPathway = false;
         bool isBrilliantPathwayReturn = false;
@@ -4115,7 +4126,7 @@ private:
             }
             else
             {
-                if (HandleBrilliantWhyClick(static_cast<float>(x), static_cast<float>(y)))
+                if (HandleMoveQualityWhyClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
                 if (HandleAnalysisLineClick(static_cast<float>(x), static_cast<float>(y)))
                     return 0;
@@ -11788,7 +11799,7 @@ private:
             DrawLastMoveBadge();
             DrawClockText();
             DrawAnalysisLinesPanel();
-            DrawBrilliantWhyPanel();
+            DrawMoveQualityWhyPanel();
             DrawAnalysisDashboard();
             DrawPuzzleFeedbackOverlay();
 
@@ -11836,33 +11847,33 @@ private:
                     history_[static_cast<size_t>(viewedPly_ - 1)].hasTopLines));
 
         const int visibleLineCount = std::min(AnalysisLineCount(), 8);
-        const bool showBrilliantWhyPanel = showAnalysisPanel && !FocusedBrilliantWhyText().empty();
-        brilliantWhyPanelHeight_ = showBrilliantWhyPanel ? 36.0f : 0.0f;
+        const bool showMoveQualityWhyPanel = !FocusedMoveQualityWhyText().empty();
+        qualityWhyPanelHeight_ = showMoveQualityWhyPanel ? 36.0f : 0.0f;
 
         const float desiredLinesHeight = showAnalysisPanel
             ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
             : 0.0f;
         const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
-        const float brilliantReserve = showBrilliantWhyPanel ? brilliantWhyPanelHeight_ + panelGap : 0.0f;
-        const float maxLinesHeight = std::max(0.0f, totalContentHeight - 270.0f - reservedGaps - brilliantReserve);
+        const float qualityWhyReserve = showMoveQualityWhyPanel ? qualityWhyPanelHeight_ + panelGap : 0.0f;
+        const float maxLinesHeight = std::max(0.0f, totalContentHeight - 270.0f - reservedGaps - qualityWhyReserve);
         analysisLinesPanelHeight_ = showAnalysisPanel
             ? std::min(desiredLinesHeight, maxLinesHeight)
             : 0.0f;
 
         logPanelTop_ = panelContentTop;
-        logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ - reservedGaps - brilliantReserve;
+        logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ - reservedGaps - qualityWhyReserve;
         logPanelHeight_ = std::max(230.0f, logPanelHeight_);
 
-        brilliantWhyPanelLeft_ = logPanelLeft_;
-        brilliantWhyPanelWidth_ = logPanelWidth_;
-        brilliantWhyPanelTop_ = showBrilliantWhyPanel
+        qualityWhyPanelLeft_ = logPanelLeft_;
+        qualityWhyPanelWidth_ = logPanelWidth_;
+        qualityWhyPanelTop_ = showMoveQualityWhyPanel
             ? logPanelTop_ + logPanelHeight_ + panelGap
             : 0.0f;
 
         analysisLinesPanelLeft_ = logPanelLeft_;
         analysisLinesPanelWidth_ = logPanelWidth_;
         analysisLinesPanelTop_ = showAnalysisPanel
-            ? logPanelTop_ + logPanelHeight_ + panelGap + brilliantReserve
+            ? logPanelTop_ + logPanelHeight_ + panelGap + qualityWhyReserve
             : 0.0f;
 
         evalBarWidth_ = 28.0f;
@@ -12733,7 +12744,60 @@ private:
         }
     }
 
-    int FocusedBrilliantHistoryIndex() const
+    static std::string StoredBlunderLinePv(const MoveRecord& record)
+    {
+        if (!record.blunderLinePv.empty())
+            return record.blunderLinePv;
+
+        for (const std::string& pv : record.topLinePvs)
+        {
+            std::vector<std::string> moves = SplitUciPvMoves(pv);
+            if (moves.empty() || !VariantMoveTextEqual(moves.front(), record.uci, record.boardVariant))
+                continue;
+            moves.erase(moves.begin());
+            return JoinMoveTokensAscii(moves);
+        }
+        return {};
+    }
+
+    static std::wstring StoredBlunderWhyText(const MoveRecord& record)
+    {
+        if (!record.blunderWhyText.empty())
+            return record.blunderWhyText;
+
+        const PieceColor opponent = record.mover == PieceColor::White
+            ? PieceColor::Black
+            : PieceColor::White;
+        if (ChesskitMateIsForMover(
+            record.evalHasMate,
+            record.evalWhiteMate,
+            record.evalWhiteCp,
+            opponent))
+        {
+            const int distance = std::abs(record.evalWhiteMate);
+            return distance > 0
+                ? (L"mate in " + std::to_wstring(distance))
+                : L"forced mate";
+        }
+
+        if (record.materialBefore > record.materialAfter)
+        {
+            const int rawLoss = record.materialBefore - record.materialAfter;
+            const int units = std::max(1, static_cast<int>(std::llround(rawLoss / 100.0)));
+            return L"-" + std::to_wstring(units) + L" material";
+        }
+
+        if (record.accuracyLossCp > 0)
+        {
+            std::wostringstream reason;
+            reason << L"-" << std::fixed << std::setprecision(2)
+                << (static_cast<double>(record.accuracyLossCp) / 100.0) << L" evaluation";
+            return reason.str();
+        }
+        return L"loses the position";
+    }
+
+    int FocusedMoveQualityWhyHistoryIndex() const
     {
         int index = -1;
         if (IsViewingHistory())
@@ -12750,58 +12814,92 @@ private:
             return -1;
 
         const MoveRecord& record = history_[static_cast<size_t>(index)];
-        if (record.qualityKind != MoveQualityKind::Brilliant || record.brilliantWhyText.empty())
-            return -1;
-        return index;
+        if (record.qualityKind == MoveQualityKind::Brilliant && !record.brilliantWhyText.empty())
+            return index;
+        if (record.qualityKind == MoveQualityKind::Blunder)
+            return index;
+        return -1;
     }
 
-    std::wstring FocusedBrilliantWhyText() const
+    std::wstring FocusedMoveQualityWhyText() const
     {
-        const int index = FocusedBrilliantHistoryIndex();
+        const int index = FocusedMoveQualityWhyHistoryIndex();
         if (index < 0)
             return L"";
-        return history_[static_cast<size_t>(index)].brilliantWhyText;
+
+        const MoveRecord& record = history_[static_cast<size_t>(index)];
+        if (record.qualityKind == MoveQualityKind::Blunder)
+        {
+            std::wstring why = StripLeadingSeparatorForUi(StoredBlunderWhyText(record));
+            const std::string linePv = StoredBlunderLinePv(record);
+            if (!linePv.empty())
+                why += L" | line " + Utf8ToWide(linePv);
+            return why;
+        }
+        return record.brilliantWhyText;
     }
 
-    void DrawBrilliantWhyPanel()
+    void DrawMoveQualityWhyPanel()
     {
-        brilliantWhyMoveHits_.clear();
+        qualityWhyMoveHits_.clear();
 
-        if (brilliantWhyPanelHeight_ <= 0.0f || brilliantWhyPanelWidth_ <= 0.0f)
+        if (qualityWhyPanelHeight_ <= 0.0f || qualityWhyPanelWidth_ <= 0.0f)
             return;
 
-        std::wstring why = FocusedBrilliantWhyText();
+        const int focusedIndex = FocusedMoveQualityWhyHistoryIndex();
+        if (focusedIndex < 0 || focusedIndex >= static_cast<int>(history_.size()))
+            return;
+        const MoveRecord& record = history_[static_cast<size_t>(focusedIndex)];
+        const bool blunder = record.qualityKind == MoveQualityKind::Blunder;
+
+        std::wstring why = FocusedMoveQualityWhyText();
         if (why.empty())
             return;
 
         why = StripLeadingSeparatorForUi(why);
+        std::wstring lowerWhy = why;
+        std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
+            return static_cast<wchar_t>(std::towlower(ch));
+            });
+        if (lowerWhy.rfind(L"why?", 0) == 0)
+            why = StripLeadingSeparatorForUi(why.substr(4));
+
         std::wstring text = L"Why? " + why;
         if (text.size() > 170)
             text = text.substr(0, 167) + L"...";
 
         D2D1_RECT_F panel = D2D1::RectF(
-            brilliantWhyPanelLeft_,
-            brilliantWhyPanelTop_,
-            brilliantWhyPanelLeft_ + brilliantWhyPanelWidth_,
-            brilliantWhyPanelTop_ + brilliantWhyPanelHeight_
+            qualityWhyPanelLeft_,
+            qualityWhyPanelTop_,
+            qualityWhyPanelLeft_ + qualityWhyPanelWidth_,
+            qualityWhyPanelTop_ + qualityWhyPanelHeight_
         );
 
         ComPtr<ID2D1SolidColorBrush> whyFillBrush;
         ComPtr<ID2D1SolidColorBrush> whyTextBrush;
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0x183234, 0.98f), whyFillBrush.GetAddressOf());
-        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xEAF7F6, 0.98f), whyTextBrush.GetAddressOf());
+        ComPtr<ID2D1SolidColorBrush> whyOutlineBrush;
+        renderTarget_->CreateSolidColorBrush(
+            blunder ? D2D1::ColorF(0x431A1E, 0.98f) : D2D1::ColorF(0x183234, 0.98f),
+            whyFillBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(
+            blunder ? D2D1::ColorF(0xFFE9EA, 0.98f) : D2D1::ColorF(0xEAF7F6, 0.98f),
+            whyTextBrush.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(
+            blunder ? D2D1::ColorF(0xA43D47, 0.98f) : D2D1::ColorF(0x385B5C, 0.98f),
+            whyOutlineBrush.GetAddressOf());
 
         const D2D1_ROUNDED_RECT rounded = D2D1::RoundedRect(panel, 7.0f, 7.0f);
         renderTarget_->FillRoundedRectangle(&rounded, whyFillBrush.Get());
-        renderTarget_->DrawRoundedRectangle(&rounded, outlineBrush_.Get(), 1.0f);
+        renderTarget_->DrawRoundedRectangle(&rounded, whyOutlineBrush.Get(), 1.0f);
 
-        const float iconSize = std::min(17.0f, brilliantWhyPanelHeight_ - 7.0f);
+        const float iconSize = std::min(17.0f, qualityWhyPanelHeight_ - 7.0f);
         const float iconLeft = panel.left + 8.0f;
-        const float iconTop = panel.top + (brilliantWhyPanelHeight_ - iconSize) * 0.5f;
-        if (qualityIconBrilliant_)
+        const float iconTop = panel.top + (qualityWhyPanelHeight_ - iconSize) * 0.5f;
+        ID2D1Bitmap* icon = blunder ? qualityIconBlunder_.Get() : qualityIconBrilliant_.Get();
+        if (icon)
         {
             renderTarget_->DrawBitmap(
-                qualityIconBrilliant_.Get(),
+                icon,
                 D2D1::RectF(iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize),
                 1.0f,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
@@ -12831,77 +12929,78 @@ private:
         D2D1_RECT_F textRect = D2D1::RectF(textLeft, panel.top + 1.0f, panel.right - 8.0f, panel.bottom - 1.0f);
         renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()), whyFormat.Get(), textRect, whyTextBrush.Get());
 
-        const int focusedIndex = FocusedBrilliantHistoryIndex();
-        if (focusedIndex >= 0 && focusedIndex < static_cast<int>(history_.size()))
+        const float charW = 6.7f;
+        const float y = panel.top + 2.0f;
+        bool addedLineHits = false;
+
+        size_t linePos = 0;
+        while ((linePos = FindStandaloneLineKeyword(text, linePos)) != std::wstring::npos)
         {
-            const MoveRecord& record = history_[static_cast<size_t>(focusedIndex)];
-            const float charW = 6.7f;
-            const float y = panel.top + 2.0f;
-            bool addedLineHits = false;
+            size_t segmentStart = linePos + 4;
+            while (segmentStart < text.size() && std::iswspace(text[segmentStart]))
+                ++segmentStart;
+            size_t segmentEnd = text.find(L",", segmentStart);
+            if (segmentEnd == std::wstring::npos)
+                segmentEnd = text.size();
 
-            size_t linePos = 0;
-            while ((linePos = text.find(L"line ", linePos)) != std::wstring::npos)
+            const std::wstring segment = text.substr(segmentStart, segmentEnd - segmentStart);
+            const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(segment));
+            if (!whyMoves.empty() && !record.uci.empty())
             {
-                const size_t segmentStart = linePos + 5;
-                size_t segmentEnd = text.find(L",", segmentStart);
-                if (segmentEnd == std::wstring::npos)
-                    segmentEnd = text.size();
+                std::string pv = record.uci;
+                for (const std::string& move : whyMoves)
+                    pv += " " + move;
 
-                const std::wstring segment = text.substr(segmentStart, segmentEnd - segmentStart);
-                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(segment));
-                if (!whyMoves.empty() && !record.uci.empty())
+                size_t searchPos = segmentStart;
+                for (size_t i = 0; i < whyMoves.size(); ++i)
                 {
-                    std::string pv = record.uci;
-                    for (const std::string& move : whyMoves)
-                        pv += " " + move;
+                    const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
+                    const size_t tokenPos = text.find(wideMove, searchPos);
+                    if (tokenPos == std::wstring::npos || tokenPos >= segmentEnd)
+                        continue;
+                    searchPos = tokenPos + wideMove.size();
 
-                    size_t searchPos = segmentStart;
-                    for (size_t i = 0; i < whyMoves.size(); ++i)
-                    {
-                        const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
-                        const size_t tokenPos = text.find(wideMove, searchPos);
-                        if (tokenPos == std::wstring::npos || tokenPos >= segmentEnd)
-                            continue;
-                        searchPos = tokenPos + wideMove.size();
-
-                        const float left = textLeft + static_cast<float>(tokenPos) * charW;
-                        AnalysisLineMoveHit hit{};
-                        hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + static_cast<float>(wideMove.size()) * charW + 6.0f, panel.bottom + 2.0f);
-                        hit.pv = pv;
-                        hit.moveCount = static_cast<int>(i) + 2;
-                        brilliantWhyMoveHits_.push_back(hit);
-                        addedLineHits = true;
-                    }
+                    const float left = textLeft + static_cast<float>(tokenPos) * charW;
+                    AnalysisLineMoveHit hit{};
+                    hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f,
+                        left + static_cast<float>(wideMove.size()) * charW + 6.0f,
+                        panel.bottom + 2.0f);
+                    hit.pv = pv;
+                    hit.moveCount = static_cast<int>(i) + 2;
+                    qualityWhyMoveHits_.push_back(hit);
+                    addedLineHits = true;
                 }
-
-                linePos = segmentEnd;
             }
 
-            if (!addedLineHits)
+            linePos = segmentEnd;
+        }
+
+        if (!addedLineHits)
+        {
+            const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(text));
+            if (!whyMoves.empty() && !record.uci.empty())
             {
-                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(WideToUtf8(text));
-                if (!whyMoves.empty() && !record.uci.empty())
+                std::string pv = record.uci;
+                for (const std::string& move : whyMoves)
+                    pv += " " + move;
+
+                size_t searchPos = 0;
+                for (size_t i = 0; i < whyMoves.size(); ++i)
                 {
-                    std::string pv = record.uci;
-                    for (const std::string& move : whyMoves)
-                        pv += " " + move;
+                    const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
+                    const size_t tokenPos = text.find(wideMove, searchPos);
+                    if (tokenPos == std::wstring::npos)
+                        continue;
+                    searchPos = tokenPos + wideMove.size();
 
-                    size_t searchPos = 0;
-                    for (size_t i = 0; i < whyMoves.size(); ++i)
-                    {
-                        const std::wstring wideMove = Utf8ToWide(whyMoves[i]);
-                        const size_t tokenPos = text.find(wideMove, searchPos);
-                        if (tokenPos == std::wstring::npos)
-                            continue;
-                        searchPos = tokenPos + wideMove.size();
-
-                        const float left = textLeft + static_cast<float>(tokenPos) * charW;
-                        AnalysisLineMoveHit hit{};
-                        hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f, left + static_cast<float>(wideMove.size()) * charW + 6.0f, panel.bottom + 2.0f);
-                        hit.pv = pv;
-                        hit.moveCount = static_cast<int>(i) + 2;
-                        brilliantWhyMoveHits_.push_back(hit);
-                    }
+                    const float left = textLeft + static_cast<float>(tokenPos) * charW;
+                    AnalysisLineMoveHit hit{};
+                    hit.rect = D2D1::RectF(left - 3.0f, y - 2.0f,
+                        left + static_cast<float>(wideMove.size()) * charW + 6.0f,
+                        panel.bottom + 2.0f);
+                    hit.pv = pv;
+                    hit.moveCount = static_cast<int>(i) + 2;
+                    qualityWhyMoveHits_.push_back(hit);
                 }
             }
         }
@@ -23906,6 +24005,9 @@ private:
                 }
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
+                BuildBlunderExplanation(variantAtStart, beforeFen, afterFen, playedUci, mover,
+                    playedResult, materialBefore, materialAfter, quality,
+                    reply->blunderWhyText, reply->blunderLinePv);
                 reply->engineTopMove = quality.engineTopMove;
                 reply->qualityLossCp = quality.lossCp;
                 reply->qualityText = FormatMoveQualityText(quality);
@@ -24236,6 +24338,8 @@ private:
                         record.analysisEngineName = reply->analysisEngineName;
                     record.qualityText = storedQualityText;
                     record.brilliantWhyText = storedKind == MoveQualityKind::Brilliant ? reply->brilliantWhyText : L"";
+                    record.blunderWhyText = storedKind == MoveQualityKind::Blunder ? reply->blunderWhyText : L"";
+                    record.blunderLinePv = storedKind == MoveQualityKind::Blunder ? reply->blunderLinePv : std::string{};
                     if (reply->moveTo.valid())
                         record.to = reply->moveTo;
                 }
@@ -25200,6 +25304,187 @@ private:
                 (mover == PieceColor::Black && mateWinnerSign < 0));
     }
 
+    static std::string JoinMoveTokensAscii(const std::vector<std::string>& moves)
+    {
+        std::ostringstream out;
+        for (size_t i = 0; i < moves.size(); ++i)
+        {
+            if (i > 0)
+                out << ' ';
+            out << moves[i];
+        }
+        return out.str();
+    }
+
+    static std::vector<std::string> BlunderContinuationMoves(
+        const StockfishAnalysisResult& playedAnalysis,
+        const std::string& playedUci,
+        BoardVariant variant)
+    {
+        std::string pv;
+        if (!playedAnalysis.lines.empty() && !playedAnalysis.lines.front().pv.empty())
+            pv = playedAnalysis.lines.front().pv;
+        else
+            pv = playedAnalysis.bestMove;
+
+        std::vector<std::string> moves = SplitUciPvMoves(pv);
+        if (!moves.empty() && !playedUci.empty() &&
+            VariantMoveTextEqual(moves.front(), playedUci, variant))
+        {
+            moves.erase(moves.begin());
+        }
+        return moves;
+    }
+
+    static bool ApplyCheckersExplanationMove(Board& state, const std::string& token)
+    {
+        std::vector<Square> path;
+        bool capture = false;
+        if (!TryParseCheckersPathToken(Utf8ToWide(token), path, capture) || path.size() < 2)
+            return false;
+
+        const Piece moving = state[path.front().row][path.front().col];
+        if (!IsCheckersPiece(moving) || moving.color == PieceColor::None)
+            return false;
+
+        CheckersMove move;
+        move.path = path;
+        move.capture = capture;
+        for (size_t i = 1; i < path.size(); ++i)
+        {
+            const Square from = path[i - 1];
+            const Square to = path[i];
+            if (std::abs(to.row - from.row) == 2 && std::abs(to.col - from.col) == 2)
+            {
+                move.capture = true;
+                move.captured.push_back(Square{ (from.row + to.row) / 2, (from.col + to.col) / 2 });
+            }
+        }
+        const Square landing = path.back();
+        move.promotes = moving.type == PieceType::Pawn &&
+            ((moving.color == PieceColor::White && landing.row == 0) ||
+                (moving.color == PieceColor::Black && landing.row == 7));
+        ApplyCheckersMoveToBoard(state, move);
+        return true;
+    }
+
+    static void BuildBlunderExplanation(
+        BoardVariant variant,
+        const std::string& beforeFen,
+        const std::string& afterFen,
+        const std::string& playedUci,
+        PieceColor mover,
+        const StockfishAnalysisResult& playedAnalysis,
+        int materialBefore,
+        int materialAfter,
+        const MoveQualityResult& quality,
+        std::wstring& outWhy,
+        std::string& outLinePv)
+    {
+        outWhy.clear();
+        outLinePv.clear();
+        if (quality.kind != MoveQualityKind::Blunder || mover == PieceColor::None)
+            return;
+
+        const std::vector<std::string> lineMoves =
+            BlunderContinuationMoves(playedAnalysis, playedUci, variant);
+        outLinePv = JoinMoveTokensAscii(lineMoves);
+
+        const PieceColor opponent = mover == PieceColor::White
+            ? PieceColor::Black
+            : PieceColor::White;
+        if (ChesskitMateIsForMover(
+            playedAnalysis.hasMate,
+            playedAnalysis.whiteMate,
+            playedAnalysis.whiteScoreCp,
+            opponent))
+        {
+            const int distance = std::abs(playedAnalysis.whiteMate);
+            outWhy = distance > 0
+                ? (L"mate in " + std::to_wstring(distance))
+                : L"forced mate";
+            return;
+        }
+
+        int materialLossUnits = 0;
+        if (variant == BoardVariant::Standard || variant == BoardVariant::FogOfWar)
+        {
+            Board beforeBoard{};
+            PieceColor beforeTurn = PieceColor::White;
+            Square beforeEnPassant{};
+            Board afterBoard{};
+            PieceColor afterTurn = PieceColor::White;
+            Square afterEnPassant{};
+            if (ChesskitParseFenBoard(beforeFen, beforeBoard, beforeTurn, beforeEnPassant) &&
+                ChesskitParseFenBoard(afterFen, afterBoard, afterTurn, afterEnPassant))
+            {
+                const int baseline = ChesskitMaterialForMover(beforeBoard, mover);
+                int worst = ChesskitMaterialForMover(afterBoard, mover);
+                Board lineBoard = afterBoard;
+                Square lineEnPassant = afterEnPassant;
+                for (const std::string& move : lineMoves)
+                {
+                    ChesskitApplyUciMoveToBoard(lineBoard, move, lineEnPassant);
+                    worst = std::min(worst, ChesskitMaterialForMover(lineBoard, mover));
+                }
+                materialLossUnits = std::max(0, baseline - worst);
+            }
+        }
+        else if (IsCheckersVariant(variant))
+        {
+            Board beforeBoard{};
+            PieceColor beforeTurn = PieceColor::Black;
+            Board afterBoard{};
+            PieceColor afterTurn = PieceColor::Black;
+            if (ParseCheckersPdnFen(beforeFen, beforeBoard, beforeTurn) &&
+                ParseCheckersPdnFen(afterFen, afterBoard, afterTurn))
+            {
+                const int baseline = BoardMaterialAdvantageForSide(beforeBoard, mover, variant);
+                int worst = BoardMaterialAdvantageForSide(afterBoard, mover, variant);
+                Board lineBoard = afterBoard;
+                for (const std::string& move : lineMoves)
+                {
+                    if (!ApplyCheckersExplanationMove(lineBoard, move))
+                        break;
+                    worst = std::min(worst, BoardMaterialAdvantageForSide(lineBoard, mover, variant));
+                }
+                materialLossUnits = std::max(0, baseline - worst);
+            }
+        }
+
+        if (materialLossUnits <= 0 && materialBefore > materialAfter)
+        {
+            const int rawLoss = materialBefore - materialAfter;
+            materialLossUnits = std::max(1, static_cast<int>(std::llround(rawLoss / 100.0)));
+        }
+
+        if (materialLossUnits > 0)
+        {
+            outWhy = L"-" + std::to_wstring(materialLossUnits) + L" material";
+            return;
+        }
+
+        if (quality.lossCp > 0)
+        {
+            std::wostringstream reason;
+            reason << L"-" << std::fixed << std::setprecision(2)
+                << (static_cast<double>(quality.lossCp) / 100.0) << L" evaluation";
+            outWhy = reason.str();
+            return;
+        }
+
+        if (quality.winPercentageLoss > 0.0)
+        {
+            std::wostringstream reason;
+            reason << L"-" << std::fixed << std::setprecision(1)
+                << quality.winPercentageLoss << L"% win chance";
+            outWhy = reason.str();
+            return;
+        }
+
+        outWhy = L"loses the position";
+    }
+
     static bool ChesskitQualityTooWeakForBrilliant(const MoveQualityResult& quality)
     {
         // Allow ?! / Inaccuracy moves to become Brilliant when the capture-path
@@ -25314,6 +25599,27 @@ private:
         while (!text.empty() && text.front() == L' ')
             text.erase(text.begin());
         return text;
+    }
+
+    static size_t FindStandaloneLineKeyword(const std::wstring& text, size_t start = 0)
+    {
+        for (size_t i = start; i + 4 <= text.size(); ++i)
+        {
+            if (std::towlower(text[i]) != L'l' ||
+                std::towlower(text[i + 1]) != L'i' ||
+                std::towlower(text[i + 2]) != L'n' ||
+                std::towlower(text[i + 3]) != L'e')
+            {
+                continue;
+            }
+
+            const bool leftBoundary = i == 0 || !std::iswalnum(text[i - 1]);
+            const size_t after = i + 4;
+            const bool rightBoundary = after < text.size() && std::iswspace(text[after]);
+            if (leftBoundary && rightBoundary)
+                return i;
+        }
+        return std::wstring::npos;
     }
 
     static std::string ChesskitBoolFlagText(bool value)
@@ -27611,6 +27917,9 @@ private:
                 }
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
+                BuildBlunderExplanation(variantAtStart, beforeFen, afterFen, playedUci, mover,
+                    after, materialBefore, materialAfter, quality,
+                    reply->blunderWhyText, reply->blunderLinePv);
                 reply->engineTopMove = quality.engineTopMove;
                 reply->qualityLossCp = quality.lossCp;
                 reply->qualityText = FormatMoveQualityText(quality);
@@ -27908,12 +28217,12 @@ private:
         return true;
     }
 
-    bool HandleBrilliantWhyClick(float x, float y)
+    bool HandleMoveQualityWhyClick(float x, float y)
     {
-        if (brilliantWhyMoveHits_.empty())
+        if (qualityWhyMoveHits_.empty())
             return false;
 
-        const int focusedIndex = FocusedBrilliantHistoryIndex();
+        const int focusedIndex = FocusedMoveQualityWhyHistoryIndex();
         if (focusedIndex < 0 || focusedIndex >= static_cast<int>(history_.size()))
             return false;
 
@@ -27921,7 +28230,7 @@ private:
         if (baseFen.empty())
             return false;
 
-        for (const AnalysisLineMoveHit& hit : brilliantWhyMoveHits_)
+        for (const AnalysisLineMoveHit& hit : qualityWhyMoveHits_)
         {
             if (!PointInRect(x, y, hit.rect))
                 continue;
@@ -29028,6 +29337,9 @@ private:
 
                     reply->qualityKind = quality.kind;
                     reply->brilliantWhyText = brilliantWhyText;
+                    BuildBlunderExplanation(recordVariant, record.beforeFen, record.afterFen, record.uci, record.mover,
+                        playedResult, record.materialBefore, record.materialAfter, quality,
+                        reply->blunderWhyText, reply->blunderLinePv);
                     reply->engineTopMove = quality.engineTopMove;
                     reply->qualityLossCp = quality.lossCp;
                     reply->accuracyWinPercentageLoss = quality.winPercentageLoss;
@@ -29729,6 +30041,8 @@ private:
                 << '\t' << (record.analysisTerminal ? 1 : 0)
                 << '\t' << Base64Encode(WideToUtf8(record.qualityText))
                 << '\t' << Base64Encode(WideToUtf8(record.brilliantWhyText))
+                << '\t' << Base64Encode(WideToUtf8(record.blunderWhyText))
+                << '\t' << Base64Encode(record.blunderLinePv)
                 << '\t' << std::min(record.topLineTexts.size(), record.topLinePvs.size())
                 << '\n';
 
@@ -29824,6 +30138,11 @@ private:
                 record.analysisTerminal = ResumeInt(fields, 31) != 0;
                 if (Base64Decode(fields[32], decoded)) record.qualityText = Utf8ToWide(decoded);
                 if (Base64Decode(fields[33], decoded)) record.brilliantWhyText = Utf8ToWide(decoded);
+                if (fields.size() >= 37)
+                {
+                    if (Base64Decode(fields[34], decoded)) record.blunderWhyText = Utf8ToWide(decoded);
+                    if (Base64Decode(fields[35], decoded)) record.blunderLinePv = decoded;
+                }
                 record.topLineTexts.clear();
                 record.topLinePvs.clear();
                 ++restored;
@@ -30498,6 +30817,8 @@ private:
             frame.topLineTexts = record.topLineTexts;
             frame.topLinePvs = record.topLinePvs;
             frame.brilliantWhyText = record.brilliantWhyText;
+            frame.blunderWhyText = StoredBlunderWhyText(record);
+            frame.blunderLinePv = StoredBlunderLinePv(record);
 
             std::wstring prefix;
             if (IsCheckersVariant(record.boardVariant))
@@ -32088,79 +32409,93 @@ private:
         return joined;
     }
 
-    std::wstring BrilliantWhyExportText(const GifExportFrame& frame) const
+    std::wstring MoveQualityWhyExportText(const GifExportFrame& frame) const
     {
-        std::wstring why = ExportTrimWide(StripLeadingSeparatorForUi(frame.brilliantWhyText));
-        std::wstring lowerWhy = why;
-        std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
-            return static_cast<wchar_t>(std::towlower(ch));
-            });
+        const bool blunder = frame.qualityKind == MoveQualityKind::Blunder && !frame.brilliantPathway;
+        std::wstring reason;
+        std::wstring lineText;
 
-        if (lowerWhy.rfind(L"why?", 0) == 0)
+        if (blunder)
         {
-            why = ExportTrimWide(why.substr(4));
-            lowerWhy = why;
+            reason = ExportTrimWide(StripLeadingSeparatorForUi(frame.blunderWhyText));
+            lineText = ExportJoinUciMoves(SplitUciPvMoves(frame.blunderLinePv));
+        }
+        else
+        {
+            std::wstring why = ExportTrimWide(StripLeadingSeparatorForUi(frame.brilliantWhyText));
+            std::wstring lowerWhy = why;
             std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
                 return static_cast<wchar_t>(std::towlower(ch));
                 });
-        }
 
-        std::wstring reason = why;
-        std::wstring lineText = ExportTrimWide(frame.brilliantSimulationLineText);
-        const size_t lineKeyword = lowerWhy.find(L"line ");
-        if (lineKeyword != std::wstring::npos)
-        {
-            reason = why.substr(0, lineKeyword);
-            while (!reason.empty() &&
-                (std::iswspace(reason.back()) || reason.back() == L'|' || reason.back() == L',' ||
-                    reason.back() == L';' || reason.back() == L'-' || reason.back() == L':'))
+            if (lowerWhy.rfind(L"why?", 0) == 0)
             {
-                reason.pop_back();
+                why = ExportTrimWide(why.substr(4));
+                lowerWhy = why;
+                std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
+                    return static_cast<wchar_t>(std::towlower(ch));
+                    });
             }
-            reason = ExportTrimWide(reason);
 
-            if (lineText.empty())
+            reason = why;
+            lineText = ExportTrimWide(frame.brilliantSimulationLineText);
+            const size_t lineKeyword = FindStandaloneLineKeyword(lowerWhy);
+            if (lineKeyword != std::wstring::npos)
             {
-                const std::vector<std::string> whyMoves = ExtractUciMoveTokens(
-                    WideToUtf8(why.substr(lineKeyword + 5)));
-                lineText = ExportJoinUciMoves(whyMoves);
-            }
-        }
+                reason = why.substr(0, lineKeyword);
+                while (!reason.empty() &&
+                    (std::iswspace(reason.back()) || reason.back() == L'|' || reason.back() == L',' ||
+                        reason.back() == L';' || reason.back() == L'-' || reason.back() == L':'))
+                {
+                    reason.pop_back();
+                }
+                reason = ExportTrimWide(reason);
 
-        if (lineText.empty() && !frame.topLinePvs.empty())
-        {
-            std::vector<std::string> moves = SplitUciPvMoves(frame.topLinePvs.front());
-            if (!moves.empty() && !frame.playedUci.empty() &&
-                ExportLowerAscii(moves.front()) == ExportLowerAscii(frame.playedUci))
-            {
-                moves.erase(moves.begin());
+                if (lineText.empty())
+                {
+                    size_t lineStart = lineKeyword + 4;
+                    while (lineStart < why.size() && std::iswspace(why[lineStart]))
+                        ++lineStart;
+                    const std::vector<std::string> whyMoves = ExtractUciMoveTokens(
+                        WideToUtf8(why.substr(lineStart)));
+                    lineText = ExportJoinUciMoves(whyMoves);
+                }
             }
-            lineText = ExportJoinUciMoves(moves);
+
+            if (lineText.empty() && !frame.topLinePvs.empty())
+            {
+                std::vector<std::string> moves = SplitUciPvMoves(frame.topLinePvs.front());
+                if (!moves.empty() && !frame.playedUci.empty() &&
+                    ExportLowerAscii(moves.front()) == ExportLowerAscii(frame.playedUci))
+                {
+                    moves.erase(moves.begin());
+                }
+                lineText = ExportJoinUciMoves(moves);
+            }
         }
 
         reason = ExportTrimWide(reason);
         if (reason.empty())
-            reason = L"Best continuation";
+            reason = blunder ? L"loses the position" : L"Best continuation";
 
         std::wstring text = L"Why? " + reason;
         if (!lineText.empty())
-            text += L" | " + lineText;
+            text += L" | line " + lineText;
         return text;
     }
 
-    void GifDrawBrilliantWhyBox(HDC dc, const GifExportFrame& frame, const RECT& rect, HFONT font) const
+    void GifDrawMoveQualityWhyBox(HDC dc, const GifExportFrame& frame, const RECT& rect, HFONT font) const
     {
         if (!dc || !font)
             return;
 
-        const std::wstring text = BrilliantWhyExportText(frame);
+        const std::wstring text = MoveQualityWhyExportText(frame);
         if (text.empty())
             return;
 
-        // Match the live GUI's dark teal Brilliant explanation card rather than
-        // the old generic white export box.
-        HBRUSH fill = CreateSolidBrush(RGB(24, 50, 52));
-        HPEN pen = CreatePen(PS_SOLID, 1, RGB(56, 91, 92));
+        const bool blunder = frame.qualityKind == MoveQualityKind::Blunder && !frame.brilliantPathway;
+        HBRUSH fill = CreateSolidBrush(blunder ? RGB(67, 26, 30) : RGB(24, 50, 52));
+        HPEN pen = CreatePen(PS_SOLID, 1, blunder ? RGB(164, 61, 71) : RGB(56, 91, 92));
         HGDIOBJ oldBrush = SelectObject(dc, fill);
         HGDIOBJ oldPen = SelectObject(dc, pen);
         RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, 10, 10);
@@ -32174,13 +32509,14 @@ private:
         const int iconLeft = rect.left + 7;
         const int iconTop = rect.top + (boxH - iconSize) / 2;
         RECT iconRect{ iconLeft, iconTop, iconLeft + iconSize, iconTop + iconSize };
-        if (qualityBrilliantGifSprite_.valid())
+        const GifPieceSprite& sprite = blunder ? qualityBlunderGifSprite_ : qualityBrilliantGifSprite_;
+        if (sprite.valid())
         {
-            GifDrawSpriteRect(dc, qualityBrilliantGifSprite_, iconRect, 0);
+            GifDrawSpriteRect(dc, sprite, iconRect, 0);
         }
         else
         {
-            HBRUSH iconFill = CreateSolidBrush(RGB(72, 205, 199));
+            HBRUSH iconFill = CreateSolidBrush(blunder ? RGB(229, 57, 53) : RGB(72, 205, 199));
             HGDIOBJ previous = SelectObject(dc, iconFill);
             Ellipse(dc, iconRect.left, iconRect.top, iconRect.right, iconRect.bottom);
             SelectObject(dc, previous);
@@ -32189,7 +32525,7 @@ private:
 
         RECT textRect{ rect.left + 7 + iconSize + 7, rect.top + 1, rect.right - 7, rect.bottom - 1 };
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(234, 247, 246));
+        SetTextColor(dc, blunder ? RGB(255, 233, 234) : RGB(234, 247, 246));
         HFONT previousFont = static_cast<HFONT>(SelectObject(dc, font));
         DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &textRect,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -32247,13 +32583,16 @@ private:
         const int topMaterialReserve = materialRowHeight + materialGap;
         const int bottomMaterialReserve = materialRowHeight + materialGap + 2;
         const bool showExportLinesForFrame = gifExportShowLines_ || frame.brilliantPathway ||
-            frame.qualityKind == MoveQualityKind::Brilliant;
+            frame.qualityKind == MoveQualityKind::Brilliant ||
+            frame.qualityKind == MoveQualityKind::Blunder;
         const int lineCount = showExportLinesForFrame ? std::min(3, static_cast<int>(frame.topLineTexts.size())) : 0;
-        const bool showBrilliantWhy = showExportLinesForFrame &&
-            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
+        const bool showMoveQualityWhy = showExportLinesForFrame &&
+            (((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
+                (frame.qualityKind == MoveQualityKind::Blunder &&
+                    (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty())));
         const int extraLinesHeight = showExportLinesForFrame
-            ? (lineCount * 18 + (showBrilliantWhy ? 24 : 0) + ((lineCount > 0 && showBrilliantWhy) ? 4 : 0))
+            ? (lineCount * 18 + (showMoveQualityWhy ? 24 : 0) + ((lineCount > 0 && showMoveQualityWhy) ? 4 : 0))
             : 0;
         const int footerBaseHeight = frame.hasClockSnapshot ? 76 : 58;
         const int footerHeight = footerBaseHeight + extraLinesHeight + bottomMaterialReserve;
@@ -32370,10 +32709,10 @@ private:
         {
             const int linesLeft = boardLeft;
             const int linesRight = boardLeft + exactBoardSize;
-            if (showBrilliantWhy)
+            if (showMoveQualityWhy)
             {
                 RECT whyRect{ linesLeft, footerCursorY, linesRight, footerCursorY + 20 };
-                GifDrawBrilliantWhyBox(dc, frame, whyRect, linesFont);
+                GifDrawMoveQualityWhyBox(dc, frame, whyRect, linesFont);
                 footerCursorY += 24;
             }
 
@@ -32386,7 +32725,7 @@ private:
                 GifDrawStoredLineText(dc, line, lineRect, linesFont);
                 footerCursorY += 18;
             }
-            if (lineCount > 0 || showBrilliantWhy)
+            if (lineCount > 0 || showMoveQualityWhy)
                 footerCursorY += 4;
         }
 
@@ -32996,11 +33335,15 @@ private:
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
         int y = panel.top + 34;
-        if ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty()))
+        const bool showMoveQualityWhy =
+            ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
+            (frame.qualityKind == MoveQualityKind::Blunder &&
+                (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
+        if (showMoveQualityWhy)
         {
             RECT whyRect{ panel.left + 10, y, panel.right - 10, y + 32 };
-            GifDrawBrilliantWhyBox(dc, frame, whyRect, textFont);
+            GifDrawMoveQualityWhyBox(dc, frame, whyRect, textFont);
             y += 38;
         }
 
@@ -33180,10 +33523,12 @@ private:
         const int panelBottom = static_cast<int>(height) - footerH - margin;
         const bool showGraph = mp4ExportShowEvalGraph_;
         const bool showMiddle = mp4ExportShowQualitySummary_ || mp4ExportShowMoveList_;
-        const bool forceBrilliantNotes =
-            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
-        const bool showLines = mp4ExportShowLines_ || forceBrilliantNotes;
+        const bool forceMoveQualityNotes =
+            ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
+            (frame.qualityKind == MoveQualityKind::Blunder &&
+                (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
+        const bool showLines = mp4ExportShowLines_ || forceMoveQualityNotes;
         int sectionCount = (showGraph ? 1 : 0) + (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
         const int availablePanelH = std::max(1, panelBottom - panelTop - std::max(0, sectionCount - 1) * gap);
         int graphH = showGraph ? ClampInt(static_cast<int>(availablePanelH * 0.25), 150, 225) : 0;
@@ -33358,10 +33703,12 @@ private:
         const int materialRowH = ClampInt(static_cast<int>(height * 0.030), 25, 38);
         const int materialGap = std::max(6, materialRowH / 5);
         const int materialReserve = (materialRowH + materialGap) * 2;
-        const bool forceBrilliantNotes =
-            (frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-            (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty());
-        const bool showLinesPanel = mp4ExportShowLines_ || forceBrilliantNotes;
+        const bool forceMoveQualityNotes =
+            ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
+                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
+            (frame.qualityKind == MoveQualityKind::Blunder &&
+                (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
+        const bool showLinesPanel = mp4ExportShowLines_ || forceMoveQualityNotes;
         const bool showRightPanel = mp4ExportShowEvalGraph_ || mp4ExportShowMoveList_ ||
             mp4ExportShowQualitySummary_ || showLinesPanel;
         const int rightPanelW = showRightPanel
@@ -33643,7 +33990,13 @@ private:
             if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Brilliant)
                 multiplier *= mp4ExportBrilliantPauseMultiplier_;
             else if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Blunder)
+            {
+                // Blunder cards have an explicit one-second base hold. The existing
+                // multiplier remains configurable, but no longer depends on the normal
+                // move/final-frame delay.
+                milliseconds = 1000;
                 multiplier *= mp4ExportBlunderPauseMultiplier_;
+            }
             if (std::isfinite(frame.holdMultiplier) && frame.holdMultiplier > 0.0)
                 multiplier *= frame.holdMultiplier;
             if (std::isfinite(multiplier) && multiplier > 0.0)
@@ -34930,7 +35283,12 @@ private:
                 if (i > 0 && frames[i].qualityKind == MoveQualityKind::Brilliant)
                     pauseMultiplier *= gifExportBrilliantPauseMultiplier_;
                 else if (i > 0 && frames[i].qualityKind == MoveQualityKind::Blunder)
+                {
+                    // Keep the Blunder explanation visible for one second by default,
+                    // independent of the ordinary GIF move/final delay.
+                    delayMs = 1000;
                     pauseMultiplier *= gifExportBlunderPauseMultiplier_;
+                }
                 if (std::isfinite(frames[i].holdMultiplier) && frames[i].holdMultiplier > 0.0)
                     pauseMultiplier *= frames[i].holdMultiplier;
                 if (std::isfinite(pauseMultiplier) && pauseMultiplier > 0.0)
@@ -37299,6 +37657,9 @@ private:
         record.suggestedArrowDepth = 0;
         record.suggestedArrowFrom = {};
         record.suggestedArrowTo = {};
+        record.brilliantWhyText.clear();
+        record.blunderWhyText.clear();
+        record.blunderLinePv.clear();
 
         for (const StockfishSearchLine& line : reply->lines)
         {
@@ -37341,6 +37702,7 @@ private:
         {
             bool engineTopMove = false;
             bool comparedAgainstSearchLines = false;
+            const StockfishSearchLine* playedSearchLine = nullptr;
             int lossCp = 0;
 
             if (!topMove.empty())
@@ -37362,6 +37724,7 @@ private:
                             continue;
 
                         playedWhiteScore = ScoreForComparison(line.hasMate, line.whiteMate, line.whiteScoreCp);
+                        playedSearchLine = &line;
                         foundPlayedLine = true;
                         break;
                     }
@@ -37417,6 +37780,44 @@ private:
             record.hasAccuracyWinPercentage = record.hasQualityMarker;
             record.accuracyWinPercentageLoss = ChesskitApproxWinPercentageLossFromCpLoss(lossCp);
             record.moveAccuracyPercent = MoveAccuracyFromWinPercentageLoss(record.accuracyWinPercentageLoss);
+
+            if (record.qualityKind == MoveQualityKind::Blunder)
+            {
+                MoveQualityResult quality{};
+                quality.kind = MoveQualityKind::Blunder;
+                quality.lossCp = lossCp;
+                quality.winPercentageLoss = record.accuracyWinPercentageLoss;
+
+                if (playedSearchLine)
+                {
+                    StockfishAnalysisResult playedAnalysis{};
+                    playedAnalysis.ok = true;
+                    playedAnalysis.bestMove = FirstMoveFromPv(playedSearchLine->pv);
+                    playedAnalysis.reachedDepth = playedSearchLine->reachedDepth;
+                    playedAnalysis.whiteScoreCp = playedSearchLine->whiteScoreCp;
+                    playedAnalysis.hasMate = playedSearchLine->hasMate;
+                    playedAnalysis.whiteMate = playedSearchLine->whiteMate;
+                    StockfishAnalysisLine converted{};
+                    converted.multipv = playedSearchLine->multipv;
+                    converted.reachedDepth = playedSearchLine->reachedDepth;
+                    converted.whiteScoreCp = playedSearchLine->whiteScoreCp;
+                    converted.hasMate = playedSearchLine->hasMate;
+                    converted.whiteMate = playedSearchLine->whiteMate;
+                    converted.pv = playedSearchLine->pv;
+                    playedAnalysis.lines.push_back(converted);
+                    BuildBlunderExplanation(record.boardVariant, record.beforeFen, record.afterFen,
+                        record.uci, record.mover, playedAnalysis,
+                        record.materialBefore, record.materialAfter, quality,
+                        record.blunderWhyText, record.blunderLinePv);
+                }
+                else
+                {
+                    std::wostringstream why;
+                    why << L"-" << std::fixed << std::setprecision(2)
+                        << (static_cast<double>(lossCp) / 100.0) << L" evaluation";
+                    record.blunderWhyText = why.str();
+                }
+            }
         }
 
         RebuildMoveQualityStats();
@@ -38344,7 +38745,7 @@ private:
     std::vector<std::wstring> analysisLineTexts_;
     std::vector<std::string> analysisLinePvs_;
     std::vector<AnalysisLineMoveHit> analysisLineMoveHits_;
-    std::vector<AnalysisLineMoveHit> brilliantWhyMoveHits_;
+    std::vector<AnalysisLineMoveHit> qualityWhyMoveHits_;
     std::vector<QualityStatHit> qualityStatHits_;
     std::vector<QualityNavHit> qualityNavHits_;
     std::vector<MoveListHit> moveListHits_;
@@ -38489,10 +38890,10 @@ private:
     float analysisLinesPanelTop_ = 0.0f;
     float analysisLinesPanelWidth_ = 0.0f;
     float analysisLinesPanelHeight_ = 0.0f;
-    float brilliantWhyPanelLeft_ = 0.0f;
-    float brilliantWhyPanelTop_ = 0.0f;
-    float brilliantWhyPanelWidth_ = 0.0f;
-    float brilliantWhyPanelHeight_ = 0.0f;
+    float qualityWhyPanelLeft_ = 0.0f;
+    float qualityWhyPanelTop_ = 0.0f;
+    float qualityWhyPanelWidth_ = 0.0f;
+    float qualityWhyPanelHeight_ = 0.0f;
     float evalBarLeft_ = 0.0f;
     float evalBarTop_ = 0.0f;
     float evalBarWidth_ = 22.0f;
