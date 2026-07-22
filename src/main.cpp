@@ -193,10 +193,15 @@
 // - restores configured line counts for Analysis mode, Randomize Lines, Human Move/Human Time, and Remote Play evaluation
 // - requests the largest intentional line count when more than one line-consuming feature is active
 // - resets play-engine MultiPV to 1 after every intentional multi-line search
+// v104 puzzle interaction and review:
+// - previews an incorrect legal puzzle move, shows a one-second Wrong move banner, then restores the real position
+// - shows a one-second completion banner and leaves the solved puzzle idle with its history available
+// - displays the puzzle player's color above the board
+// - adds Board Configurator Hint and Show Solution buttons; solution playback advances every 650 ms
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v103_SelectiveMultiPV_20260722";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v104_PuzzleFeedbackHints_20260722";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -297,6 +302,8 @@ static constexpr int ID_SECONDARY_OPTION_PROFILE_COMBO = 1080;
 static constexpr int ID_MODE_PUZZLES_RADIO = 1081;
 static constexpr int ID_PUZZLE_ELO_EDIT = 1082;
 static constexpr int ID_PLAY_PUZZLE_BUTTON = 1083;
+static constexpr int ID_PUZZLE_HINT_BUTTON = 1084;
+static constexpr int ID_PUZZLE_SHOW_SOLUTION_BUTTON = 1085;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -3469,6 +3476,7 @@ private:
             const bool pieceAnimationWasActive = livePieceAnimationActive_;
             const bool smoothEvalWasAnimating = smoothEvalAnimating_;
             UpdateLiveAnimations();
+            const bool puzzleTimedUiChanged = UpdatePuzzleTimedActions(GetTickCount());
 
             TryApplyPendingFullEngineRestart();
             TryApplyPendingPlayEngineRestart();
@@ -3477,7 +3485,9 @@ private:
             if (engineThinking_ || IsClockEnabled() || fullEngineRestartPending_ ||
                 analysisEngineRestartPending_ || analysisRestartPending_ ||
                 livePieceAnimationActive_ || smoothEvalAnimating_ ||
-                pieceAnimationWasActive || smoothEvalWasAnimating)
+                pieceAnimationWasActive || smoothEvalWasAnimating ||
+                puzzleTimedUiChanged || puzzleSolutionPlaybackActive_ ||
+                puzzleWrongPreviewActive_ || !puzzleBannerText_.empty())
                 InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -3581,6 +3591,18 @@ private:
             {
                 if (HIWORD(wParam) == BN_CLICKED)
                     StartPuzzleGeneration();
+                return 0;
+            }
+            if (id == ID_PUZZLE_HINT_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    PlayPuzzleHint();
+                return 0;
+            }
+            if (id == ID_PUZZLE_SHOW_SOLUTION_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    StartPuzzleSolutionPlayback();
                 return 0;
             }
             if (id == ID_PUZZLE_ELO_EDIT)
@@ -4811,6 +4833,8 @@ private:
         puzzleEloLabel_ = CreateWindowExW(0, L"STATIC", L"Elo", WS_CHILD | WS_VISIBLE, 0, 0, 30, 20, hwnd_, nullptr, instance_, nullptr);
         puzzleEloEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1600", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_PUZZLE_ELO_EDIT), instance_, nullptr);
         puzzlePlayButton_ = CreateWindowExW(0, L"BUTTON", L"Play Puzzle", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 98, 24, hwnd_, reinterpret_cast<HMENU>(ID_PLAY_PUZZLE_BUTTON), instance_, nullptr);
+        puzzleHintButton_ = CreateWindowExW(0, L"BUTTON", L"Hint", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 78, 24, hwnd_, reinterpret_cast<HMENU>(ID_PUZZLE_HINT_BUTTON), instance_, nullptr);
+        puzzleShowSolutionButton_ = CreateWindowExW(0, L"BUTTON", L"Show Solution", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 112, 24, hwnd_, reinterpret_cast<HMENU>(ID_PUZZLE_SHOW_SOLUTION_BUTTON), instance_, nullptr);
         SendMessageW(puzzleEloEdit_, EM_SETLIMITTEXT, 4, 0);
 
         SendMessageW(maxStrengthCheck_, BM_SETCHECK, BST_CHECKED, 0);
@@ -7175,7 +7199,16 @@ private:
         if (puzzleEloEdit_)
             EnableWindow(puzzleEloEdit_, puzzleGenerating_ ? FALSE : TRUE);
         if (puzzlePlayButton_)
-            EnableWindow(puzzlePlayButton_, (haveEngines && analysisCompatible && !puzzleGenerating_ && boardVariant_ != BoardVariant::FogOfWar) ? TRUE : FALSE);
+            EnableWindow(puzzlePlayButton_, (!puzzleGenerating_ && !puzzleSolutionPlaybackActive_ &&
+                boardVariant_ != BoardVariant::FogOfWar) ? TRUE : FALSE);
+        if (puzzleHintButton_)
+            EnableWindow(puzzleHintButton_, (appMode_ == AppMode::Puzzles && puzzleActive_ &&
+                !puzzleGenerating_ && !puzzleSolutionPlaybackActive_ && !puzzleWrongPreviewActive_ &&
+                !puzzleAwaitingOpponent_ && !puzzleSolved_ && !IsViewingHistory() &&
+                currentTurn_ == puzzlePlayerColor_) ? TRUE : FALSE);
+        if (puzzleShowSolutionButton_)
+            EnableWindow(puzzleShowSolutionButton_, (appMode_ == AppMode::Puzzles && puzzleActive_ &&
+                !puzzleGenerating_ && !puzzleSolutionPlaybackActive_) ? TRUE : FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -11751,6 +11784,7 @@ private:
             DrawAnalysisLinesPanel();
             DrawBrilliantWhyPanel();
             DrawAnalysisDashboard();
+            DrawPuzzleFeedbackOverlay();
 
             HRESULT hr = renderTarget_->EndDraw();
             if (hr == D2DERR_RECREATE_TARGET || FAILED(hr))
@@ -11869,7 +11903,7 @@ private:
         boardConfiguratorTop_ = boardTop_;
         boardConfiguratorHeight_ = boardSize_;
         boardConfiguratorVisible_ =
-            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 370.0f;
+            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 400.0f;
 
         LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
@@ -12057,7 +12091,8 @@ private:
                 boardConfigBlackNameLabel_, boardConfigBlackNameEdit_,
                 boardVariantStandardRadio_, boardVariantFogRadio_, boardVariantCheckersRadio_,
                 boardVariantComplexCheckersRadio_, forceJumpCheck_, majorityCheck_, pieceAnimationsCheck_, smoothEvalCheck_,
-                puzzleSectionLabel_, puzzleEloLabel_, puzzleEloEdit_, puzzlePlayButton_ })
+                puzzleSectionLabel_, puzzleEloLabel_, puzzleEloEdit_, puzzlePlayButton_,
+                puzzleHintButton_, puzzleShowSolutionButton_ })
         {
             SetBoardConfiguratorControlVisible(control, visible);
         }
@@ -12117,6 +12152,12 @@ private:
         move(puzzleEloLabel_, left, y + 3, 28, 20);
         move(puzzleEloEdit_, left + 30, y, std::max(42, width - puzzleButtonW - 38), 24);
         move(puzzlePlayButton_, right - puzzleButtonW, y, puzzleButtonW, 24);
+        y += 30;
+        const int puzzleActionGap = 7;
+        const int puzzleActionHalf = std::max(1, (width - puzzleActionGap) / 2);
+        move(puzzleHintButton_, left, y, puzzleActionHalf, 24);
+        move(puzzleShowSolutionButton_, left + puzzleActionHalf + puzzleActionGap, y,
+            std::max(1, width - puzzleActionHalf - puzzleActionGap), 24);
     }
 
     void DrawBoardConfigurator()
@@ -13945,6 +13986,69 @@ private:
         DrawDashboardMoveListCard(movesCard, titleFormat.Get(), rowFormat.Get(), smallFormat.Get(), cardBrush.Get(), borderBrush.Get(), mutedBrush.Get(), accentBrush.Get());
     }
 
+    void DrawPuzzleFeedbackOverlay()
+    {
+        if (appMode_ != AppMode::Puzzles || (!puzzleActive_ && !puzzleGenerating_))
+            return;
+
+        const bool hasBanner = !puzzleBannerText_.empty();
+        std::wstring text;
+        if (hasBanner)
+            text = puzzleBannerText_;
+        else if (puzzleGenerating_)
+            text = L"Generating puzzle...";
+        else
+            text = L"Puzzle - " + PuzzlePlayerRoleText();
+
+        ComPtr<IDWriteTextFormat> format;
+        const float fontSize = hasBanner
+            ? std::max(22.0f, std::min(34.0f, boardSize_ * 0.052f))
+            : std::max(15.0f, std::min(21.0f, boardSize_ * 0.030f));
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI Emoji", nullptr, DWRITE_FONT_WEIGHT_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            fontSize, L"en-us", format.GetAddressOf())))
+            return;
+
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+        const float height = hasBanner ? 48.0f : 30.0f;
+        float top = boardTop_ - height - 7.0f;
+        if (top < 3.0f)
+            top = boardTop_ + 7.0f;
+        const D2D1_RECT_F rect = D2D1::RectF(
+            boardLeft_, top, boardLeft_ + boardSize_, top + height);
+
+        ComPtr<ID2D1SolidColorBrush> fill;
+        ComPtr<ID2D1SolidColorBrush> border;
+        ComPtr<ID2D1SolidColorBrush> textBrush;
+        D2D1_COLOR_F fillColor = D2D1::ColorF(0x17324D, 0.94f);
+        D2D1_COLOR_F borderColor = D2D1::ColorF(0x5AA9E6, 1.0f);
+        if (hasBanner && puzzleBannerSuccess_)
+        {
+            fillColor = D2D1::ColorF(0x153D25, 0.96f);
+            borderColor = D2D1::ColorF(0x51D17A, 1.0f);
+        }
+        else if (hasBanner)
+        {
+            fillColor = D2D1::ColorF(0x4B1717, 0.96f);
+            borderColor = D2D1::ColorF(0xFF6B6B, 1.0f);
+        }
+        renderTarget_->CreateSolidColorBrush(fillColor, fill.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(borderColor, border.GetAddressOf());
+        renderTarget_->CreateSolidColorBrush(D2D1::ColorF(0xFFFFFF, 1.0f), textBrush.GetAddressOf());
+        if (!fill || !border || !textBrush)
+            return;
+
+        const D2D1_ROUNDED_RECT rounded{ rect, 8.0f, 8.0f };
+        renderTarget_->FillRoundedRectangle(&rounded, fill.Get());
+        renderTarget_->DrawRoundedRectangle(&rounded, border.Get(), hasBanner ? 3.0f : 1.5f);
+        renderTarget_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+            format.Get(), rect, textBrush.Get());
+    }
+
     void DrawBoard()
     {
         const Board& drawBoard = DisplayBoardForDrawing();
@@ -14714,7 +14818,7 @@ private:
         const std::string uci = MoveToUci(chosen);
         const bool wasCapture = chosen.enPassant || board_[chosen.to.row][chosen.to.col].type != PieceType::None;
 
-        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(uci))
+        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(uci, &chosen, nullptr))
             return;
 
         if (appMode_ == AppMode::RemotePlay)
@@ -14800,7 +14904,7 @@ private:
         const int materialBefore = MaterialScoreFor(mover);
         const std::string notation = CheckersMoveToPdn(chosen);
 
-        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(notation))
+        if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(notation, nullptr, &chosen))
             return;
 
         MakeCheckersMove(chosen);
@@ -15143,6 +15247,7 @@ private:
 
         if (appMode_ == AppMode::Puzzles)
             return puzzleActive_ && !puzzleGenerating_ && !puzzleAwaitingOpponent_ &&
+            !puzzleSolutionPlaybackActive_ && !puzzleWrongPreviewActive_ &&
             !puzzleSolved_ && currentTurn_ == puzzlePlayerColor_ && piece.color == currentTurn_;
 
         return false;
@@ -15295,6 +15400,7 @@ private:
         if (appMode_ == AppMode::Puzzles)
         {
             if (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ || puzzleSolved_ ||
+                puzzleSolutionPlaybackActive_ || puzzleWrongPreviewActive_ ||
                 currentTurn_ != puzzlePlayerColor_ || playableDragPiece_.color != currentTurn_)
             {
                 reason = L"Puzzle move is not available yet.";
@@ -15377,7 +15483,11 @@ private:
             selectedCheckersMoves_ = GenerateCheckersMovesFrom(playableDragFrom_);
             const CheckersMove* chosen = FindSelectedCheckersMove(destination);
             if (!chosen)
+            {
+                if (appMode_ == AppMode::Puzzles)
+                    ShowPuzzleWrongMove(nullptr, nullptr);
                 return false;
+            }
             ApplyHumanChosenCheckersMove(*chosen);
             return true;
         }
@@ -15443,7 +15553,11 @@ private:
 
         const Move* chosen = FindSelectedMove(destination);
         if (!chosen)
+        {
+            if (appMode_ == AppMode::Puzzles)
+                ShowPuzzleWrongMove(nullptr, nullptr);
             return false;
+        }
 
         if (IsHumanPromotionChoiceMove(*chosen))
         {
@@ -15733,15 +15847,20 @@ private:
         }
         if (appMode_ == AppMode::Puzzles &&
             (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ || puzzleSolved_ ||
+                puzzleSolutionPlaybackActive_ || puzzleWrongPreviewActive_ ||
                 currentTurn_ != puzzlePlayerColor_))
         {
             PlayInvalidSound();
             if (puzzleGenerating_)
                 engineStatusText_ = L"Puzzle generation is still running.";
+            else if (puzzleSolutionPlaybackActive_)
+                engineStatusText_ = L"Puzzle solution is playing. Use the arrows after playback finishes.";
             else if (puzzleAwaitingOpponent_)
                 engineStatusText_ = L"Puzzle opponent reply is being applied.";
+            else if (puzzleWrongPreviewActive_)
+                engineStatusText_ = L"Wrong move preview is reverting.";
             else if (puzzleSolved_)
-                engineStatusText_ = L"Puzzle solved. Press Play Puzzle for another.";
+                engineStatusText_ = L"Puzzle completed and idle. Use the arrows to review or press Play Puzzle for another.";
             else
                 engineStatusText_ = L"Press Play Puzzle in the Board Configurator.";
             UpdateGameStatus();
@@ -15894,7 +16013,10 @@ private:
                 ApplyHumanChosenCheckersMove(*chosenCheckers);
                 return;
             }
-            PlayInvalidSound();
+            if (appMode_ == AppMode::Puzzles)
+                ShowPuzzleWrongMove(nullptr, nullptr);
+            else
+                PlayInvalidSound();
             return;
         }
 
@@ -15912,7 +16034,12 @@ private:
         }
 
         if (selected_.valid())
-            PlayInvalidSound();
+        {
+            if (appMode_ == AppMode::Puzzles)
+                ShowPuzzleWrongMove(nullptr, nullptr);
+            else
+                PlayInvalidSound();
+        }
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -18189,17 +18316,24 @@ private:
                 statusText_ = L"Puzzles | set Elo and press Play Puzzle";
                 return;
             }
+            const std::wstring puzzleRole = puzzlePlayerColor_ == PieceColor::Black ? L"You are Black" : L"You are White";
             if (puzzleSolved_)
             {
                 gameOver_ = true;
-                statusText_ = L"Puzzle solved | Elo " + std::to_wstring(puzzleElo_) +
-                    L" | " + std::to_wstring(puzzleRequiredUserMoves_) + L" correct moves";
+                statusText_ = L"Puzzle completed | idle | " + puzzleRole +
+                    L" | use the arrows to review";
                 return;
             }
 
             gameOver_ = false;
             const int moveNumber = std::min(puzzleRequiredUserMoves_, puzzleCompletedUserMoves_ + 1);
-            statusText_ = L"Puzzle Elo " + std::to_wstring(puzzleElo_) + L" | ";
+            statusText_ = L"Puzzle Elo " + std::to_wstring(puzzleElo_) + L" | " + puzzleRole + L" | ";
+            if (puzzleSolutionPlaybackActive_)
+            {
+                statusText_ += L"showing solution " + std::to_wstring(puzzleSolutionIndex_) +
+                    L"/" + std::to_wstring(puzzleSolutionMoves_.size());
+                return;
+            }
             if (puzzleAwaitingOpponent_ || currentTurn_ != puzzlePlayerColor_)
                 statusText_ += L"opponent reply";
             else
@@ -24298,6 +24432,8 @@ private:
     {
         if (variationActive_)
             return board_;
+        if (appMode_ == AppMode::Puzzles && puzzleWrongPreviewActive_ && !IsViewingHistory())
+            return puzzleWrongPreviewBoard_;
         return IsViewingHistory() ? viewedBoard_ : board_;
     }
 
@@ -24305,10 +24441,12 @@ private:
     {
         if (variationActive_)
             return currentTurn_;
+        if (appMode_ == AppMode::Puzzles && puzzleWrongPreviewActive_ && !IsViewingHistory())
+            return puzzleWrongPreviewTurn_;
         if (!IsViewingHistory())
             return currentTurn_;
         if (viewedPly_ <= 0)
-            return PieceColor::White;
+            return appMode_ == AppMode::Puzzles ? puzzleStartTurn_ : PieceColor::White;
         if (viewedPly_ <= static_cast<int>(history_.size()))
             return history_[static_cast<size_t>(viewedPly_ - 1)].turnAfter;
         return currentTurn_;
@@ -26589,6 +26727,14 @@ private:
         puzzleSolved_ = false;
         puzzleAwaitingOpponent_ = false;
         puzzleApplyingOpponent_ = false;
+        puzzleSolutionPlaybackActive_ = false;
+        puzzleSolutionPlaybackNextTick_ = 0;
+        puzzleWrongPreviewActive_ = false;
+        puzzleWrongPreviewUntilTick_ = 0;
+        puzzleWrongPreviewTurn_ = PieceColor::None;
+        puzzleBannerText_.clear();
+        puzzleBannerUntilTick_ = 0;
+        puzzleBannerSuccess_ = false;
         puzzleSolutionMoves_.clear();
         puzzleSolutionIndex_ = 0;
         puzzleCompletedUserMoves_ = 0;
@@ -26624,6 +26770,9 @@ private:
         puzzleActive_ = false;
         puzzleSolved_ = false;
         puzzleAwaitingOpponent_ = false;
+        puzzleSolutionPlaybackActive_ = false;
+        puzzleWrongPreviewActive_ = false;
+        puzzleBannerText_.clear();
         puzzleSolutionMoves_.clear();
         puzzleSolutionIndex_ = 0;
         puzzleCompletedUserMoves_ = 0;
@@ -26803,7 +26952,9 @@ private:
         puzzleAwaitingOpponent_ = false;
         puzzleElo_ = reply->elo;
 
-        engineStatusText_ = L"Puzzle ready | Elo " + std::to_wstring(reply->elo) +
+        engineStatusText_ = L"Puzzle ready | " +
+            std::wstring(puzzlePlayerColor_ == PieceColor::Black ? L"You are Black" : L"You are White") +
+            L" | Elo " + std::to_wstring(reply->elo) +
             L" | fresh random board | " +
             std::to_wstring(puzzleRequiredUserMoves_) + L" move";
         if (puzzleRequiredUserMoves_ != 1)
@@ -26834,11 +26985,257 @@ private:
             puzzleSolutionMoves_[puzzleSolutionIndex_], boardVariant_);
     }
 
-    bool ValidatePuzzleUserMove(const std::string& move)
+    static bool PuzzleTickReached(DWORD now, DWORD target)
+    {
+        return target != 0 && static_cast<LONG>(now - target) >= 0;
+    }
+
+    std::wstring PuzzlePlayerRoleText() const
+    {
+        if (puzzlePlayerColor_ == PieceColor::Black)
+            return L"You are Black";
+        if (puzzlePlayerColor_ == PieceColor::White)
+            return L"You are White";
+        return L"Puzzle side not assigned";
+    }
+
+    void SetPuzzleBanner(const std::wstring& text, bool success)
+    {
+        puzzleBannerText_ = text;
+        puzzleBannerSuccess_ = success;
+        puzzleBannerUntilTick_ = GetTickCount() + kPuzzleFeedbackDurationMs;
+    }
+
+    void ClearPuzzleWrongPreview()
+    {
+        puzzleWrongPreviewActive_ = false;
+        puzzleWrongPreviewUntilTick_ = 0;
+        puzzleWrongPreviewTurn_ = PieceColor::None;
+    }
+
+    void ShowPuzzleWrongMove(const Move* chessMove, const CheckersMove* checkersMove)
+    {
+        if (appMode_ != AppMode::Puzzles || !puzzleActive_)
+            return;
+
+        puzzleWrongPreviewBoard_ = board_;
+        puzzleWrongPreviewTurn_ = Opponent(currentTurn_);
+        puzzleWrongPreviewActive_ = false;
+
+        if (chessMove && chessMove->from.valid() && chessMove->to.valid())
+        {
+            ApplyMoveToBoard(puzzleWrongPreviewBoard_, *chessMove);
+            puzzleWrongPreviewActive_ = true;
+        }
+        else if (checkersMove && checkersMove->valid())
+        {
+            ApplyCheckersMoveToBoard(puzzleWrongPreviewBoard_, *checkersMove);
+            puzzleWrongPreviewActive_ = true;
+        }
+
+        if (puzzleWrongPreviewActive_)
+            puzzleWrongPreviewUntilTick_ = GetTickCount() + kPuzzleFeedbackDurationMs;
+
+        SetPuzzleBanner(L"Wrong move! \u274C", false);
+        PlayInvalidSound();
+        ClearSelection();
+        engineStatusText_ = L"Wrong move. The attempted position will revert after one second.";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void CompletePuzzle(const std::wstring& detail)
+    {
+        puzzleSolved_ = true;
+        puzzleAwaitingOpponent_ = false;
+        puzzleApplyingOpponent_ = false;
+        puzzleSolutionPlaybackActive_ = false;
+        puzzleSolutionPlaybackNextTick_ = 0;
+        ClearPuzzleWrongPreview();
+        gameOver_ = true;
+        SetPuzzleBanner(L"Puzzle completed \u2705", true);
+        engineStatusText_ = detail;
+        if (!engineStatusText_.empty())
+            engineStatusText_ += L" | ";
+        engineStatusText_ += L"Puzzle is idle. Use the move arrows to review every step.";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    bool ApplyCurrentPuzzleSolutionMove(bool playFeedback, bool* movedByPlayer = nullptr)
+    {
+        if (!puzzleActive_ || puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+            return false;
+
+        const bool playerMove = currentTurn_ == puzzlePlayerColor_;
+        if (movedByPlayer)
+            *movedByPlayer = playerMove;
+        const std::string expected = puzzleSolutionMoves_[puzzleSolutionIndex_];
+
+        if (IsCheckersVariant(boardVariant_))
+        {
+            std::vector<Square> path;
+            bool capture = false;
+            if (!TryParseCheckersPathToken(Utf8ToWide(expected), path, capture))
+                return false;
+            const CheckersMove* legal = FindLegalCheckersMoveByPath(path);
+            if (!legal)
+                return false;
+            const CheckersMove chosen = *legal;
+            MakeCheckersMove(chosen, true, playFeedback);
+        }
+        else
+        {
+            Move move{};
+            if (!FindLegalMoveFromUci(expected, move))
+                return false;
+            const bool capture = move.enPassant || board_[move.to.row][move.to.col].type != PieceType::None;
+            MakeMove(move);
+            if (playFeedback)
+                PlayMoveSound(capture);
+        }
+
+        ++puzzleSolutionIndex_;
+        if (playerMove)
+            ++puzzleCompletedUserMoves_;
+        ClearSelection();
+        UpdateMoveNavButtons();
+        return true;
+    }
+
+    void PlayPuzzleHint()
+    {
+        if (appMode_ != AppMode::Puzzles || !puzzleActive_ || puzzleGenerating_ ||
+            puzzleSolutionPlaybackActive_ || puzzleWrongPreviewActive_ || puzzleSolved_ ||
+            puzzleAwaitingOpponent_ || IsViewingHistory() || currentTurn_ != puzzlePlayerColor_)
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Hint is available only when it is your turn in an active puzzle.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        puzzleBannerText_.clear();
+        bool movedByPlayer = false;
+        if (!ApplyCurrentPuzzleSolutionMove(true, &movedByPlayer) || !movedByPlayer)
+        {
+            engineStatusText_ = L"The next puzzle move could not be applied. Generate another puzzle.";
+            PlayInvalidSound();
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+        {
+            CompletePuzzle(L"Hint played the final solution move.");
+            return;
+        }
+
+        puzzleAwaitingOpponent_ = true;
+        engineStatusText_ = L"Hint played the correct move. Applying the predetermined opponent reply...";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        PostMessageW(hwnd_, WM_PUZZLE_OPPONENT_MOVE, 0, 0);
+    }
+
+    void StartPuzzleSolutionPlayback()
+    {
+        if (appMode_ != AppMode::Puzzles || !puzzleActive_ || puzzleGenerating_ ||
+            puzzleSolutionMoves_.empty() || puzzleSolutionPlaybackActive_)
+        {
+            PlayInvalidSound();
+            engineStatusText_ = L"Generate an active puzzle before showing its solution.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
+        ResetCurrentPuzzlePosition();
+        puzzleSolved_ = false;
+        puzzleAwaitingOpponent_ = true;
+        puzzleSolutionPlaybackActive_ = true;
+        puzzleSolutionPlaybackNextTick_ = GetTickCount();
+        puzzleBannerText_.clear();
+        ClearPuzzleWrongPreview();
+        gameOver_ = false;
+        engineStatusText_ = L"Showing solution at 650 ms per move. The completed line will remain in history for arrow review.";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    bool UpdatePuzzleTimedActions(DWORD now)
+    {
+        bool changed = false;
+
+        if (!puzzleBannerText_.empty() && PuzzleTickReached(now, puzzleBannerUntilTick_))
+        {
+            const bool expiredSuccessBanner = puzzleBannerSuccess_;
+            puzzleBannerText_.clear();
+            puzzleBannerUntilTick_ = 0;
+            puzzleBannerSuccess_ = false;
+            if (!expiredSuccessBanner && puzzleActive_ && !puzzleSolved_ &&
+                !puzzleSolutionPlaybackActive_)
+            {
+                engineStatusText_ = L"Try again | " + PuzzlePlayerRoleText() +
+                    L" | find the correct puzzle move.";
+                UpdateGameStatus();
+            }
+            changed = true;
+        }
+
+        if (puzzleWrongPreviewActive_ && PuzzleTickReached(now, puzzleWrongPreviewUntilTick_))
+        {
+            ClearPuzzleWrongPreview();
+            UpdateControlEnabledState();
+            changed = true;
+        }
+
+        if (puzzleSolutionPlaybackActive_ &&
+            (puzzleSolutionPlaybackNextTick_ == 0 || PuzzleTickReached(now, puzzleSolutionPlaybackNextTick_)))
+        {
+            bool movedByPlayer = false;
+            if (!ApplyCurrentPuzzleSolutionMove(true, &movedByPlayer))
+            {
+                puzzleSolutionPlaybackActive_ = false;
+                puzzleAwaitingOpponent_ = false;
+                engineStatusText_ = L"Solution playback stopped because a stored move is no longer legal.";
+                UpdateControlEnabledState();
+                UpdateGameStatus();
+                return true;
+            }
+
+            if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
+            {
+                CompletePuzzle(L"Solution playback completed.");
+            }
+            else
+            {
+                puzzleSolutionPlaybackNextTick_ = now + kPuzzleSolutionPlaybackStepMs;
+                engineStatusText_ = L"Showing solution move " + std::to_wstring(puzzleSolutionIndex_) +
+                    L"/" + std::to_wstring(puzzleSolutionMoves_.size()) +
+                    L" | " + PuzzlePlayerRoleText();
+                UpdateGameStatus();
+            }
+            changed = true;
+        }
+
+        return changed;
+    }
+
+    bool ValidatePuzzleUserMove(const std::string& move,
+        const Move* attemptedChessMove = nullptr,
+        const CheckersMove* attemptedCheckersMove = nullptr)
     {
         if (appMode_ != AppMode::Puzzles)
             return true;
         if (!puzzleActive_ || puzzleGenerating_ || puzzleAwaitingOpponent_ ||
+            puzzleSolutionPlaybackActive_ || puzzleWrongPreviewActive_ ||
             puzzleSolved_ || currentTurn_ != puzzlePlayerColor_)
         {
             PlayInvalidSound();
@@ -26849,12 +27246,11 @@ private:
         }
         if (!PuzzleMoveMatchesExpected(move))
         {
-            PlayInvalidSound();
-            engineStatusText_ = L"Incorrect puzzle move. The position was not changed; try another move.";
-            UpdateGameStatus();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            ShowPuzzleWrongMove(attemptedChessMove, attemptedCheckersMove);
             return false;
         }
+        puzzleBannerText_.clear();
+        ClearPuzzleWrongPreview();
         return true;
     }
 
@@ -26867,18 +27263,14 @@ private:
         ++puzzleCompletedUserMoves_;
         if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
         {
-            puzzleSolved_ = true;
-            puzzleAwaitingOpponent_ = false;
-            gameOver_ = true;
-            engineStatusText_ = L"Puzzle solved at Elo " + std::to_wstring(puzzleElo_) +
-                L" in " + std::to_wstring(puzzleCompletedUserMoves_) + L" correct moves.";
-            UpdateGameStatus();
-            InvalidateRect(hwnd_, nullptr, FALSE);
+            CompletePuzzle(L"Solved at Elo " + std::to_wstring(puzzleElo_) +
+                L" in " + std::to_wstring(puzzleCompletedUserMoves_) + L" correct moves.");
             return;
         }
 
         puzzleAwaitingOpponent_ = true;
         engineStatusText_ = L"Correct. Applying the predetermined opponent reply...";
+        UpdateControlEnabledState();
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
         PostMessageW(hwnd_, WM_PUZZLE_OPPONENT_MOVE, 0, 0);
@@ -26936,9 +27328,8 @@ private:
         ClearSelection();
         if (puzzleSolutionIndex_ >= puzzleSolutionMoves_.size())
         {
-            puzzleSolved_ = true;
-            gameOver_ = true;
-            engineStatusText_ = L"Puzzle solved at Elo " + std::to_wstring(puzzleElo_) + L".";
+            CompletePuzzle(L"Solved at Elo " + std::to_wstring(puzzleElo_) + L".");
+            return;
         }
         else
         {
@@ -26946,6 +27337,7 @@ private:
                 L". Find move " + std::to_wstring(puzzleCompletedUserMoves_ + 1) +
                 L"/" + std::to_wstring(puzzleRequiredUserMoves_) + L".";
         }
+        UpdateControlEnabledState();
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
@@ -26970,6 +27362,10 @@ private:
         puzzleCompletedUserMoves_ = 0;
         puzzleSolved_ = false;
         puzzleAwaitingOpponent_ = false;
+        puzzleSolutionPlaybackActive_ = false;
+        puzzleSolutionPlaybackNextTick_ = 0;
+        puzzleBannerText_.clear();
+        ClearPuzzleWrongPreview();
         gameOver_ = false;
         gameEndedOnTime_ = false;
         gameWinner_ = PieceColor::None;
@@ -26979,7 +27375,9 @@ private:
         ClearSelection();
         CancelLivePieceAnimation();
         UpdateMoveNavButtons();
-        engineStatusText_ = L"Puzzle reset. Find move 1/" + std::to_wstring(puzzleRequiredUserMoves_) + L".";
+        engineStatusText_ = L"Puzzle reset | " + PuzzlePlayerRoleText() +
+            L" | find move 1/" + std::to_wstring(puzzleRequiredUserMoves_) + L".";
+        UpdateControlEnabledState();
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
@@ -37478,6 +37876,8 @@ private:
     HWND puzzleEloLabel_ = nullptr;
     HWND puzzleEloEdit_ = nullptr;
     HWND puzzlePlayButton_ = nullptr;
+    HWND puzzleHintButton_ = nullptr;
+    HWND puzzleShowSolutionButton_ = nullptr;
     HWND showLinesCheck_ = nullptr;
     HWND linesCountEdit_ = nullptr;
     HWND randomizeLinesCheck_ = nullptr;
@@ -37725,6 +38125,17 @@ private:
     bool puzzleSolved_ = false;
     bool puzzleAwaitingOpponent_ = false;
     bool puzzleApplyingOpponent_ = false;
+    static constexpr DWORD kPuzzleFeedbackDurationMs = 1000;
+    static constexpr DWORD kPuzzleSolutionPlaybackStepMs = 650;
+    bool puzzleSolutionPlaybackActive_ = false;
+    DWORD puzzleSolutionPlaybackNextTick_ = 0;
+    bool puzzleWrongPreviewActive_ = false;
+    DWORD puzzleWrongPreviewUntilTick_ = 0;
+    Board puzzleWrongPreviewBoard_{};
+    PieceColor puzzleWrongPreviewTurn_ = PieceColor::None;
+    std::wstring puzzleBannerText_;
+    DWORD puzzleBannerUntilTick_ = 0;
+    bool puzzleBannerSuccess_ = false;
     int puzzleElo_ = 1600;
     int puzzleSolutionIndex_ = 0;
     int puzzleCompletedUserMoves_ = 0;
