@@ -209,10 +209,15 @@
 // - stores the opponent punishment line and a concise mate/material/evaluation reason for Blunders
 // - adds a red Blunder Why card to live review, GIF, horizontal MP4, and Shorts exports
 // - makes explanation-line moves clickable in the live panel and defaults Blunder export holds to one second
+// v107 Blunder reason categories:
+// - preserves the leading minus sign in live and exported material-loss explanations
+// - distinguishes actual material loss, positional blunders, missed forced mates, and missed material wins
+// - uses the pre-move best PV for missed-opportunity explanations and the post-move PV for punishment explanations
+// - replaces generic evaluation-loss wording with the audience-facing `positional` label
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v106_BlunderExplanations_20260722";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v107_BlunderReasonCategories_20260722";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -12760,10 +12765,35 @@ private:
         return {};
     }
 
+    static std::wstring TrimBlunderWhyTextForUi(std::wstring text)
+    {
+        // Unlike Brilliant notes, a leading '-' is semantic here: `-5 material`.
+        // Trim only whitespace and transport separators, never arithmetic signs.
+        while (!text.empty() && (std::iswspace(text.front()) || text.front() == L'|'))
+            text.erase(text.begin());
+        while (!text.empty() && std::iswspace(text.back()))
+            text.pop_back();
+        return text;
+    }
+
     static std::wstring StoredBlunderWhyText(const MoveRecord& record)
     {
         if (!record.blunderWhyText.empty())
-            return record.blunderWhyText;
+        {
+            // Upgrade v106 positional fallbacks when loading older saved analysis.
+            std::wstring stored = TrimBlunderWhyTextForUi(record.blunderWhyText);
+            std::wstring lower = stored;
+            std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t ch) {
+                return static_cast<wchar_t>(std::towlower(ch));
+                });
+            if (lower.find(L" evaluation") != std::wstring::npos ||
+                lower.find(L"% win chance") != std::wstring::npos ||
+                lower == L"loses the position")
+            {
+                return L"positional";
+            }
+            return stored;
+        }
 
         const PieceColor opponent = record.mover == PieceColor::White
             ? PieceColor::Black
@@ -12787,14 +12817,7 @@ private:
             return L"-" + std::to_wstring(units) + L" material";
         }
 
-        if (record.accuracyLossCp > 0)
-        {
-            std::wostringstream reason;
-            reason << L"-" << std::fixed << std::setprecision(2)
-                << (static_cast<double>(record.accuracyLossCp) / 100.0) << L" evaluation";
-            return reason.str();
-        }
-        return L"loses the position";
+        return L"positional";
     }
 
     int FocusedMoveQualityWhyHistoryIndex() const
@@ -12830,7 +12853,7 @@ private:
         const MoveRecord& record = history_[static_cast<size_t>(index)];
         if (record.qualityKind == MoveQualityKind::Blunder)
         {
-            std::wstring why = StripLeadingSeparatorForUi(StoredBlunderWhyText(record));
+            std::wstring why = TrimBlunderWhyTextForUi(StoredBlunderWhyText(record));
             const std::string linePv = StoredBlunderLinePv(record);
             if (!linePv.empty())
                 why += L" | line " + Utf8ToWide(linePv);
@@ -12856,13 +12879,15 @@ private:
         if (why.empty())
             return;
 
-        why = StripLeadingSeparatorForUi(why);
+        why = blunder ? TrimBlunderWhyTextForUi(why) : StripLeadingSeparatorForUi(why);
         std::wstring lowerWhy = why;
         std::transform(lowerWhy.begin(), lowerWhy.end(), lowerWhy.begin(), [](wchar_t ch) {
             return static_cast<wchar_t>(std::towlower(ch));
             });
         if (lowerWhy.rfind(L"why?", 0) == 0)
-            why = StripLeadingSeparatorForUi(why.substr(4));
+            why = blunder
+            ? TrimBlunderWhyTextForUi(why.substr(4))
+            : StripLeadingSeparatorForUi(why.substr(4));
 
         std::wstring text = L"Why? " + why;
         if (text.size() > 170)
@@ -24006,7 +24031,7 @@ private:
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
                 BuildBlunderExplanation(variantAtStart, beforeFen, afterFen, playedUci, mover,
-                    playedResult, materialBefore, materialAfter, quality,
+                    before, playedResult, materialBefore, materialAfter, quality,
                     reply->blunderWhyText, reply->blunderLinePv);
                 reply->engineTopMove = quality.engineTopMove;
                 reply->qualityLossCp = quality.lossCp;
@@ -25336,6 +25361,41 @@ private:
         return moves;
     }
 
+    static bool PrimaryAnalysisMateForMover(
+        const StockfishAnalysisResult& analysis,
+        PieceColor mover,
+        int* distance = nullptr)
+    {
+        bool hasMate = analysis.hasMate;
+        int whiteMate = analysis.whiteMate;
+        int whiteScoreCp = analysis.whiteScoreCp;
+        if (!analysis.lines.empty() && !analysis.lines.front().pv.empty())
+        {
+            const StockfishAnalysisLine& primary = analysis.lines.front();
+            hasMate = primary.hasMate;
+            whiteMate = primary.whiteMate;
+            whiteScoreCp = primary.whiteScoreCp;
+        }
+
+        if (!ChesskitMateIsForMover(hasMate, whiteMate, whiteScoreCp, mover))
+            return false;
+        if (distance)
+            *distance = std::abs(whiteMate);
+        return true;
+    }
+
+    static bool ApplyChessExplanationMove(Board& state, const std::string& token, Square& enPassant)
+    {
+        if (token.size() < 4)
+            return false;
+        const Square from = UciToSquare(token, 0);
+        const Square to = UciToSquare(token, 2);
+        if (!from.valid() || !to.valid() || state[from.row][from.col].type == PieceType::None)
+            return false;
+        ChesskitApplyUciMoveToBoard(state, token, enPassant);
+        return true;
+    }
+
     static bool ApplyCheckersExplanationMove(Board& state, const std::string& token)
     {
         std::vector<Square> path;
@@ -25374,6 +25434,7 @@ private:
         const std::string& afterFen,
         const std::string& playedUci,
         PieceColor mover,
+        const StockfishAnalysisResult& beforeAnalysis,
         const StockfishAnalysisResult& playedAnalysis,
         int materialBefore,
         int materialAfter,
@@ -25386,27 +25447,42 @@ private:
         if (quality.kind != MoveQualityKind::Blunder || mover == PieceColor::None)
             return;
 
-        const std::vector<std::string> lineMoves =
+        const std::vector<std::string> playedLineMoves =
             BlunderContinuationMoves(playedAnalysis, playedUci, variant);
-        outLinePv = JoinMoveTokensAscii(lineMoves);
+        const std::vector<std::string> bestLineMoves =
+            BlunderContinuationMoves(beforeAnalysis, std::string{}, variant);
+
+        // A missed forced win is more informative than the punishment that follows.
+        int missedMateDistance = 0;
+        if (PrimaryAnalysisMateForMover(beforeAnalysis, mover, &missedMateDistance) &&
+            !PrimaryAnalysisMateForMover(playedAnalysis, mover, nullptr))
+        {
+            outWhy = missedMateDistance > 0
+                ? (L"missed mate in " + std::to_wstring(missedMateDistance))
+                : L"missed forced mate";
+            outLinePv = JoinMoveTokensAscii(bestLineMoves);
+            return;
+        }
+
+        outLinePv = JoinMoveTokensAscii(playedLineMoves);
 
         const PieceColor opponent = mover == PieceColor::White
             ? PieceColor::Black
             : PieceColor::White;
-        if (ChesskitMateIsForMover(
-            playedAnalysis.hasMate,
-            playedAnalysis.whiteMate,
-            playedAnalysis.whiteScoreCp,
-            opponent))
+        int opponentMateDistance = 0;
+        if (PrimaryAnalysisMateForMover(playedAnalysis, opponent, &opponentMateDistance))
         {
-            const int distance = std::abs(playedAnalysis.whiteMate);
-            outWhy = distance > 0
-                ? (L"mate in " + std::to_wstring(distance))
+            outWhy = opponentMateDistance > 0
+                ? (L"mate in " + std::to_wstring(opponentMateDistance))
                 : L"forced mate";
             return;
         }
 
-        int materialLossUnits = 0;
+        bool materialAvailable = false;
+        int baselineMaterial = 0;
+        int playedFinalMaterial = 0;
+        int bestFinalMaterial = 0;
+
         if (variant == BoardVariant::Standard || variant == BoardVariant::FogOfWar)
         {
             Board beforeBoard{};
@@ -25418,16 +25494,26 @@ private:
             if (ChesskitParseFenBoard(beforeFen, beforeBoard, beforeTurn, beforeEnPassant) &&
                 ChesskitParseFenBoard(afterFen, afterBoard, afterTurn, afterEnPassant))
             {
-                const int baseline = ChesskitMaterialForMover(beforeBoard, mover);
-                int worst = ChesskitMaterialForMover(afterBoard, mover);
-                Board lineBoard = afterBoard;
-                Square lineEnPassant = afterEnPassant;
-                for (const std::string& move : lineMoves)
+                materialAvailable = true;
+                baselineMaterial = ChesskitMaterialForMover(beforeBoard, mover);
+
+                Board playedBoard = afterBoard;
+                Square playedEnPassant = afterEnPassant;
+                for (const std::string& move : playedLineMoves)
                 {
-                    ChesskitApplyUciMoveToBoard(lineBoard, move, lineEnPassant);
-                    worst = std::min(worst, ChesskitMaterialForMover(lineBoard, mover));
+                    if (!ApplyChessExplanationMove(playedBoard, move, playedEnPassant))
+                        break;
                 }
-                materialLossUnits = std::max(0, baseline - worst);
+                playedFinalMaterial = ChesskitMaterialForMover(playedBoard, mover);
+
+                Board bestBoard = beforeBoard;
+                Square bestEnPassant = beforeEnPassant;
+                for (const std::string& move : bestLineMoves)
+                {
+                    if (!ApplyChessExplanationMove(bestBoard, move, bestEnPassant))
+                        break;
+                }
+                bestFinalMaterial = ChesskitMaterialForMover(bestBoard, mover);
             }
         }
         else if (IsCheckersVariant(variant))
@@ -25439,23 +25525,37 @@ private:
             if (ParseCheckersPdnFen(beforeFen, beforeBoard, beforeTurn) &&
                 ParseCheckersPdnFen(afterFen, afterBoard, afterTurn))
             {
-                const int baseline = BoardMaterialAdvantageForSide(beforeBoard, mover, variant);
-                int worst = BoardMaterialAdvantageForSide(afterBoard, mover, variant);
-                Board lineBoard = afterBoard;
-                for (const std::string& move : lineMoves)
+                materialAvailable = true;
+                baselineMaterial = BoardMaterialAdvantageForSide(beforeBoard, mover, variant);
+
+                Board playedBoard = afterBoard;
+                for (const std::string& move : playedLineMoves)
                 {
-                    if (!ApplyCheckersExplanationMove(lineBoard, move))
+                    if (!ApplyCheckersExplanationMove(playedBoard, move))
                         break;
-                    worst = std::min(worst, BoardMaterialAdvantageForSide(lineBoard, mover, variant));
                 }
-                materialLossUnits = std::max(0, baseline - worst);
+                playedFinalMaterial = BoardMaterialAdvantageForSide(playedBoard, mover, variant);
+
+                Board bestBoard = beforeBoard;
+                for (const std::string& move : bestLineMoves)
+                {
+                    if (!ApplyCheckersExplanationMove(bestBoard, move))
+                        break;
+                }
+                bestFinalMaterial = BoardMaterialAdvantageForSide(bestBoard, mover, variant);
             }
         }
+
+        int materialLossUnits = materialAvailable
+            ? std::max(0, baselineMaterial - playedFinalMaterial)
+            : 0;
 
         if (materialLossUnits <= 0 && materialBefore > materialAfter)
         {
             const int rawLoss = materialBefore - materialAfter;
-            materialLossUnits = std::max(1, static_cast<int>(std::llround(rawLoss / 100.0)));
+            materialLossUnits = IsCheckersVariant(variant)
+                ? std::max(1, rawLoss / 100)
+                : std::max(1, static_cast<int>(std::llround(rawLoss / 100.0)));
         }
 
         if (materialLossUnits > 0)
@@ -25464,25 +25564,22 @@ private:
             return;
         }
 
-        if (quality.lossCp > 0)
+        if (materialAvailable)
         {
-            std::wostringstream reason;
-            reason << L"-" << std::fixed << std::setprecision(2)
-                << (static_cast<double>(quality.lossCp) / 100.0) << L" evaluation";
-            outWhy = reason.str();
-            return;
+            const int bestGain = std::max(0, bestFinalMaterial - baselineMaterial);
+            const int playedGain = std::max(0, playedFinalMaterial - baselineMaterial);
+            const int missedGain = std::max(0, bestGain - playedGain);
+            if (missedGain > 0)
+            {
+                outWhy = L"missed +" + std::to_wstring(missedGain) + L" material";
+                outLinePv = JoinMoveTokensAscii(bestLineMoves);
+                return;
+            }
         }
 
-        if (quality.winPercentageLoss > 0.0)
-        {
-            std::wostringstream reason;
-            reason << L"-" << std::fixed << std::setprecision(1)
-                << quality.winPercentageLoss << L"% win chance";
-            outWhy = reason.str();
-            return;
-        }
-
-        outWhy = L"loses the position";
+        // No forced mate or durable material swing: the blunder is positional.
+        // Keep the punishment PV so the panel/export still shows how the position worsens.
+        outWhy = L"positional";
     }
 
     static bool ChesskitQualityTooWeakForBrilliant(const MoveQualityResult& quality)
@@ -27918,7 +28015,7 @@ private:
                 reply->qualityKind = quality.kind;
                 reply->brilliantWhyText = brilliantWhyText;
                 BuildBlunderExplanation(variantAtStart, beforeFen, afterFen, playedUci, mover,
-                    after, materialBefore, materialAfter, quality,
+                    before, after, materialBefore, materialAfter, quality,
                     reply->blunderWhyText, reply->blunderLinePv);
                 reply->engineTopMove = quality.engineTopMove;
                 reply->qualityLossCp = quality.lossCp;
@@ -29338,7 +29435,7 @@ private:
                     reply->qualityKind = quality.kind;
                     reply->brilliantWhyText = brilliantWhyText;
                     BuildBlunderExplanation(recordVariant, record.beforeFen, record.afterFen, record.uci, record.mover,
-                        playedResult, record.materialBefore, record.materialAfter, quality,
+                        before, playedResult, record.materialBefore, record.materialAfter, quality,
                         reply->blunderWhyText, reply->blunderLinePv);
                     reply->engineTopMove = quality.engineTopMove;
                     reply->qualityLossCp = quality.lossCp;
@@ -32417,7 +32514,7 @@ private:
 
         if (blunder)
         {
-            reason = ExportTrimWide(StripLeadingSeparatorForUi(frame.blunderWhyText));
+            reason = ExportTrimWide(TrimBlunderWhyTextForUi(frame.blunderWhyText));
             lineText = ExportJoinUciMoves(SplitUciPvMoves(frame.blunderLinePv));
         }
         else
@@ -32476,7 +32573,7 @@ private:
 
         reason = ExportTrimWide(reason);
         if (reason.empty())
-            reason = blunder ? L"loses the position" : L"Best continuation";
+            reason = blunder ? L"positional" : L"Best continuation";
 
         std::wstring text = L"Why? " + reason;
         if (!lineText.empty())
@@ -37790,6 +37887,26 @@ private:
 
                 if (playedSearchLine)
                 {
+                    StockfishAnalysisResult beforeAnalysis{};
+                    if (!reply->lines.empty() && !reply->lines.front().pv.empty())
+                    {
+                        const StockfishSearchLine& bestSearchLine = reply->lines.front();
+                        beforeAnalysis.ok = true;
+                        beforeAnalysis.bestMove = FirstMoveFromPv(bestSearchLine.pv);
+                        beforeAnalysis.reachedDepth = bestSearchLine.reachedDepth;
+                        beforeAnalysis.whiteScoreCp = bestSearchLine.whiteScoreCp;
+                        beforeAnalysis.hasMate = bestSearchLine.hasMate;
+                        beforeAnalysis.whiteMate = bestSearchLine.whiteMate;
+                        StockfishAnalysisLine bestConverted{};
+                        bestConverted.multipv = bestSearchLine.multipv;
+                        bestConverted.reachedDepth = bestSearchLine.reachedDepth;
+                        bestConverted.whiteScoreCp = bestSearchLine.whiteScoreCp;
+                        bestConverted.hasMate = bestSearchLine.hasMate;
+                        bestConverted.whiteMate = bestSearchLine.whiteMate;
+                        bestConverted.pv = bestSearchLine.pv;
+                        beforeAnalysis.lines.push_back(bestConverted);
+                    }
+
                     StockfishAnalysisResult playedAnalysis{};
                     playedAnalysis.ok = true;
                     playedAnalysis.bestMove = FirstMoveFromPv(playedSearchLine->pv);
@@ -37806,16 +37923,13 @@ private:
                     converted.pv = playedSearchLine->pv;
                     playedAnalysis.lines.push_back(converted);
                     BuildBlunderExplanation(record.boardVariant, record.beforeFen, record.afterFen,
-                        record.uci, record.mover, playedAnalysis,
+                        record.uci, record.mover, beforeAnalysis, playedAnalysis,
                         record.materialBefore, record.materialAfter, quality,
                         record.blunderWhyText, record.blunderLinePv);
                 }
                 else
                 {
-                    std::wostringstream why;
-                    why << L"-" << std::fixed << std::setprecision(2)
-                        << (static_cast<double>(lossCp) / 100.0) << L" evaluation";
-                    record.blunderWhyText = why.str();
+                    record.blunderWhyText = L"positional";
                 }
             }
         }
