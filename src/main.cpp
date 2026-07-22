@@ -183,10 +183,20 @@
 // - runs optional puzzle evaluation in a dedicated Puzzle engine process that cannot modify play/analysis engine state
 // - falls back to a legal client-generated tactical line when no compatible engine is available or the search fails
 // - guarantees a playable puzzle position instead of rejecting random boards for score/gap thresholds
+// v102 play-search MultiPV isolation:
+// - hard-locks every gameplay best-move search to MultiPV=1
+// - removes Human Move, Randomize Lines, Remote Play, and ordinary play-mode paths that raised play-engine MultiPV
+// - keeps configurable MultiPV exclusively in the dedicated analysis-position/search APIs
+// - makes the GetBestMove API incapable of accepting a play MultiPV value above 1
+// v103 selective MultiPV restoration:
+// - keeps ordinary Play Engine and Engine 1v1 searches at MultiPV=1
+// - restores configured line counts for Analysis mode, Randomize Lines, Human Move/Human Time, and Remote Play evaluation
+// - requests the largest intentional line count when more than one line-consuming feature is active
+// - resets play-engine MultiPV to 1 after every intentional multi-line search
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v101_IsolatedWildPuzzles_20260722";
+static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v103_SelectiveMultiPV_20260722";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -1674,6 +1684,10 @@ public:
         std::lock_guard<std::mutex> lock(ioMutex_);
         StockfishSearchResult result;
         result.maximumStrength = maximumStrength;
+
+        // Ordinary gameplay callers pass 1. Values above 1 are reserved for
+        // explicit line-consuming features: Randomize Lines, Human Move/Time,
+        // and Remote Play evaluation. Dedicated analysis uses AnalyzePosition.
         multiPv = ClampInt(multiPv, 1, 256);
         result.lines.resize(static_cast<size_t>(multiPv));
         for (int i = 0; i < multiPv; ++i)
@@ -2137,7 +2151,7 @@ private:
         const bool ready = WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs);
         if (ready)
         {
-            // Keep stale MultiPV settings from leaking into later normal searches.
+            // Reassert the play-search invariant after recovery.
             SendLineUnlocked("setoption name MultiPV value 1");
             SendLineUnlocked("isready");
             return WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs);
@@ -22860,7 +22874,10 @@ private:
     {
         result.humanTargetElo = ClampInt(humanElo, 600, 3600);
         const HumanEloSpec spec = HumanSpecForElo(result.humanTargetElo);
-        result.humanMultiPv = spec.multiPv;
+        // Report the number of lines actually available. Play searches never ask
+        // the engine for more than one PV, even when the Elo profile historically
+        // allowed a wider human-choice candidate set.
+        result.humanMultiPv = std::max(1, std::min(spec.multiPv, static_cast<int>(result.lines.size())));
         result.engineRawBestMove = result.bestMove;
 
         Board parsed{};
@@ -22956,7 +22973,7 @@ private:
         {
             std::vector<HumanCandidate> usable;
             usable.reserve(candidates.size());
-            const int maxLines = std::max(1, spec.multiPv);
+            const int maxLines = result.humanMultiPv;
             for (const HumanCandidate& c : candidates)
             {
                 if (static_cast<int>(usable.size()) >= maxLines)
@@ -23246,12 +23263,13 @@ private:
             settings.humanBlackTimeMs = settings.blackTimeMs;
 
             if (!randomizeMoveMode)
-                multiPv = HumanMultiPvForElo(settings.humanElo);
+                multiPv = std::max(multiPv, HumanMultiPvForElo(settings.humanElo));
             settings.depth = HumanDepthForElo(settings.humanElo, settings.humanDepthOffset);
             settings.clockEnabled = false; // Human mode uses Elo-driven fixed depth for stable human-style input.
         }
         if (randomizeMoveMode)
-            multiPv = ClampInt(settings.randomizeLineCount, 1, 256);
+            multiPv = std::max(multiPv, ClampInt(settings.randomizeLineCount, 1, 256));
+        multiPv = ClampInt(multiPv, 1, 256);
 
         const int timeoutMs = settings.timeoutMs <= 0 ? 0 : std::max(1000, settings.timeoutMs);
         const bool allowRetry = settings.maximumStrength && settings.retryLowerDepth && !settings.clockEnabled;
@@ -36373,12 +36391,23 @@ private:
         InvalidateRect(hwnd_, nullptr, FALSE);
 
         int moveMultiPv = 1;
+        std::string multiPvReason = "normal play";
         if (appMode_ == AppMode::RemotePlay && RemoteShouldEvaluate())
-            moveMultiPv = AnalysisLineCount();
+        {
+            moveMultiPv = std::max(moveMultiPv, AnalysisLineCount());
+            multiPvReason = "remote evaluation";
+        }
         if (settings.randomizeLines && settings.randomizeLineCount > 1)
+        {
             moveMultiPv = std::max(moveMultiPv, ClampInt(settings.randomizeLineCount, 1, 256));
+            multiPvReason = "randomize lines";
+        }
         else if (slot == 1 && (settings.humanMove || settings.humanTime))
-            moveMultiPv = HumanMultiPvForElo(settings.humanElo);
+        {
+            moveMultiPv = std::max(moveMultiPv, HumanMultiPvForElo(settings.humanElo));
+            multiPvReason = settings.humanMove ? "human move" : "human time";
+        }
+        moveMultiPv = ClampInt(moveMultiPv, 1, 256);
 
         AddDebugLogLine("!! play search start token=" + std::to_string(token) +
             " slot=" + std::to_string(slot) +
@@ -36387,6 +36416,8 @@ private:
             " threads=" + std::to_string(settings.threads) +
             " forceJump=" + (settings.forceJump ? std::string("true") : std::string("false")) +
             " majority=" + (settings.majority ? std::string("true") : std::string("false")) +
+            " multipv=" + std::to_string(moveMultiPv) +
+            " multipvReason=" + multiPvReason +
             " position=" + fen);
 
         playEngineJobCount_.fetch_add(1, std::memory_order_acq_rel);
