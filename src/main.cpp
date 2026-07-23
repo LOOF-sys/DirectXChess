@@ -43,6 +43,7 @@
 #include <limits>
 #include <unordered_map>
 #include <memory>
+#include <optional>
 #include <iterator>
 #include <ctime>
 #include <utility>
@@ -214,10 +215,18 @@
 // - distinguishes actual material loss, positional blunders, missed forced mates, and missed material wins
 // - uses the pre-move best PV for missed-opportunity explanations and the post-move PV for punishment explanations
 // - replaces generic evaluation-loss wording with the audience-facing `positional` label
+// v109 namespaced engine/profile directives:
+// - prefixes profile names with `namespace-name-` and supports inherited namespace entries
+// - `namespace name:` resets every profile in that namespace to engine UCI defaults first
+// - a bare `default` inside one profile resets only that profile before its overrides
+// - global primary/secondary engine selectors accept executable names with or without .exe
+// - global Threads plus namespace/profile depth entries update the existing client controls
+// - namespace descriptions are rendered in the evaluation-graph header and are never sent to UCI
 
 using Microsoft::WRL::ComPtr;
 
-static constexpr const char* kRemotePlayBuild = "ChesskitUiMp4Export_v107_BlunderReasonCategories_20260722";
+static constexpr const char* kRemotePlayBuild =
+"ChesskitUiMp4Export_v109_NamespaceEngineProfiles_20260723";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -836,6 +845,21 @@ struct OptionProfile
 {
     std::string name;
     std::vector<OptionProfileEntry> entries;
+    // When true, selecting this profile first restores every advertised UCI
+    // option to the selected engine's own default value, then applies entries.
+    bool resetToEngineDefaults = false;
+    // Namespace metadata is client-owned. It is never forwarded as a UCI option.
+    std::string namespaceName;
+    std::string description;
+};
+
+struct OptionProfileFileSettings
+{
+    int primaryDepth = 0;
+    int secondaryDepth = 0;
+    int threads = 0;
+    std::string primaryEngineName;
+    std::string secondaryEngineName;
 };
 
 struct EngineCandidate
@@ -847,6 +871,9 @@ struct EngineCandidate
     int eloMax = 0;
     std::string eloOptionName = "UCI_Elo";
     bool hasForceJumpOption = false;
+    // allUciOptions includes first-class client controls such as Threads and
+    // MultiPV. customOptions is the filtered subset shown in the custom editor.
+    std::vector<CustomUciOption> allUciOptions;
     std::vector<CustomUciOption> customOptions;
     bool startupReady = true;
 };
@@ -1050,7 +1077,7 @@ static bool ReadPipeAvailable(HANDLE pipe, std::string& out)
     return true;
 }
 
-static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& displayName, bool& hasEloRange, int& eloMin, int& eloMax, std::string& eloOptionName, bool& hasForceJumpOption, std::vector<CustomUciOption>& customOptions, DWORD timeoutMs = kUciEngineLoadTimeoutMs)
+static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& displayName, bool& hasEloRange, int& eloMin, int& eloMax, std::string& eloOptionName, bool& hasForceJumpOption, std::vector<CustomUciOption>& allUciOptions, std::vector<CustomUciOption>& customOptions, DWORD timeoutMs = kUciEngineLoadTimeoutMs)
 {
     displayName.clear();
     hasEloRange = false;
@@ -1058,6 +1085,7 @@ static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& display
     eloMax = 0;
     eloOptionName = "UCI_Elo";
     hasForceJumpOption = false;
+    allUciOptions.clear();
     customOptions.clear();
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
@@ -1174,6 +1202,23 @@ static bool TryProbeUciEngine(const std::wstring& exePath, std::wstring& display
                 std::string parsedOptionDefault;
                 const bool parsedOption = TryParseUciOptionLineParts(
                     line, parsedOptionName, parsedOptionType, parsedOptionDefault);
+                if (parsedOption)
+                {
+                    bool duplicate = false;
+                    for (const CustomUciOption& existing : allUciOptions)
+                    {
+                        if (_stricmp(existing.name.c_str(), parsedOptionName.c_str()) == 0)
+                        {
+                            duplicate = true;
+                            break;
+                        }
+                    }
+                    if (!duplicate)
+                    {
+                        allUciOptions.push_back(CustomUciOption{
+                            parsedOptionName, parsedOptionType, parsedOptionDefault });
+                    }
+                }
                 if (parsedOption && _stricmp(parsedOptionName.c_str(), "ForceJump") == 0)
                 {
                     // ForceJump is both a detected protocol capability and a visible
@@ -1320,9 +1365,15 @@ static void AddDetectedUciExeMatches(const std::wstring& directory, const std::w
         int eloMax = 0;
         std::string eloOptionName = "UCI_Elo";
         bool hasForceJumpOption = false;
+        std::vector<CustomUciOption> allUciOptions;
         std::vector<CustomUciOption> customOptions;
-        if (TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions))
-            out.push_back(EngineCandidate{ path, displayName, hasEloRange, eloMin, eloMax, eloOptionName, hasForceJumpOption, customOptions });
+        if (TryProbeUciEngine(path, displayName, hasEloRange, eloMin, eloMax,
+            eloOptionName, hasForceJumpOption, allUciOptions, customOptions))
+        {
+            out.push_back(EngineCandidate{ path, displayName, hasEloRange, eloMin,
+                eloMax, eloOptionName, hasForceJumpOption, allUciOptions,
+                customOptions });
+        }
     } while (FindNextFileW(find, &data));
 
     FindClose(find);
@@ -7867,6 +7918,24 @@ private:
         return true;
     }
 
+    bool SetOptionProfileEditText(HWND edit, const std::string& value)
+    {
+        if (!edit)
+            return false;
+
+        const std::wstring desired = Utf8ToWide(value);
+        const int length = std::max(0, GetWindowTextLengthW(edit));
+        std::vector<wchar_t> buffer(static_cast<size_t>(length) + 1U, L'\0');
+        if (length > 0)
+            GetWindowTextW(edit, buffer.data(), length + 1);
+        const std::wstring current(buffer.data());
+        if (current == desired)
+            return false;
+
+        SetWindowTextW(edit, desired.c_str());
+        return true;
+    }
+
     bool SetOptionProfileCheckValue(HWND check, bool checked)
     {
         if (!check)
@@ -7918,6 +7987,99 @@ private:
         return true;
     }
 
+
+    static std::string ParseOptionProfileTextValue(std::string value)
+    {
+        value = TrimAscii(value);
+        if (value.size() < 2)
+            return value;
+
+        const char quote = value.front();
+        if ((quote != '"' && quote != '\'') || value.back() != quote)
+            return value;
+
+        std::string unquoted;
+        unquoted.reserve(value.size() - 2);
+        for (size_t i = 1; i + 1 < value.size(); ++i)
+        {
+            char ch = value[i];
+            if (ch == '\\' && i + 2 < value.size())
+            {
+                const char next = value[++i];
+                if (next == 'n') unquoted.push_back('\n');
+                else if (next == 't') unquoted.push_back('\t');
+                else if (next == '\\' || next == '"' || next == '\'')
+                    unquoted.push_back(next);
+                else
+                {
+                    unquoted.push_back('\\');
+                    unquoted.push_back(next);
+                }
+            }
+            else
+            {
+                unquoted.push_back(ch);
+            }
+        }
+        return unquoted;
+    }
+
+    static bool TryParseOptionProfileEngineDirective(
+        const std::string& line, int& slot, std::string& engineName)
+    {
+        std::istringstream input(line);
+        std::string side;
+        if (!(input >> side))
+            return false;
+
+        side = LowerAsciiText(side);
+        if (side != "primary" && side != "secondary")
+            return false;
+
+        std::string rest;
+        std::getline(input, rest);
+        rest = TrimAscii(rest);
+        if (rest.empty())
+            return false;
+
+        // "primary depth N" and "secondary depth N" are handled by the
+        // dedicated global depth parser before this function is called.
+        const std::string lowerRest = LowerAsciiText(rest);
+        if (lowerRest.rfind("depth ", 0) == 0)
+            return false;
+        if (lowerRest.rfind("engine ", 0) == 0)
+            rest = TrimAscii(rest.substr(7));
+
+        engineName = ParseOptionProfileTextValue(rest);
+        if (engineName.empty())
+            return false;
+
+        slot = side == "secondary" ? 2 : 1;
+        return true;
+    }
+
+    static bool TryParseOptionProfileGlobalThreadsDirective(
+        const std::string& line, int& threads)
+    {
+        std::istringstream input(line);
+        std::string keyword;
+        std::string valueText;
+        std::string trailing;
+        if (!(input >> keyword >> valueText) || (input >> trailing) ||
+            LowerAsciiText(keyword) != "threads")
+        {
+            return false;
+        }
+
+        char* end = nullptr;
+        const long parsed = std::strtol(valueText.c_str(), &end, 10);
+        if (end == valueText.c_str() || *end != '\0' || parsed < 1 || parsed > 512)
+            return false;
+
+        threads = static_cast<int>(parsed);
+        return true;
+    }
+
     static std::string NormalizeOptionProfileValue(
         const CustomUciOption& option,
         const std::string& rawValue,
@@ -7947,18 +8109,34 @@ private:
     bool ParseOptionProfilesText(
         const std::string& fileText,
         std::vector<OptionProfile>& profiles,
-        int& primaryDepth,
-        int& secondaryDepth,
+        OptionProfileFileSettings& fileSettings,
         int& ignoredLines,
         std::wstring& errorText) const
     {
         profiles.clear();
-        primaryDepth = 0;
-        secondaryDepth = 0;
+        fileSettings = OptionProfileFileSettings{};
         ignoredLines = 0;
         errorText.clear();
 
         OptionProfile* current = nullptr;
+        std::string currentNamespace;
+        std::string currentNamespaceDescription;
+        std::vector<OptionProfileEntry> namespaceEntries;
+        bool namespaceResetsDefaults = false;
+
+        auto storeEntry = [](std::vector<OptionProfileEntry>& entries,
+            const std::string& name, const std::string& value) {
+                for (OptionProfileEntry& entry : entries)
+                {
+                    if (OptionProfileNameEquals(entry.name, name))
+                    {
+                        entry.value = value;
+                        return;
+                    }
+                }
+                entries.push_back(OptionProfileEntry{ name, value });
+            };
+
         std::istringstream input(fileText);
         std::string line;
         int lineNumber = 0;
@@ -7985,21 +8163,84 @@ private:
             if (TryParseOptionProfileDepthDirective(line, depthSlot, parsedDepth))
             {
                 if (depthSlot == 2)
-                    secondaryDepth = parsedDepth;
+                    fileSettings.secondaryDepth = parsedDepth;
                 else
-                    primaryDepth = parsedDepth;
+                    fileSettings.primaryDepth = parsedDepth;
                 continue;
+            }
+
+            // Engine selectors and the file-level Threads directive are global
+            // only. Inside a namespace/profile, Threads remains an inherited or
+            // per-profile client setting and ordinary option names remain untouched.
+            if (current == nullptr && currentNamespace.empty())
+            {
+                int engineSlot = 0;
+                std::string configuredEngine;
+                if (TryParseOptionProfileEngineDirective(
+                    line, engineSlot, configuredEngine))
+                {
+                    if (engineSlot == 2)
+                        fileSettings.secondaryEngineName = configuredEngine;
+                    else
+                        fileSettings.primaryEngineName = configuredEngine;
+                    continue;
+                }
+
+                int configuredThreads = 0;
+                if (TryParseOptionProfileGlobalThreadsDirective(
+                    line, configuredThreads))
+                {
+                    fileSettings.threads = configuredThreads;
+                    continue;
+                }
+            }
+
+            // A namespace prefixes following profile names. Entries written after
+            // the namespace and before the first profile are inherited by every
+            // later profile in that namespace. A trailing ':' also makes every
+            // profile reset all advertised UCI options to engine defaults first:
+            //   namespace optimized:
+            //   Hash 512
+            //   mini:
+            // becomes optimized-mini with Hash inherited and defaults reset.
+            {
+                std::istringstream namespaceInput(line);
+                std::string keyword;
+                namespaceInput >> keyword;
+                if (LowerAsciiText(keyword) == "namespace")
+                {
+                    std::string namespaceName;
+                    std::getline(namespaceInput, namespaceName);
+                    namespaceName = TrimAscii(namespaceName);
+                    namespaceResetsDefaults = !namespaceName.empty() &&
+                        namespaceName.back() == ':';
+                    if (namespaceResetsDefaults)
+                    {
+                        namespaceName.pop_back();
+                        namespaceName = TrimAscii(namespaceName);
+                    }
+                    currentNamespace = namespaceName;
+                    currentNamespaceDescription.clear();
+                    namespaceEntries.clear();
+                    current = nullptr;
+                    continue;
+                }
             }
 
             if (line.back() == ':')
             {
-                const std::string profileName = TrimAscii(line.substr(0, line.size() - 1));
-                if (profileName.empty())
+                const std::string localProfileName =
+                    TrimAscii(line.substr(0, line.size() - 1));
+                if (localProfileName.empty())
                 {
                     ++ignoredLines;
                     current = nullptr;
                     continue;
                 }
+
+                const std::string profileName = currentNamespace.empty()
+                    ? localProfileName
+                    : currentNamespace + "-" + localProfileName;
 
                 current = nullptr;
                 for (OptionProfile& profile : profiles)
@@ -8018,20 +8259,35 @@ private:
                         errorText = L"Options file contains more than 128 profile blocks.";
                         return false;
                     }
-                    profiles.push_back(OptionProfile{ profileName, {} });
+                    profiles.push_back(OptionProfile{ profileName, {},
+                        namespaceResetsDefaults, currentNamespace,
+                        currentNamespaceDescription });
                     current = &profiles.back();
                 }
+                else
+                {
+                    if (namespaceResetsDefaults)
+                        current->resetToEngineDefaults = true;
+                    current->namespaceName = currentNamespace;
+                    current->description = currentNamespaceDescription;
+                }
+
+                for (const OptionProfileEntry& entry : namespaceEntries)
+                    storeEntry(current->entries, entry.name, entry.value);
                 continue;
             }
 
-            // Older versions of this file format used a bare "default" line.
-            // It has no behavior now and is deliberately ignored wherever it appears.
+            // Inside a profile, "default" means reset every engine-advertised
+            // option to its UCI default before applying the profile's entries. At
+            // namespace scope it enables the same behavior for later profiles.
             if (LowerAsciiText(line) == "default")
-                continue;
-
-            if (!current)
             {
-                ++ignoredLines;
+                if (current)
+                    current->resetToEngineDefaults = true;
+                else if (!currentNamespace.empty())
+                    namespaceResetsDefaults = true;
+                else
+                    ++ignoredLines;
                 continue;
             }
 
@@ -8061,26 +8317,44 @@ private:
                 continue;
             }
 
-            bool replaced = false;
-            for (OptionProfileEntry& entry : current->entries)
+            if (CanonicalOptionProfileKey(optionName) == "description")
             {
-                if (OptionProfileNameEquals(entry.name, optionName))
+                const std::string description =
+                    ParseOptionProfileTextValue(optionValue);
+                if (current)
                 {
-                    entry.value = optionValue;
-                    replaced = true;
-                    break;
+                    current->description = description;
                 }
+                else if (!currentNamespace.empty())
+                {
+                    currentNamespaceDescription = description;
+                }
+                else
+                {
+                    ++ignoredLines;
+                }
+                continue;
             }
 
-            if (!replaced)
+            std::vector<OptionProfileEntry>* targetEntries = nullptr;
+            if (current)
+                targetEntries = &current->entries;
+            else if (!currentNamespace.empty())
+                targetEntries = &namespaceEntries;
+            else
             {
-                if (current->entries.size() >= 256)
-                {
-                    errorText = L"An options profile contains more than 256 entries.";
-                    return false;
-                }
-                current->entries.push_back(OptionProfileEntry{ optionName, optionValue });
+                ++ignoredLines;
+                continue;
             }
+
+            if (targetEntries->size() >= 256)
+            {
+                errorText = current
+                    ? L"An options profile contains more than 256 entries."
+                    : L"A namespace contains more than 256 inherited entries.";
+                return false;
+            }
+            storeEntry(*targetEntries, optionName, optionValue);
         }
 
         if (profiles.empty())
@@ -8090,6 +8364,207 @@ private:
         }
 
         return true;
+    }
+
+    int FindConfiguredEngineIndex(const std::string& configuredName) const
+    {
+        const std::wstring requested = Utf8ToWide(
+            ParseOptionProfileTextValue(configuredName));
+        if (requested.empty())
+            return -1;
+
+        const std::wstring requestedFile = BaseFileName(requested);
+        const std::wstring requestedStem = StripExeExtension(requestedFile);
+        for (int i = 0; i < static_cast<int>(detectedEngines_.size()); ++i)
+        {
+            const EngineCandidate& candidate =
+                detectedEngines_[static_cast<size_t>(i)];
+            const std::wstring candidateFile = BaseFileName(candidate.path);
+            const std::wstring candidateStem = StripExeExtension(candidateFile);
+            if (SamePathNoCase(candidate.path, requested) ||
+                _wcsicmp(candidateFile.c_str(), requestedFile.c_str()) == 0 ||
+                _wcsicmp(candidateStem.c_str(), requestedStem.c_str()) == 0 ||
+                _wcsicmp(candidate.displayName.c_str(), requested.c_str()) == 0)
+            {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    std::vector<std::wstring> ConfiguredEnginePathCandidates(
+        const std::string& configuredName) const
+    {
+        std::vector<std::wstring> paths;
+        std::wstring requested = Utf8ToWide(
+            ParseOptionProfileTextValue(configuredName));
+        if (requested.empty())
+            return paths;
+
+        auto addUnique = [&](const std::wstring& path) {
+            if (path.empty())
+                return;
+            for (const std::wstring& existing : paths)
+            {
+                if (SamePathNoCase(existing, path))
+                    return;
+            }
+            paths.push_back(path);
+            };
+
+        const bool containsDirectory =
+            requested.find_first_of(L"\\/") != std::wstring::npos;
+        std::wstring lowerRequested = requested;
+        std::transform(lowerRequested.begin(), lowerRequested.end(),
+            lowerRequested.begin(), [](wchar_t ch) {
+                return static_cast<wchar_t>(std::towlower(ch));
+            });
+        const bool hasExe = lowerRequested.size() >= 4 &&
+            lowerRequested.substr(lowerRequested.size() - 4) == L".exe";
+        const std::wstring withExtension = hasExe
+            ? requested : requested + L".exe";
+
+        if (containsDirectory)
+        {
+            addUnique(requested);
+            addUnique(withExtension);
+            return paths;
+        }
+
+        wchar_t modulePath[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        const std::wstring moduleDirectory = DirectoryOf(modulePath);
+        addUnique(moduleDirectory + L"\\" + requested);
+        addUnique(moduleDirectory + L"\\" + withExtension);
+
+        wchar_t currentDirectory[MAX_PATH]{};
+        if (GetCurrentDirectoryW(MAX_PATH, currentDirectory))
+        {
+            addUnique(std::wstring(currentDirectory) + L"\\" + requested);
+            addUnique(std::wstring(currentDirectory) + L"\\" + withExtension);
+        }
+        return paths;
+    }
+
+    bool EnsureConfiguredEngineAvailable(
+        const std::string& configuredName,
+        int& engineIndex,
+        bool& addedCandidate,
+        std::wstring& warning)
+    {
+        warning.clear();
+        addedCandidate = false;
+        engineIndex = FindConfiguredEngineIndex(configuredName);
+        if (engineIndex >= 0)
+            return true;
+
+        std::wstring foundPath;
+        for (const std::wstring& candidatePath :
+            ConfiguredEnginePathCandidates(configuredName))
+        {
+            if (FileExists(candidatePath))
+            {
+                foundPath = candidatePath;
+                break;
+            }
+        }
+
+        if (foundPath.empty())
+        {
+            warning = L"configured engine '" + Utf8ToWide(configuredName) +
+                L"' was not found beside the application or in the current folder; directive ignored";
+            return false;
+        }
+
+        std::wstring displayName;
+        bool hasEloRange = false;
+        int eloMin = 0;
+        int eloMax = 0;
+        std::string eloOptionName = "UCI_Elo";
+        bool hasForceJumpOption = false;
+        std::vector<CustomUciOption> allUciOptions;
+        std::vector<CustomUciOption> customOptions;
+        if (!TryProbeUciEngine(foundPath, displayName, hasEloRange, eloMin,
+            eloMax, eloOptionName, hasForceJumpOption, allUciOptions,
+            customOptions))
+        {
+            warning = L"configured engine file '" + foundPath +
+                L"' did not complete the normal UCI/readyok load protocol; selection unchanged";
+            return false;
+        }
+
+        const bool hadCandidates = !detectedEngines_.empty();
+        EngineCandidate candidate{ foundPath, displayName, hasEloRange,
+            eloMin, eloMax, eloOptionName, hasForceJumpOption,
+            allUciOptions, customOptions, true };
+        detectedEngines_.push_back(std::move(candidate));
+        engineIndex = static_cast<int>(detectedEngines_.size()) - 1;
+        addedCandidate = true;
+
+        if (!hadCandidates)
+        {
+            // Replace any temporary (none)/(loading) row so combo indices remain
+            // aligned with detectedEngines_.
+            PopulateEngineCombosSelectingPaths(foundPath, foundPath);
+        }
+        else
+        {
+            const std::wstring& label =
+                detectedEngines_[static_cast<size_t>(engineIndex)].displayName;
+            if (primaryEngineCombo_)
+                SendMessageW(primaryEngineCombo_, CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(label.c_str()));
+            if (secondaryEngineCombo_)
+                SendMessageW(secondaryEngineCombo_, CB_ADDSTRING, 0,
+                    reinterpret_cast<LPARAM>(label.c_str()));
+        }
+        return true;
+    }
+
+    bool SelectConfiguredEngineForSlot(
+        int slot,
+        const std::string& configuredName,
+        bool& selectedLoadingEngine,
+        std::wstring& warning)
+    {
+        selectedLoadingEngine = false;
+        if (configuredName.empty())
+            return false;
+
+        int index = -1;
+        bool addedCandidate = false;
+        if (!EnsureConfiguredEngineAvailable(
+            configuredName, index, addedCandidate, warning) || index < 0)
+        {
+            return false;
+        }
+
+        HWND combo = slot == 2 ? secondaryEngineCombo_ : primaryEngineCombo_;
+        if (!combo)
+            return false;
+
+        const int previous = ComboSelectedIndex(combo);
+        SendMessageW(combo, CB_SETCURSEL, index, 0);
+        const EngineCandidate& candidate =
+            detectedEngines_[static_cast<size_t>(index)];
+        if (!candidate.startupReady)
+        {
+            selectedLoadingEngine = true;
+            startupLoadingSelectionRequested_ = true;
+            if (slot == 2)
+                startupPendingSecondarySelectionPath_ = candidate.path;
+            else
+                startupPendingPrimarySelectionPath_ = candidate.path;
+        }
+        else if (slot == 2)
+        {
+            startupPendingSecondarySelectionPath_.clear();
+        }
+        else
+        {
+            startupPendingPrimarySelectionPath_.clear();
+        }
+        return previous != index || addedCandidate;
     }
 
     void RefreshOptionProfileCombos(bool preserveSelection)
@@ -8155,15 +8630,13 @@ private:
         }
 
         std::vector<OptionProfile> parsedProfiles;
-        int parsedPrimaryDepth = 0;
-        int parsedSecondaryDepth = 0;
+        OptionProfileFileSettings parsedFileSettings;
         int ignoredLines = 0;
         std::wstring parseError;
         if (!ParseOptionProfilesText(
             fileText,
             parsedProfiles,
-            parsedPrimaryDepth,
-            parsedSecondaryDepth,
+            parsedFileSettings,
             ignoredLines,
             parseError))
         {
@@ -8175,44 +8648,109 @@ private:
 
         optionProfiles_ = std::move(parsedProfiles);
         optionProfilesPath_ = path;
-        optionProfilePrimaryDepth_ = parsedPrimaryDepth;
-        optionProfileSecondaryDepth_ = parsedSecondaryDepth;
+        optionProfilePrimaryDepth_ = parsedFileSettings.primaryDepth;
+        optionProfileSecondaryDepth_ = parsedFileSettings.secondaryDepth;
+
+        std::vector<std::wstring> warnings;
+        bool engineSelectionChanged = false;
+        bool selectedLoadingEngine = false;
+        bool threadsChanged = false;
+        bool depthChanged = false;
 
         const bool previousSuppress = suppressControlChangeRestart_;
         suppressControlChangeRestart_ = true;
-        if (optionProfilePrimaryDepth_ > 0 && depthEdit_)
+
+        auto applyConfiguredEngine = [&](int slot, const std::string& name) {
+            if (name.empty())
+                return;
+            bool loading = false;
+            std::wstring warning;
+            const bool changed = SelectConfiguredEngineForSlot(
+                slot, name, loading, warning);
+            engineSelectionChanged = changed || engineSelectionChanged;
+            selectedLoadingEngine = loading || selectedLoadingEngine;
+            if (!warning.empty())
+            {
+                warnings.push_back(warning);
+                AddDebugLogLine("!! option profile warning: " + WideToUtf8(warning));
+            }
+            };
+
+        applyConfiguredEngine(1, parsedFileSettings.primaryEngineName);
+        applyConfiguredEngine(2, parsedFileSettings.secondaryEngineName);
+
+        if (engineSelectionChanged)
+            ApplyEngineEloRangesToEdits();
+
+        if (parsedFileSettings.threads > 0)
         {
-            const std::wstring value = std::to_wstring(optionProfilePrimaryDepth_);
-            SetWindowTextW(depthEdit_, value.c_str());
+            threadsChanged = SetOptionProfileEditInteger(
+                engineThreadsEdit_, parsedFileSettings.threads);
         }
-        if (optionProfileSecondaryDepth_ > 0 && secondaryDepthEdit_)
+        if (optionProfilePrimaryDepth_ > 0)
         {
-            const std::wstring value = std::to_wstring(optionProfileSecondaryDepth_);
-            SetWindowTextW(secondaryDepthEdit_, value.c_str());
+            depthChanged = SetOptionProfileEditInteger(
+                depthEdit_, optionProfilePrimaryDepth_) || depthChanged;
         }
+        if (optionProfileSecondaryDepth_ > 0)
+        {
+            depthChanged = SetOptionProfileEditInteger(
+                secondaryDepthEdit_, optionProfileSecondaryDepth_) || depthChanged;
+        }
+
         suppressControlChangeRestart_ = previousSuppress;
 
         RefreshOptionProfileCombos(false);
         RefreshEngineAssignedPlayerNames(true);
 
-        if (optionProfilePrimaryDepth_ > 0 || optionProfileSecondaryDepth_ > 0)
+        if ((engineSelectionChanged || threadsChanged) && !selectedLoadingEngine)
+        {
+            std::wstring reason = L"options-file global engine settings loaded";
+            if (threadsChanged)
+                reason += L" (Threads changed)";
+            RequestFullEngineRestartDeferred(
+                reason,
+                true,
+                50,
+                AppModeUsesPlayingEngine(appMode_),
+                AppModeUsesDedicatedAnalysis(appMode_));
+        }
+        else if (depthChanged && !selectedLoadingEngine)
         {
             RequestPlayEngineRestartDeferred(
                 L"options-file search depths loaded",
                 50,
                 AppModeUsesPlayingEngine(appMode_));
-            RequestAnalysisRestartDeferred(L"options-file search depths loaded", false);
+            RequestAnalysisRestartDeferred(
+                L"options-file search depths loaded", false);
         }
 
         engineStatusText_ = L"Loaded ";
         engineStatusText_ += std::to_wstring(optionProfiles_.size());
         engineStatusText_ += L" option profiles";
+        if (!parsedFileSettings.primaryEngineName.empty())
+            engineStatusText_ += L" | Primary request " +
+            Utf8ToWide(parsedFileSettings.primaryEngineName);
+        if (!parsedFileSettings.secondaryEngineName.empty())
+            engineStatusText_ += L" | Secondary request " +
+            Utf8ToWide(parsedFileSettings.secondaryEngineName);
+        if (parsedFileSettings.threads > 0)
+            engineStatusText_ += L" | Threads " +
+            std::to_wstring(parsedFileSettings.threads);
         if (optionProfilePrimaryDepth_ > 0)
-            engineStatusText_ += L" | Primary default depth " + std::to_wstring(optionProfilePrimaryDepth_);
+            engineStatusText_ += L" | Primary default depth " +
+            std::to_wstring(optionProfilePrimaryDepth_);
         if (optionProfileSecondaryDepth_ > 0)
-            engineStatusText_ += L" | Secondary default depth " + std::to_wstring(optionProfileSecondaryDepth_);
+            engineStatusText_ += L" | Secondary default depth " +
+            std::to_wstring(optionProfileSecondaryDepth_);
+        if (selectedLoadingEngine)
+            engineStatusText_ += L" | requested engine still loading";
+        if (!warnings.empty())
+            engineStatusText_ += L" | warnings " +
+            std::to_wstring(warnings.size()) + L" (see log)";
         if (ignoredLines > 0)
-            engineStatusText_ += L" | ignored " + std::to_wstring(ignoredLines) + L" unrecognized lines";
+            engineStatusText_ += L" | ignored " +
+            std::to_wstring(ignoredLines) + L" unrecognized lines";
         engineStatusText_ += L". Choose a profile beside Primary or Secondary.";
 
         UpdateControlEnabledState();
@@ -8298,6 +8836,7 @@ private:
         int skippedButtons = 0;
         int invalidValues = 0;
         int defaultDepthApplied = 0;
+        int engineDefaultsReset = 0;
         bool settingsChanged = false;
         bool threadsChanged = false;
         bool forceJumpChanged = false;
@@ -8331,6 +8870,154 @@ private:
 
         const bool previousSuppress = suppressControlChangeRestart_;
         suppressControlChangeRestart_ = true;
+
+        if (profile.resetToEngineDefaults)
+        {
+            std::optional<int> defaultThreads;
+            std::optional<int> defaultMultiPv;
+            std::optional<int> defaultElo;
+            std::optional<bool> defaultLimitStrength;
+
+            const std::vector<CustomUciOption>& advertised =
+                candidate->allUciOptions.empty()
+                ? candidate->customOptions
+                : candidate->allUciOptions;
+
+            for (const CustomUciOption& option : advertised)
+            {
+                if (CustomOptionIsType(option, "button"))
+                {
+                    ++skippedButtons;
+                    continue;
+                }
+
+                const std::string key = CanonicalOptionProfileKey(option.name);
+                if (key == "threads")
+                {
+                    int value = 0;
+                    if (TryParseOptionProfileInteger(option.defaultValue, 1, 512, value))
+                        defaultThreads = value;
+                    continue;
+                }
+                if (key == "multipv")
+                {
+                    int value = 0;
+                    if (TryParseOptionProfileInteger(option.defaultValue, 1, 256, value))
+                        defaultMultiPv = value;
+                    continue;
+                }
+                if (key == "ucielo" || key == "elo")
+                {
+                    int value = 0;
+                    if (candidate->hasEloRange &&
+                        TryParseOptionProfileInteger(option.defaultValue,
+                            candidate->eloMin, candidate->eloMax, value))
+                    {
+                        defaultElo = value;
+                    }
+                    continue;
+                }
+                if (key == "ucilimitstrength")
+                {
+                    bool value = false;
+                    if (TryParseOptionProfileBoolean(option.defaultValue, value))
+                        defaultLimitStrength = value;
+                    continue;
+                }
+
+                const int index = FindCustomOptionIndexByProfileName(
+                    *candidate, option.name);
+                if (index < 0)
+                    continue;
+
+                // Removing the override, instead of merely writing the same value,
+                // guarantees later process reloads continue following the engine's
+                // advertised default.
+                customOptionOverrides_.erase(CustomOptionOverrideKey(slot, option));
+
+                bool valueValid = true;
+                std::string normalized = NormalizeOptionProfileValue(
+                    option, option.defaultValue, valueValid);
+                if (CustomOptionIsType(option, "check") && option.defaultValue.empty())
+                {
+                    normalized = "false";
+                    valueValid = true;
+                }
+                if (!valueValid)
+                {
+                    ++invalidValues;
+                    continue;
+                }
+
+                if (CustomOptionIsForceJump(option))
+                {
+                    const bool enabled = ParseUciCheckValue(normalized, true);
+                    const bool changed = forceJumpEnabled_ != enabled;
+                    forceJumpEnabled_ = enabled;
+                    if (forceJumpCheck_)
+                    {
+                        SendMessageW(forceJumpCheck_, BM_SETCHECK,
+                            enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                    }
+                    forceJumpChanged = changed || forceJumpChanged;
+                    settingsChanged = changed || settingsChanged;
+                }
+                else if (CustomOptionIsMajority(option))
+                {
+                    const bool enabled = ParseUciCheckValue(normalized, false);
+                    const bool changed = majorityEnabled_ != enabled;
+                    majorityEnabled_ = enabled;
+                    if (majorityCheck_)
+                    {
+                        SendMessageW(majorityCheck_, BM_SETCHECK,
+                            enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+                    }
+                    majorityChanged = changed || majorityChanged;
+                    settingsChanged = changed || settingsChanged;
+                }
+                else if (CustomOptionIsType(option, "check"))
+                {
+                    const bool checked = ParseUciCheckValue(normalized, false);
+                    const HWND check = checks[static_cast<size_t>(index)];
+                    settingsChanged = SetOptionProfileCheckValue(
+                        check, checked) || settingsChanged;
+                }
+                else
+                {
+                    const HWND edit = edits[static_cast<size_t>(index)];
+                    settingsChanged = SetOptionProfileEditText(
+                        edit, normalized) || settingsChanged;
+                }
+                ++engineDefaultsReset;
+            }
+
+            if (defaultThreads)
+            {
+                const bool changed = SetOptionProfileEditInteger(
+                    engineThreadsEdit_, *defaultThreads);
+                settingsChanged = changed || settingsChanged;
+                threadsChanged = changed || threadsChanged;
+                ++engineDefaultsReset;
+            }
+            if (defaultMultiPv)
+            {
+                settingsChanged = SetOptionProfileEditInteger(
+                    linesCountEdit_, *defaultMultiPv) || settingsChanged;
+                ++engineDefaultsReset;
+            }
+            if (defaultElo)
+            {
+                settingsChanged = SetOptionProfileEditInteger(
+                    slotEloEdit, *defaultElo) || settingsChanged;
+                ++engineDefaultsReset;
+            }
+            if (defaultLimitStrength)
+            {
+                settingsChanged = SetOptionProfileCheckValue(
+                    slotMaxStrengthCheck, !*defaultLimitStrength) || settingsChanged;
+                ++engineDefaultsReset;
+            }
+        }
 
         if (effectiveDepth > 0)
         {
@@ -8587,6 +9274,7 @@ private:
             << " client=" << clientOwnedMatched
             << " custom=" << customMatched
             << " defaultDepth=" << defaultDepthApplied
+            << " engineDefaults=" << engineDefaultsReset
             << " missing=" << missing
             << " invalid=" << invalidValues
             << " buttons=" << skippedButtons
@@ -8594,7 +9282,8 @@ private:
             << " threadsChanged=" << (threadsChanged ? 1 : 0);
         AddDebugLogLine(debug.str());
 
-        if (applyNow && (matched > 0 || defaultDepthApplied > 0))
+        if (applyNow && (matched > 0 || defaultDepthApplied > 0 ||
+            profile.resetToEngineDefaults))
         {
             const std::wstring reason = L"option profile selected: " + Utf8ToWide(profile.name);
             if (threadsChanged)
@@ -8637,6 +9326,9 @@ private:
             engineStatusText_ = slot == 2 ? L"Secondary profile " : L"Primary profile ";
             engineStatusText_ += Utf8ToWide(profile.name);
             engineStatusText_ += L": applied " + std::to_wstring(matched);
+            if (profile.resetToEngineDefaults)
+                engineStatusText_ += L" | reset engine defaults " +
+                std::to_wstring(engineDefaultsReset);
             if (profileHasDepth && profileDepthValid)
                 engineStatusText_ += L" | depth " + std::to_wstring(effectiveDepth);
             else if (defaultDepthApplied > 0)
@@ -11487,6 +12179,7 @@ private:
                     int eloMax = 0;
                     std::string eloOptionName = "UCI_Elo";
                     bool hasForceJumpOption = false;
+                    std::vector<CustomUciOption> allUciOptions;
                     std::vector<CustomUciOption> customOptions;
 
                     // A startup row stays named "(loading...)" until the engine has
@@ -11501,6 +12194,7 @@ private:
                         eloMax,
                         eloOptionName,
                         hasForceJumpOption,
+                        allUciOptions,
                         customOptions,
                         kUciEngineLoadTimeoutMs);
 
@@ -11514,6 +12208,7 @@ private:
                             eloMax,
                             eloOptionName,
                             hasForceJumpOption,
+                            allUciOptions,
                             customOptions
                         };
                         candidate->startupReady = true;
@@ -13603,8 +14298,61 @@ private:
 
         const std::wstring title = L"Evaluation graph";
         const std::wstring value = DashboardEvaluationText();
+        const std::wstring profileDescription = ActiveOptionProfileDescription();
+
+        float titleRight = card.left + 138.0f;
+        ComPtr<IDWriteTextLayout> titleLayout;
+        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+            title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+            std::max(1.0f, card.right - card.left), 26.0f,
+            titleLayout.GetAddressOf())))
+        {
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(titleLayout->GetMetrics(&metrics)))
+                titleRight = card.left + 12.0f + metrics.widthIncludingTrailingWhitespace;
+        }
+
         renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
-            D2D1::RectF(card.left + 12.0f, card.top + 7.0f, card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
+            D2D1::RectF(card.left + 12.0f, card.top + 7.0f,
+                card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
+
+        // The namespace description occupies only the black header strip above
+        // the graph. Its left edge begins 20 px after the measured title and its
+        // right edge stops before the current evaluation value. The font shrinks
+        // to fit long descriptions and uses ellipsis only at the minimum size.
+        const float descriptionLeft = titleRight + 20.0f;
+        const float descriptionRight = card.right - 112.0f;
+        if (!profileDescription.empty() && descriptionRight > descriptionLeft + 24.0f)
+        {
+            const float availableWidth = descriptionRight - descriptionLeft;
+            ComPtr<IDWriteTextFormat> descriptionFormat =
+                CreateFittedDashboardTextFormat(
+                    profileDescription, availableWidth, 26.0f,
+                    11.5f, 7.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+            if (descriptionFormat)
+            {
+                descriptionFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                descriptionFormat->SetParagraphAlignment(
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                descriptionFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+                DWRITE_TRIMMING trimming{};
+                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(
+                    descriptionFormat.Get(), ellipsis.GetAddressOf())))
+                {
+                    descriptionFormat->SetTrimming(&trimming, ellipsis.Get());
+                }
+                renderTarget_->DrawText(
+                    profileDescription.c_str(),
+                    static_cast<UINT32>(profileDescription.size()),
+                    descriptionFormat.Get(),
+                    D2D1::RectF(descriptionLeft, card.top + 4.0f,
+                        descriptionRight, card.top + 31.0f),
+                    mutedBrush);
+            }
+        }
 
         ComPtr<IDWriteTextFormat> valueFormat;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
@@ -29808,15 +30556,39 @@ private:
         }
     }
 
-    std::string SelectedOptionProfileNameForSlot(int slot) const
+    const OptionProfile* SelectedOptionProfileForSlot(int slot) const
     {
         HWND combo = slot == 2 ? secondaryOptionProfileCombo_ : primaryOptionProfileCombo_;
         if (!combo)
-            return {};
+            return nullptr;
         const LRESULT selected = SendMessageW(combo, CB_GETCURSEL, 0, 0);
         if (selected <= 0 || selected > static_cast<LRESULT>(optionProfiles_.size()))
-            return {};
-        return optionProfiles_[static_cast<size_t>(selected - 1)].name;
+            return nullptr;
+        return &optionProfiles_[static_cast<size_t>(selected - 1)];
+    }
+
+    std::string SelectedOptionProfileNameForSlot(int slot) const
+    {
+        const OptionProfile* profile = SelectedOptionProfileForSlot(slot);
+        return profile ? profile->name : std::string{};
+    }
+
+    int ActiveOptionProfileDescriptionSlot() const
+    {
+        if (appMode_ == AppMode::EngineVsEngine)
+            return EngineSlotForSide(currentTurn_);
+        if (AppModeUsesDedicatedAnalysis(appMode_))
+            return UseSecondaryForAnalysisSelection() ? 2 : 1;
+        return 1;
+    }
+
+    std::wstring ActiveOptionProfileDescription() const
+    {
+        const OptionProfile* profile = SelectedOptionProfileForSlot(
+            ActiveOptionProfileDescriptionSlot());
+        return profile && !profile->description.empty()
+            ? Utf8ToWide(profile->description)
+            : std::wstring{};
     }
 
     std::string EnginePlayerNameForSlot(int slot) const
