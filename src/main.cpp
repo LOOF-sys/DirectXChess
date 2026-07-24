@@ -221,7 +221,7 @@
 // - a bare `default` inside one profile resets only that profile before its overrides
 // - global primary/secondary engine selectors accept executable names with or without .exe
 // - global Threads plus namespace/profile depth entries update the existing client controls
-// - namespace descriptions are rendered in the evaluation-graph header and are never sent to UCI
+// - namespace descriptions are rendered in an adaptive workspace band above the lower menus and are never sent to UCI
 
 using Microsoft::WRL::ComPtr;
 
@@ -12485,6 +12485,7 @@ private:
             DrawHeader();
             DrawMaterialComparison();
             DrawEngineConsole();
+            DrawNamespaceDescription();
             DrawBoardConfigurator();
             DrawEvalBar();
             DrawBoard();
@@ -12514,26 +12515,85 @@ private:
         EndPaint(hwnd_, &ps);
     }
 
+    float MeasureNamespaceDescriptionHeight(
+        const std::wstring& description,
+        float availableWidth) const
+    {
+        if (description.empty() || !dwriteFactory_ || availableWidth <= 1.0f)
+            return 0.0f;
+
+        // Keep this identical to the "Board Configurator" heading font. Unlike
+        // that one-line title, namespace prose is allowed to wrap naturally.
+        ComPtr<IDWriteTextFormat> format;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f, L"en-us", format.GetAddressOf())))
+        {
+            return 0.0f;
+        }
+
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dwriteFactory_->CreateTextLayout(
+            description.c_str(), static_cast<UINT32>(description.size()),
+            format.Get(), std::max(1.0f, availableWidth), 4096.0f,
+            layout.GetAddressOf())))
+        {
+            return 0.0f;
+        }
+
+        DWRITE_TEXT_METRICS metrics{};
+        if (FAILED(layout->GetMetrics(&metrics)))
+            return 0.0f;
+        return std::ceil(metrics.height);
+    }
+
+    void DrawNamespaceDescription()
+    {
+        const std::wstring description = ActiveOptionProfileDescription();
+        if (description.empty() ||
+            namespaceDescriptionRect_.right <= namespaceDescriptionRect_.left ||
+            namespaceDescriptionRect_.bottom <= namespaceDescriptionRect_.top)
+        {
+            return;
+        }
+
+        ComPtr<IDWriteTextFormat> format;
+        if (FAILED(dwriteFactory_->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+            13.0f, L"en-us", format.GetAddressOf())))
+        {
+            return;
+        }
+
+        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+
+        renderTarget_->DrawText(
+            description.c_str(), static_cast<UINT32>(description.size()),
+            format.Get(), namespaceDescriptionRect_, uiTextBrush_.Get(),
+            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
     void UpdateBoardMetrics()
     {
         const D2D1_SIZE_F size = renderTarget_->GetSize();
 
         // The status strip is derived from the actual control-card layout rather
-        // than a hard-coded legacy Y coordinate. The top material row receives a
-        // separate reserve and therefore cannot cover the gray status/details line.
+        // than a hard-coded legacy Y coordinate. Namespace prose receives its own
+        // adaptive reserve before either lower menu is positioned.
         const float padding = 14.0f;
-        const float panelContentTop = statusStripBottom_ + 38.0f;
-        const float boardContentTop = statusStripBottom_ + 38.0f;
+        const float baseWorkspaceReserve = 38.0f;
         const float bottomPadding = 14.0f;
         const float panelGap = 12.0f;
         const float evalGap = 8.0f;
         const float navReserve = 64.0f;
-
-        const float contentBottom = std::max(panelContentTop + 1.0f, size.height - bottomPadding);
-        const float totalContentHeight = std::max(1.0f, contentBottom - panelContentTop);
-
-        logPanelWidth_ = std::min(620.0f, std::max(430.0f, size.width * 0.365f));
-        logPanelLeft_ = std::max(padding + 520.0f, size.width - padding - logPanelWidth_);
 
         const bool showAnalysisPanel =
             AnalysisLineCount() > 0 &&
@@ -12550,77 +12610,167 @@ private:
         const bool showMoveQualityWhyPanel = !FocusedMoveQualityWhyText().empty();
         qualityWhyPanelHeight_ = showMoveQualityWhyPanel ? 36.0f : 0.0f;
 
-        const float desiredLinesHeight = showAnalysisPanel
-            ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
-            : 0.0f;
-        const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
-        const float qualityWhyReserve = showMoveQualityWhyPanel ? qualityWhyPanelHeight_ + panelGap : 0.0f;
-        const float maxLinesHeight = std::max(0.0f, totalContentHeight - 270.0f - reservedGaps - qualityWhyReserve);
-        analysisLinesPanelHeight_ = showAnalysisPanel
-            ? std::min(desiredLinesHeight, maxLinesHeight)
-            : 0.0f;
+        auto layoutLowerWorkspace = [&](float contentTop) {
+            const float contentBottom = std::max(contentTop + 1.0f, size.height - bottomPadding);
+            const float totalContentHeight = std::max(1.0f, contentBottom - contentTop);
 
-        logPanelTop_ = panelContentTop;
-        logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ - reservedGaps - qualityWhyReserve;
-        logPanelHeight_ = std::max(230.0f, logPanelHeight_);
+            logPanelWidth_ = std::min(620.0f, std::max(430.0f, size.width * 0.365f));
+            logPanelLeft_ = std::max(padding + 520.0f, size.width - padding - logPanelWidth_);
 
-        qualityWhyPanelLeft_ = logPanelLeft_;
-        qualityWhyPanelWidth_ = logPanelWidth_;
-        qualityWhyPanelTop_ = showMoveQualityWhyPanel
-            ? logPanelTop_ + logPanelHeight_ + panelGap
-            : 0.0f;
+            const float desiredLinesHeight = showAnalysisPanel
+                ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
+                : 0.0f;
+            const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
+            const float qualityWhyReserve = showMoveQualityWhyPanel
+                ? qualityWhyPanelHeight_ + panelGap
+                : 0.0f;
+            const float maxLinesHeight = std::max(
+                0.0f, totalContentHeight - 270.0f - reservedGaps - qualityWhyReserve);
+            analysisLinesPanelHeight_ = showAnalysisPanel
+                ? std::min(desiredLinesHeight, maxLinesHeight)
+                : 0.0f;
 
-        analysisLinesPanelLeft_ = logPanelLeft_;
-        analysisLinesPanelWidth_ = logPanelWidth_;
-        analysisLinesPanelTop_ = showAnalysisPanel
-            ? logPanelTop_ + logPanelHeight_ + panelGap + qualityWhyReserve
-            : 0.0f;
+            logPanelTop_ = contentTop;
+            logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ -
+                reservedGaps - qualityWhyReserve;
+            logPanelHeight_ = std::max(230.0f, logPanelHeight_);
 
-        evalBarWidth_ = 28.0f;
-        const float boardRegionRight = logPanelLeft_ - panelGap;
-        const float boardRegionLeft = padding;
-        const float boardAvailableHeight = std::max(1.0f, contentBottom - boardContentTop - navReserve);
-        const float regionWidth = std::max(1.0f, boardRegionRight - boardRegionLeft);
+            qualityWhyPanelLeft_ = logPanelLeft_;
+            qualityWhyPanelWidth_ = logPanelWidth_;
+            qualityWhyPanelTop_ = showMoveQualityWhyPanel
+                ? logPanelTop_ + logPanelHeight_ + panelGap
+                : 0.0f;
 
-        // Keep the eval bar attached to the board. The available region is divided
-        // into the restored engine console, eval bar + bubble reserve, board, and
-        // the new Board Configurator. At narrow widths the board is reduced by full
-        // square increments rather than letting either side panel overlap it.
-        const float consoleMin = 138.0f;
-        const float evalLabelReserve = 50.0f;
-        const float configuratorGap = 12.0f;
-        const float configuratorMin = 218.0f;
-        const float configuratorDesired = std::min(300.0f, std::max(configuratorMin, size.width * 0.17f));
-        const float maxBoardWidth = std::max(8.0f,
-            regionWidth - consoleMin - evalLabelReserve - evalBarWidth_ - evalGap -
-            configuratorGap - configuratorMin);
-        squareSize_ = std::max(1.0f,
-            std::floor(std::min(maxBoardWidth, boardAvailableHeight) / 8.0f));
-        boardSize_ = squareSize_ * 8.0f;
+            analysisLinesPanelLeft_ = logPanelLeft_;
+            analysisLinesPanelWidth_ = logPanelWidth_;
+            analysisLinesPanelTop_ = showAnalysisPanel
+                ? logPanelTop_ + logPanelHeight_ + panelGap + qualityWhyReserve
+                : 0.0f;
 
-        float remainingForSidePanels = regionWidth - evalLabelReserve - evalBarWidth_ -
-            evalGap - boardSize_ - configuratorGap;
-        boardConfiguratorWidth_ = std::min(configuratorDesired,
-            std::max(configuratorMin, remainingForSidePanels - consoleMin));
-        consolePanelWidth_ = std::max(0.0f, remainingForSidePanels - boardConfiguratorWidth_);
+            evalBarWidth_ = 28.0f;
+            const float boardRegionRight = logPanelLeft_ - panelGap;
+            const float boardRegionLeft = padding;
+            const float boardAvailableHeight = std::max(
+                1.0f, contentBottom - contentTop - navReserve);
+            const float regionWidth = std::max(
+                1.0f, boardRegionRight - boardRegionLeft);
 
-        consolePanelLeft_ = boardRegionLeft;
-        consolePanelTop_ = std::floor(
-            boardContentTop + (boardAvailableHeight - boardSize_) * 0.5f);
-        consolePanelHeight_ = boardSize_;
-        consolePanelVisible_ = consolePanelWidth_ >= consoleMin && consolePanelHeight_ >= 120.0f;
+            // Keep the eval bar attached to the board. The available region is divided
+            // into the restored engine console, eval bar + bubble reserve, board, and
+            // Board Configurator. At narrow widths the board is reduced by full square
+            // increments rather than letting either side panel overlap it.
+            const float consoleMin = 138.0f;
+            const float evalLabelReserve = 50.0f;
+            const float configuratorGap = 12.0f;
+            const float configuratorMin = 218.0f;
+            const float configuratorDesired = std::min(
+                300.0f, std::max(configuratorMin, size.width * 0.17f));
+            const float maxBoardWidth = std::max(8.0f,
+                regionWidth - consoleMin - evalLabelReserve - evalBarWidth_ -
+                evalGap - configuratorGap - configuratorMin);
+            squareSize_ = std::max(1.0f,
+                std::floor(std::min(maxBoardWidth, boardAvailableHeight) / 8.0f));
+            boardSize_ = squareSize_ * 8.0f;
 
-        evalBarLeft_ = boardRegionLeft + consolePanelWidth_ + evalLabelReserve;
-        boardLeft_ = evalBarLeft_ + evalBarWidth_ + evalGap;
-        boardTop_ = consolePanelTop_;
-        evalBarTop_ = boardTop_;
-        evalBarHeight_ = boardSize_;
+            float remainingForSidePanels = regionWidth - evalLabelReserve -
+                evalBarWidth_ - evalGap - boardSize_ - configuratorGap;
+            boardConfiguratorWidth_ = std::min(configuratorDesired,
+                std::max(configuratorMin, remainingForSidePanels - consoleMin));
+            consolePanelWidth_ = std::max(
+                0.0f, remainingForSidePanels - boardConfiguratorWidth_);
 
-        boardConfiguratorLeft_ = boardLeft_ + boardSize_ + configuratorGap;
-        boardConfiguratorTop_ = boardTop_;
-        boardConfiguratorHeight_ = boardSize_;
-        boardConfiguratorVisible_ =
-            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 400.0f;
+            consolePanelLeft_ = boardRegionLeft;
+            consolePanelTop_ = std::floor(
+                contentTop + (boardAvailableHeight - boardSize_) * 0.5f);
+            consolePanelHeight_ = boardSize_;
+            consolePanelVisible_ =
+                consolePanelWidth_ >= consoleMin && consolePanelHeight_ >= 120.0f;
+
+            evalBarLeft_ = boardRegionLeft + consolePanelWidth_ + evalLabelReserve;
+            boardLeft_ = evalBarLeft_ + evalBarWidth_ + evalGap;
+            boardTop_ = consolePanelTop_;
+            evalBarTop_ = boardTop_;
+            evalBarHeight_ = boardSize_;
+
+            boardConfiguratorLeft_ = boardLeft_ + boardSize_ + configuratorGap;
+            boardConfiguratorTop_ = boardTop_;
+            boardConfiguratorHeight_ = boardSize_;
+            boardConfiguratorVisible_ =
+                boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 400.0f;
+            };
+
+        namespaceDescriptionRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
+        float workspaceTop = statusStripBottom_ + baseWorkspaceReserve;
+        layoutLowerWorkspace(workspaceTop);
+
+        const std::wstring namespaceDescription = ActiveOptionProfileDescription();
+        if (!namespaceDescription.empty())
+        {
+            // The requested horizontal span starts 40 pixels to the right of the
+            // board's top-right edge and ends at the analysis dashboard's right edge.
+            // That span affects wrapping/height only; it does not anchor the text to
+            // either menu's internal header.
+            auto descriptionBounds = [&]() {
+                const float left = boardLeft_ + boardSize_ + 40.0f;
+                const float right = logPanelLeft_ + logPanelWidth_;
+                return std::pair<float, float>{ left, right };
+                };
+
+            auto bounds = descriptionBounds();
+            float descriptionLeft = bounds.first;
+            float descriptionRight = bounds.second;
+            if (descriptionRight > descriptionLeft + 24.0f)
+            {
+                float descriptionHeight = MeasureNamespaceDescriptionHeight(
+                    namespaceDescription, descriptionRight - descriptionLeft);
+
+                // A short one-line description fits the existing black-space reserve.
+                // Longer text grows the reserve downward, keeping both lower menus
+                // completely below it. Preserve at least 230 pixels for the dashboard.
+                const float maximumReserve = std::max(
+                    baseWorkspaceReserve,
+                    size.height - statusStripBottom_ - bottomPadding - 230.0f);
+                float descriptionReserve = std::min(
+                    maximumReserve,
+                    std::max(baseWorkspaceReserve, descriptionHeight + 16.0f));
+                workspaceTop = statusStripBottom_ + descriptionReserve;
+                layoutLowerWorkspace(workspaceTop);
+
+                // Re-measure after the final board/configurator width is known. This
+                // catches the rare resize where one word moves to a new line.
+                bounds = descriptionBounds();
+                descriptionLeft = bounds.first;
+                descriptionRight = bounds.second;
+                if (descriptionRight > descriptionLeft + 24.0f)
+                {
+                    descriptionHeight = MeasureNamespaceDescriptionHeight(
+                        namespaceDescription, descriptionRight - descriptionLeft);
+                    const float correctedReserve = std::min(
+                        maximumReserve,
+                        std::max(baseWorkspaceReserve, descriptionHeight + 16.0f));
+                    if (std::abs(correctedReserve - descriptionReserve) > 0.5f)
+                    {
+                        descriptionReserve = correctedReserve;
+                        workspaceTop = statusStripBottom_ + descriptionReserve;
+                        layoutLowerWorkspace(workspaceTop);
+                        bounds = descriptionBounds();
+                        descriptionLeft = bounds.first;
+                        descriptionRight = bounds.second;
+                        descriptionHeight = MeasureNamespaceDescriptionHeight(
+                            namespaceDescription, descriptionRight - descriptionLeft);
+                    }
+
+                    const float descriptionDrawHeight = std::min(
+                        descriptionHeight, std::max(0.0f, descriptionReserve - 8.0f));
+                    const float descriptionTop = statusStripBottom_ +
+                        std::max(0.0f,
+                            (descriptionReserve - descriptionDrawHeight) * 0.5f);
+                    namespaceDescriptionRect_ = D2D1::RectF(
+                        descriptionLeft, descriptionTop,
+                        descriptionRight, descriptionTop + descriptionDrawHeight);
+                }
+            }
+        }
 
         LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
@@ -14298,61 +14448,10 @@ private:
 
         const std::wstring title = L"Evaluation graph";
         const std::wstring value = DashboardEvaluationText();
-        const std::wstring profileDescription = ActiveOptionProfileDescription();
-
-        float titleRight = card.left + 138.0f;
-        ComPtr<IDWriteTextLayout> titleLayout;
-        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
-            title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
-            std::max(1.0f, card.right - card.left), 26.0f,
-            titleLayout.GetAddressOf())))
-        {
-            DWRITE_TEXT_METRICS metrics{};
-            if (SUCCEEDED(titleLayout->GetMetrics(&metrics)))
-                titleRight = card.left + 12.0f + metrics.widthIncludingTrailingWhitespace;
-        }
 
         renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
             D2D1::RectF(card.left + 12.0f, card.top + 7.0f,
                 card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
-
-        // The namespace description occupies only the black header strip above
-        // the graph. Its left edge begins 20 px after the measured title and its
-        // right edge stops before the current evaluation value. The font shrinks
-        // to fit long descriptions and uses ellipsis only at the minimum size.
-        const float descriptionLeft = titleRight + 20.0f;
-        const float descriptionRight = card.right - 112.0f;
-        if (!profileDescription.empty() && descriptionRight > descriptionLeft + 24.0f)
-        {
-            const float availableWidth = descriptionRight - descriptionLeft;
-            ComPtr<IDWriteTextFormat> descriptionFormat =
-                CreateFittedDashboardTextFormat(
-                    profileDescription, availableWidth, 26.0f,
-                    11.5f, 7.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-            if (descriptionFormat)
-            {
-                descriptionFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                descriptionFormat->SetParagraphAlignment(
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-                descriptionFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-
-                DWRITE_TRIMMING trimming{};
-                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
-                ComPtr<IDWriteInlineObject> ellipsis;
-                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(
-                    descriptionFormat.Get(), ellipsis.GetAddressOf())))
-                {
-                    descriptionFormat->SetTrimming(&trimming, ellipsis.Get());
-                }
-                renderTarget_->DrawText(
-                    profileDescription.c_str(),
-                    static_cast<UINT32>(profileDescription.size()),
-                    descriptionFormat.Get(),
-                    D2D1::RectF(descriptionLeft, card.top + 4.0f,
-                        descriptionRight, card.top + 31.0f),
-                    mutedBrush);
-            }
-        }
 
         ComPtr<IDWriteTextFormat> valueFormat;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
@@ -39763,6 +39862,7 @@ private:
     float controlsBottom_ = 350.0f;
     float statusStripTop_ = 356.0f;
     float statusStripBottom_ = 388.0f;
+    D2D1_RECT_F namespaceDescriptionRect_{};
 
     float boardLeft_ = 0.0f;
     float boardTop_ = 0.0f;
