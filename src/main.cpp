@@ -227,11 +227,15 @@
 // - Find the move pauses before a selected ply, grays the complete layout, fades its prompt, and shows an animated countdown
 // - Show winner reports the named winning side, including Checkers Majority wins; drawn games display Draw by repetition
 // - adds an independent Greyboard move time, default 650 ms, for Brilliant best-line simulations
+// v111 dynamic UCI increment hint:
+// - adds a Time % edit beside Clock, clamped to 0..100 and defaulting to zero
+// - derives winc/binc independently from each side's current remaining milliseconds on every timed search
+// - sends the dynamic increments only as UCI time-management hints; the client clocks themselves remain unchanged
 
 using Microsoft::WRL::ComPtr;
 
 static constexpr const char* kRemotePlayBuild =
-"ChesskitUiMp4Export_v110_Mp4Presentation_20260724";
+"ChesskitUiMp4Export_v111_TimePercentIncrement_20260725";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -296,6 +300,7 @@ static constexpr int ID_UCI_CONFIG_SWITCH_BUTTON = 1044;
 static constexpr int ID_UCI_CONFIG_SAVE_BUTTON = 1045;
 static constexpr int ID_UCI_CONFIG_EDIT = 1046;
 static constexpr int ID_CLOCK_EDIT = 1047;
+static constexpr int ID_TIME_PERCENT_EDIT = 1086;
 static constexpr int ID_FIXED_DEPTH_ANALYSIS_CHECK = 1048;
 static constexpr int ID_HUMAN_MOVE_CHECK = 1049;
 static constexpr int ID_HUMAN_ELO_EDIT = 1050;
@@ -797,6 +802,9 @@ struct EngineSettings
     bool clockEnabled = false;
     int whiteTimeMs = 0;
     int blackTimeMs = 0;
+    int timePercent = 0;
+    int whiteIncrementMs = 0;
+    int blackIncrementMs = 0;
     bool humanClockEnabled = false;
     int humanWhiteTimeMs = 0;
     int humanBlackTimeMs = 0;
@@ -1761,7 +1769,7 @@ public:
         return WaitForTokenUnlocked("readyok", kUciEngineLoadTimeoutMs);
     }
 
-    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, const std::string& eloOptionName = "UCI_Elo", bool sendForceJumpOption = false, bool forceJump = true, bool sendMajorityOption = false, bool majority = false)
+    StockfishSearchResult GetBestMove(const std::string& fen, bool maximumStrength, int elo, int depth, int multiPv = 1, int timeoutMs = 0, int threads = 1, bool clockEnabled = false, int whiteTimeMs = 0, int blackTimeMs = 0, int whiteIncrementMs = 0, int blackIncrementMs = 0, const std::string& eloOptionName = "UCI_Elo", bool sendForceJumpOption = false, bool forceJump = true, bool sendMajorityOption = false, bool majority = false)
     {
         std::lock_guard<std::mutex> lock(ioMutex_);
         StockfishSearchResult result;
@@ -1833,7 +1841,12 @@ public:
         {
             whiteTimeMs = std::max(1, whiteTimeMs);
             blackTimeMs = std::max(1, blackTimeMs);
-            SendLineUnlocked("go wtime " + std::to_string(whiteTimeMs) + " btime " + std::to_string(blackTimeMs));
+            whiteIncrementMs = std::max(0, whiteIncrementMs);
+            blackIncrementMs = std::max(0, blackIncrementMs);
+            SendLineUnlocked("go wtime " + std::to_string(whiteTimeMs) +
+                " btime " + std::to_string(blackTimeMs) +
+                " winc " + std::to_string(whiteIncrementMs) +
+                " binc " + std::to_string(blackIncrementMs));
         }
         else if (maximumStrength)
         {
@@ -3671,7 +3684,7 @@ private:
                 // changes or they recursively restart analysis from inside
                 // ReadAnalysisEngineSettings().
                 if (id == ID_LINES_COUNT_EDIT || id == ID_ENGINE_TIMEOUT_EDIT ||
-                    id == ID_ENGINE_THREADS_EDIT || id == ID_CLOCK_EDIT ||
+                    id == ID_ENGINE_THREADS_EDIT || id == ID_CLOCK_EDIT || id == ID_TIME_PERCENT_EDIT ||
                     id == ID_DEPTH_EDIT || id == ID_SECONDARY_DEPTH_EDIT ||
                     id == ID_HUMAN_DEPTH_OFFSET_EDIT || id == ID_MOVE_DELAY_EDIT ||
                     id == ID_BOARD_CONFIG_WHITE_NAME_EDIT || id == ID_BOARD_CONFIG_BLACK_NAME_EDIT ||
@@ -3971,6 +3984,14 @@ private:
             {
                 if (HIWORD(wParam) == EN_CHANGE)
                     ResetGameClockFromInput(false);
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return 0;
+            }
+            if (id == ID_TIME_PERCENT_EDIT)
+            {
+                if (HIWORD(wParam) == EN_KILLFOCUS)
+                    ReadTimePercent();
                 UpdateGameStatus();
                 InvalidateRect(hwnd_, nullptr, FALSE);
                 return 0;
@@ -4849,6 +4870,9 @@ private:
         remotePlayAsEngineCheck_ = CreateWindowExW(0, L"BUTTON", L"Play as Engine", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 132, 24, hwnd_, reinterpret_cast<HMENU>(ID_REMOTE_PLAY_AS_ENGINE_CHECK), instance_, nullptr);
         clockLabel_ = CreateWindowExW(0, L"STATIC", L"Clock:", WS_CHILD | WS_VISIBLE, 0, 0, 48, 24, hwnd_, nullptr, instance_, nullptr);
         clockEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 50, 24, hwnd_, reinterpret_cast<HMENU>(ID_CLOCK_EDIT), instance_, nullptr);
+        timePercentLabel_ = CreateWindowExW(0, L"STATIC", L"Time %:", WS_CHILD | WS_VISIBLE, 0, 0, 58, 24, hwnd_, nullptr, instance_, nullptr);
+        timePercentEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 44, 24, hwnd_, reinterpret_cast<HMENU>(ID_TIME_PERCENT_EDIT), instance_, nullptr);
+        SendMessageW(timePercentEdit_, EM_SETLIMITTEXT, 3, 0);
         engineTimeoutLabel_ = CreateWindowExW(0, L"STATIC", L"Timeout(s):", WS_CHILD | WS_VISIBLE, 0, 0, 78, 24, hwnd_, nullptr, instance_, nullptr);
         engineTimeoutEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 48, 24, hwnd_, reinterpret_cast<HMENU>(ID_ENGINE_TIMEOUT_EDIT), instance_, nullptr);
         engineThreadsLabel_ = CreateWindowExW(0, L"STATIC", L"Threads:", WS_CHILD | WS_VISIBLE, 0, 0, 128, 24, hwnd_, nullptr, instance_, nullptr);
@@ -5098,6 +5122,8 @@ private:
         move(swapEngineSidesButton_, x, modeRow2, 96, controlH); x += 104;
         move(clockLabel_, x, modeRow2 + 3, 46, controlH); x += 47;
         move(clockEdit_, x, modeRow2, 50, controlH); x += 58;
+        move(timePercentLabel_, x, modeRow2 + 3, 58, controlH); x += 59;
+        move(timePercentEdit_, x, modeRow2, 44, controlH); x += 52;
         move(drawsCheck_, x, modeRow2, captionWidth(drawsCheck_, 74), controlH);
 
         // Primary engine card.
@@ -11582,6 +11608,24 @@ private:
         return ClockInputSecondsNoWrite() * 1000;
     }
 
+    int TimePercentNoWrite() const
+    {
+        return ReadIntEditNoWrite(timePercentEdit_, 0, 0, 100);
+    }
+
+    int ReadTimePercent()
+    {
+        return ReadIntEdit(timePercentEdit_, 0, 0, 100);
+    }
+
+    static int DynamicIncrementFromRemainingMs(int remainingMs, int timePercent)
+    {
+        remainingMs = std::max(0, remainingMs);
+        timePercent = ClampInt(timePercent, 0, 100);
+        const long long scaled = static_cast<long long>(remainingMs) * timePercent;
+        return static_cast<int>(scaled / 100LL);
+    }
+
     bool IsClockEnabled() const
     {
         return ClockInputSecondsNoWrite() > 0;
@@ -11778,10 +11822,13 @@ private:
 
         const int initialMs = ClockInputMsNoWrite();
         settings.clockEnabled = initialMs > 0;
+        settings.timePercent = TimePercentNoWrite();
         if (!settings.clockEnabled)
         {
             settings.whiteTimeMs = 0;
             settings.blackTimeMs = 0;
+            settings.whiteIncrementMs = 0;
+            settings.blackIncrementMs = 0;
             return;
         }
 
@@ -11793,6 +11840,10 @@ private:
 
         settings.whiteTimeMs = std::max(1, whiteClockMs_);
         settings.blackTimeMs = std::max(1, blackClockMs_);
+        settings.whiteIncrementMs = DynamicIncrementFromRemainingMs(
+            settings.whiteTimeMs, settings.timePercent);
+        settings.blackIncrementMs = DynamicIncrementFromRemainingMs(
+            settings.blackTimeMs, settings.timePercent);
     }
 
     std::wstring ClockDisplayText() const
@@ -24373,6 +24424,8 @@ private:
                 settings.clockEnabled,
                 settings.whiteTimeMs,
                 settings.blackTimeMs,
+                settings.whiteIncrementMs,
+                settings.blackIncrementMs,
                 settings.eloOptionName,
                 settings.sendForceJumpOption,
                 settings.forceJump,
@@ -38991,6 +39044,9 @@ private:
             " threads=" + std::to_string(settings.threads) +
             " forceJump=" + (settings.forceJump ? std::string("true") : std::string("false")) +
             " majority=" + (settings.majority ? std::string("true") : std::string("false")) +
+            " timePercent=" + std::to_string(settings.timePercent) +
+            " winc=" + std::to_string(settings.whiteIncrementMs) +
+            " binc=" + std::to_string(settings.blackIncrementMs) +
             " multipv=" + std::to_string(moveMultiPv) +
             " multipvReason=" + multiPvReason +
             " position=" + fen);
@@ -39018,6 +39074,8 @@ private:
                             quickTimeoutMs,
                             instantProbeSettings.threads,
                             false,
+                            0,
+                            0,
                             0,
                             0,
                             instantProbeSettings.eloOptionName,
@@ -40134,6 +40192,8 @@ private:
     HWND remotePlayAsEngineCheck_ = nullptr;
     HWND clockLabel_ = nullptr;
     HWND clockEdit_ = nullptr;
+    HWND timePercentLabel_ = nullptr;
+    HWND timePercentEdit_ = nullptr;
     HWND engineTimeoutLabel_ = nullptr;
     HWND engineTimeoutEdit_ = nullptr;
     HWND engineThreadsLabel_ = nullptr;
