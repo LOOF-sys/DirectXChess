@@ -236,11 +236,16 @@
 // - keeps saved principal variations in a compact content-sized card capped at three visible lines
 // - prevents a lone PV/notes card from expanding into all unused right/bottom panel space
 // - preserves compact Brilliant/Blunder Why cards even when general saved-line display is disabled
+// v113 adaptive MP4 board layout:
+// - sizes the Shorts board only after reserving the exact visible analysis-panel height
+// - expands and lowers the board/eval module when graph, move-list, or quality sections are disabled
+// - anchors compact saved-PV/Why cards above the footer instead of leaving unused space beneath them
+// - preserves full standard-format board sizing while keeping compact right-side cards content-sized
 
 using Microsoft::WRL::ComPtr;
 
 static constexpr const char* kRemotePlayBuild =
-"ChesskitUiMp4Export_v112_CollapsibleMp4Panels_20260725";
+"ChesskitUiMp4Export_v113_AdaptiveMp4BoardLayout_20260725";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -35131,18 +35136,96 @@ private:
         const int footerH = std::max(88, static_cast<int>(height * 0.050));
         const int materialRowH = ClampInt(static_cast<int>(height * 0.019), 30, 40);
         const int materialGap = std::max(7, materialRowH / 5);
-        const int evalReserve = mp4ExportShowEvalBar_ ? std::max(54, static_cast<int>(width * 0.055)) : 0;
-        const int boardAreaW = std::max(1, static_cast<int>(width) - margin * 2 - evalReserve);
-        const int boardBase = std::min(boardAreaW, static_cast<int>(height * 0.38));
-        int boardSize = boardBase * ClampInt(mp4ExportBoardScalePercent_, 60, 120) / 100;
-        boardSize = std::min(boardSize, std::min(boardAreaW, static_cast<int>(height * 0.44)));
+        const int materialReserve = (materialRowH + materialGap) * 2;
+        const int evalReserve = mp4ExportShowEvalBar_
+            ? std::max(54, static_cast<int>(width * 0.055)) : 0;
+        const int boardAreaW = std::max(1,
+            static_cast<int>(width) - margin * 2 - evalReserve);
+
+        // Determine exactly how much vertical space the enabled analysis content
+        // needs before sizing the board. v112 sized the board first with a fixed
+        // 38%-of-height cap, so a lone 3-line PV card left hundreds of unused pixels
+        // below a small board. Compact cards are now bottom-anchored and the board
+        // consumes the complete remaining region.
+        const bool showGraph = mp4ExportShowEvalGraph_;
+        const bool showMiddle =
+            mp4ExportShowQualitySummary_ || mp4ExportShowMoveList_;
+        const bool showSavedLines =
+            mp4ExportShowLines_ && Mp4FrameHasSavedPrincipalVariation(frame);
+        const bool showMoveQualityNotes = Mp4FrameHasMoveQualityNotes(frame);
+        const bool showLines = showSavedLines || showMoveQualityNotes;
+        const int sectionCount = (showGraph ? 1 : 0) +
+            (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
+
+        int linesH = showLines
+            ? Mp4PrincipalVariationPanelHeight(frame, showSavedLines)
+            : 0;
+        int graphH = showGraph
+            ? ClampInt(static_cast<int>(height * 0.12), 150, 225)
+            : 0;
+        int middleH = showMiddle
+            ? ClampInt(static_cast<int>(height * 0.18), 170, 340)
+            : 0;
+
+        auto calculatePanelHeight = [&]() {
+            return graphH + middleH + linesH +
+                std::max(0, sectionCount - 1) * gap;
+            };
+
+        const int panelBottom = static_cast<int>(height) - footerH - margin;
+        const int boardRegionTop = headerH + margin;
+        const int minimumBoardSize = std::min(boardAreaW,
+            std::max(320, static_cast<int>(height * 0.30)));
+        const int minimumBoardModuleH =
+            minimumBoardSize + materialReserve + 20;
+        const int maximumPanelH = std::max(0,
+            panelBottom - boardRegionTop - gap - 10 - minimumBoardModuleH);
+
+        // On the minimum supported Shorts frame, trim flexible graph/list space
+        // before ever shrinking the compact PV/Why card or crowding the board.
+        int panelExcess = std::max(0,
+            calculatePanelHeight() - maximumPanelH);
+        if (panelExcess > 0 && showMiddle)
+        {
+            const int reduction = std::min(panelExcess,
+                std::max(0, middleH - 170));
+            middleH -= reduction;
+            panelExcess -= reduction;
+        }
+        if (panelExcess > 0 && showGraph)
+        {
+            const int reduction = std::min(panelExcess,
+                std::max(0, graphH - 150));
+            graphH -= reduction;
+            panelExcess -= reduction;
+        }
+
+        const int panelContentH = calculatePanelHeight();
+        const int panelTop = sectionCount > 0
+            ? std::max(boardRegionTop, panelBottom - panelContentH)
+            : panelBottom;
+        const int boardRegionBottom = sectionCount > 0
+            ? std::max(boardRegionTop + 1, panelTop - gap - 10)
+            : panelBottom;
+        const int boardRegionH = std::max(1,
+            boardRegionBottom - boardRegionTop);
+        const int boardShelfH = std::max(1,
+            boardRegionH - materialReserve - 20);
+        const int boardBase = std::min(boardAreaW, boardShelfH);
+        int boardSize = boardBase *
+            ClampInt(mp4ExportBoardScalePercent_, 60, 120) / 100;
+        boardSize = std::min(boardSize, boardBase);
         int squareSize = std::max(1, boardSize / 8);
         boardSize = squareSize * 8;
+
         const int boardAreaLeft = margin + evalReserve;
-        const int boardLeft = boardAreaLeft + std::max(0, (boardAreaW - boardSize) / 2);
-        const int boardModuleTop = headerH + margin;
-        const int boardTop = boardModuleTop + materialRowH + materialGap;
-        const int boardModuleBottom = boardTop + boardSize + materialGap + materialRowH;
+        const int boardLeft = boardAreaLeft +
+            std::max(0, (boardAreaW - boardSize) / 2);
+        const int boardCardH = boardSize + materialReserve + 20;
+        const int boardVerticalSlack =
+            std::max(0, boardRegionH - boardCardH);
+        const int boardCardTop = boardRegionTop + boardVerticalSlack / 2;
+        const int boardTop = boardCardTop + 10 + materialRowH + materialGap;
 
         GifFillRect(dc, 0, 0, static_cast<int>(width), static_cast<int>(height), RGB(17, 20, 23));
         GifFillRect(dc, 0, 0, static_cast<int>(width), headerH, RGB(24, 28, 32));
@@ -35234,34 +35317,9 @@ private:
             Mp4DrawEvalBar(dc, frame, evalRect, smallPx);
         }
 
-        const int panelTop = boardModuleBottom + gap + 10;
-        const int panelBottom = static_cast<int>(height) - footerH - margin;
-        const bool showGraph = mp4ExportShowEvalGraph_;
-        const bool showMiddle = mp4ExportShowQualitySummary_ || mp4ExportShowMoveList_;
-        const bool showSavedLines =
-            mp4ExportShowLines_ && Mp4FrameHasSavedPrincipalVariation(frame);
-        const bool showMoveQualityNotes = Mp4FrameHasMoveQualityNotes(frame);
-        const bool showLines = showSavedLines || showMoveQualityNotes;
-        const int sectionCount = (showGraph ? 1 : 0) +
-            (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
-        const int availablePanelH = std::max(1, panelBottom - panelTop -
-            std::max(0, sectionCount - 1) * gap);
-        int linesH = showLines
-            ? std::min(availablePanelH,
-                Mp4PrincipalVariationPanelHeight(frame, showSavedLines))
-            : 0;
-        int graphH = showGraph
-            ? ClampInt(static_cast<int>(availablePanelH * 0.25), 150, 225)
-            : 0;
-        int middleH = showMiddle
-            ? std::max(170, availablePanelH - graphH - linesH)
-            : 0;
-        if (!showMiddle && showGraph)
-        {
-            // Graphs may use remaining space. Compact PV/Why cards never do.
-            graphH += std::max(0, availablePanelH - graphH - linesH);
-        }
-
+        // panelTop/panelBottom and each section height were resolved before
+        // board sizing. This keeps compact cards at the bottom and lets the
+        // board/eval module grow into every pixel they no longer reserve.
         int cursorY = panelTop;
         if (showGraph)
         {
