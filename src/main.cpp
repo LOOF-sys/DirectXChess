@@ -221,12 +221,17 @@
 // - a bare `default` inside one profile resets only that profile before its overrides
 // - global primary/secondary engine selectors accept executable names with or without .exe
 // - global Threads plus namespace/profile depth entries update the existing client controls
-// - namespace descriptions are rendered in an adaptive workspace band above the lower menus and are never sent to UCI
+// - namespace descriptions are rendered in the evaluation-graph header and are never sent to UCI
+// v110 MP4 presentation controls:
+// - adds optional Intro, Find the move, and Show winner presentation sequences to horizontal and Shorts exports
+// - Find the move pauses before a selected ply, grays the complete layout, fades its prompt, and shows an animated countdown
+// - Show winner reports the named winning side, including Checkers Majority wins; drawn games display Draw by repetition
+// - adds an independent Greyboard move time, default 650 ms, for Brilliant best-line simulations
 
 using Microsoft::WRL::ComPtr;
 
 static constexpr const char* kRemotePlayBuild =
-"ChesskitUiMp4Export_v109_NamespaceEngineProfiles_20260723";
+"ChesskitUiMp4Export_v110_Mp4Presentation_20260724";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -354,7 +359,7 @@ static constexpr int ID_GIF_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK = 1395;
 static constexpr int ID_GIF_EXPORT_PIECE_ANIMATIONS_CHECK = 1396;
 static constexpr int ID_GIF_EXPORT_SMOOTH_EVAL_CHECK = 1397;
 
-static constexpr int kMp4ExportSettingEditCount = 13;
+static constexpr int kMp4ExportSettingEditCount = 16;
 static constexpr int ID_MP4_EXPORT_SETTING_EDIT_BASE = 1420;
 static constexpr int ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK = 1440;
 static constexpr int ID_MP4_EXPORT_SHOW_LINES_CHECK = 1442;
@@ -370,6 +375,9 @@ static constexpr int ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK = 1451;
 static constexpr int ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK = 1452;
 static constexpr int ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK = 1453;
 static constexpr int ID_MP4_EXPORT_SMOOTH_EVAL_CHECK = 1454;
+static constexpr int ID_MP4_EXPORT_SHOW_WINNER_CHECK = 1455;
+static constexpr int ID_MP4_EXPORT_FIND_MOVE_CHECK = 1456;
+static constexpr int ID_MP4_EXPORT_INTRO_CHECK = 1457;
 static constexpr int kMaxCustomOptionInputs = 64;
 static constexpr int kVisibleCustomOptionRows = 3;
 static constexpr int kCustomOptionLabelFontMinPx = 7;
@@ -3070,6 +3078,14 @@ private:
         std::wstring error;
     };
 
+    enum class Mp4PresentationKind
+    {
+        None,
+        Intro,
+        FindMove,
+        Winner
+    };
+
     struct GifExportFrame
     {
         Board board{};
@@ -3147,6 +3163,15 @@ private:
         bool brilliantPathwayFinal = false;
         int brilliantPathwayStep = 0;
         int brilliantPathwayStepCount = 0;
+        Mp4PresentationKind mp4PresentationKind = Mp4PresentationKind::None;
+        double mp4PresentationProgress = 0.0;
+        int mp4PresentationSecondsRemaining = 0;
+        int mp4PresentationTotalSeconds = 0;
+        int mp4ExplicitHoldMs = 0;
+        int mp4ExplicitRepeatFrames = 0;
+        std::wstring mp4PresentationText;
+        std::wstring mp4PresentationSubtext;
+        std::wstring mp4PresentationFooterText;
         double holdMultiplier = 1.0;
     };
 
@@ -3181,6 +3206,15 @@ private:
         int simulationsAdded = 0;
         int skippedBecauseMainLineCompleted = 0;
         int missingVerifiedContinuation = 0;
+    };
+
+    struct Mp4PresentationInsertStats
+    {
+        int introFrames = 0;
+        int findMoveFrames = 0;
+        int winnerFrames = 0;
+        bool findMoveOutsideRange = false;
+        bool winnerUnavailable = false;
     };
 
     struct Mp4PcmClip
@@ -3242,6 +3276,9 @@ private:
         kMp4SettingBoardScalePercent,
         kMp4SettingBrilliantPauseMultiplier,
         kMp4SettingBlunderPauseMultiplier,
+        kMp4SettingGreyboardMoveDelayMs,
+        kMp4SettingFindMoveNumber,
+        kMp4SettingFindMoveSeconds,
         kMp4SettingStartPly,
         kMp4SettingEndPly
     };
@@ -9684,8 +9721,20 @@ private:
             mp4ExportBrilliantPauseMultiplier_ = ReadDoubleEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBrilliantPauseMultiplier], mp4ExportBrilliantPauseMultiplier_, 0.0, 10.0);
         if (mp4ExportSettingEdits_[kMp4SettingBlunderPauseMultiplier])
             mp4ExportBlunderPauseMultiplier_ = ReadDoubleEditNoWrite(mp4ExportSettingEdits_[kMp4SettingBlunderPauseMultiplier], mp4ExportBlunderPauseMultiplier_, 0.0, 10.0);
+        if (mp4ExportSettingEdits_[kMp4SettingGreyboardMoveDelayMs])
+            mp4ExportGreyboardMoveDelayMs_ = ReadIntEditNoWrite(
+                mp4ExportSettingEdits_[kMp4SettingGreyboardMoveDelayMs],
+                mp4ExportGreyboardMoveDelayMs_, 10, 60000);
 
         const int maxPly = static_cast<int>(history_.size());
+        if (mp4ExportSettingEdits_[kMp4SettingFindMoveNumber])
+            mp4ExportFindMoveNumber_ = ReadIntEditNoWrite(
+                mp4ExportSettingEdits_[kMp4SettingFindMoveNumber],
+                mp4ExportFindMoveNumber_, 1, std::max(1, maxPly));
+        if (mp4ExportSettingEdits_[kMp4SettingFindMoveSeconds])
+            mp4ExportFindMoveSeconds_ = ReadIntEditNoWrite(
+                mp4ExportSettingEdits_[kMp4SettingFindMoveSeconds],
+                mp4ExportFindMoveSeconds_, 1, 60);
         if (mp4ExportSettingEdits_[kMp4SettingStartPly])
             mp4ExportStartPly_ = ReadIntEditNoWrite(mp4ExportSettingEdits_[kMp4SettingStartPly], mp4ExportStartPly_, 0, maxPly);
         if (mp4ExportSettingEdits_[kMp4SettingEndPly])
@@ -9721,6 +9770,12 @@ private:
             mp4ExportPieceAnimations_ = SendMessageW(mp4ExportPieceAnimationsCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
         if (mp4ExportSmoothEvalCheck_)
             mp4ExportSmoothEval_ = SendMessageW(mp4ExportSmoothEvalCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportShowWinnerCheck_)
+            mp4ExportShowWinner_ = SendMessageW(mp4ExportShowWinnerCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportFindMoveCheck_)
+            mp4ExportFindMove_ = SendMessageW(mp4ExportFindMoveCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        if (mp4ExportIntroCheck_)
+            mp4ExportIntro_ = SendMessageW(mp4ExportIntroCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
         if (updateStatus)
         {
@@ -9788,6 +9843,9 @@ private:
         mp4ExportYoutubeShortsCheck_ = nullptr;
         mp4ExportPieceAnimationsCheck_ = nullptr;
         mp4ExportSmoothEvalCheck_ = nullptr;
+        mp4ExportShowWinnerCheck_ = nullptr;
+        mp4ExportFindMoveCheck_ = nullptr;
+        mp4ExportIntroCheck_ = nullptr;
     }
 
     void ShowHumanTimeOptionsPopup(POINT screenPoint)
@@ -10004,8 +10062,8 @@ private:
         CloseOptionsPopup();
         EnsureOptionsPopupClass();
 
-        const int popupW = 580;
-        const int popupH = 610;
+        const int popupW = 660;
+        const int popupH = 700;
         screenPoint = ClampPopupToWorkArea(screenPoint, popupW, popupH);
         optionsPopupKind_ = OptionsPopupKind::Mp4Export;
         optionsPopup_ = CreateWindowExW(
@@ -10025,22 +10083,22 @@ private:
             return;
 
         SetWindowTheme(optionsPopup_, L"DarkMode_Explorer", nullptr);
-        CreatePopupLabel(L"Export MP4 - Chesskit analysis layout", 12, 8, 360, 20);
-        CreatePopupLabel(L"Stored move analysis only; positions without saved evaluation remain blank.", 12, 30, 550, 18);
-        CreatePopupLabel(L"Video & timing", 12, 56, 180, 18);
-        CreatePopupLabel(L"Included analysis / presentation", 302, 56, 250, 18);
+        CreatePopupLabel(L"Export MP4 - Chesskit analysis layout", 12, 8, 390, 20);
+        CreatePopupLabel(L"Stored move analysis only; presentation frames never start a new engine search.", 12, 30, 620, 18);
+        CreatePopupLabel(L"Video, timing & prompts", 12, 56, 230, 18);
+        CreatePopupLabel(L"Included analysis / presentation", 342, 56, 290, 18);
 
         const int labelX = 12;
-        const int editX = 184;
+        const int editX = 204;
         const int rowStart = 78;
         const int rowStep = 25;
         auto addEdit = [&](int index, const wchar_t* label, const std::wstring& value, int row) {
             const int y = rowStart + row * rowStep;
-            CreatePopupLabel(label, labelX, y + 2, 166, 20);
+            CreatePopupLabel(label, labelX, y + 2, 186, 20);
             mp4ExportSettingEdits_[static_cast<size_t>(index)] = CreatePopupEdit(
                 value,
                 ID_MP4_EXPORT_SETTING_EDIT_BASE + index,
-                editX, y, 80, 22);
+                editX, y, 88, 22);
             };
 
         const int effectiveEndPly = mp4ExportEndPly_ < 0
@@ -10058,49 +10116,58 @@ private:
         addEdit(kMp4SettingFinalDelayMs, L"Final hold (ms)", std::to_wstring(mp4ExportFinalDelayMs_), 8);
         addEdit(kMp4SettingBrilliantPauseMultiplier, L"Brilliant pause (x)", FormatPopupDouble(mp4ExportBrilliantPauseMultiplier_), 9);
         addEdit(kMp4SettingBlunderPauseMultiplier, L"Blunder pause (x)", FormatPopupDouble(mp4ExportBlunderPauseMultiplier_), 10);
-        addEdit(kMp4SettingStartPly, L"Start ply (0=start)", std::to_wstring(ClampInt(mp4ExportStartPly_, 0, static_cast<int>(history_.size()))), 11);
-        addEdit(kMp4SettingEndPly, L"End ply", std::to_wstring(effectiveEndPly), 12);
+        addEdit(kMp4SettingGreyboardMoveDelayMs, L"Greyboard move time (ms)", std::to_wstring(mp4ExportGreyboardMoveDelayMs_), 11);
+        addEdit(kMp4SettingFindMoveNumber, L"Find move number (ply)", std::to_wstring(mp4ExportFindMoveNumber_), 12);
+        addEdit(kMp4SettingFindMoveSeconds, L"Guess-the-move time (s)", std::to_wstring(mp4ExportFindMoveSeconds_), 13);
+        addEdit(kMp4SettingStartPly, L"Start ply (0=start)", std::to_wstring(ClampInt(mp4ExportStartPly_, 0, static_cast<int>(history_.size()))), 14);
+        addEdit(kMp4SettingEndPly, L"End ply", std::to_wstring(effectiveEndPly), 15);
 
-        const int checkX = 302;
+        const int checkX = 342;
         const int checkStart = 79;
         const int checkStep = 24;
         int checkRow = 0;
         mp4ExportUseAssetPiecesCheck_ = CreatePopupCheck(L"Use assets / piece icons", ID_MP4_EXPORT_USE_ASSET_PIECES_CHECK,
-            mp4ExportUseAssetPieces_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
-        // Deliberately no render-time analysis control. Export never starts an engine.
+            mp4ExportUseAssetPieces_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowLinesCheck_ = CreatePopupCheck(L"Show saved principal variations", ID_MP4_EXPORT_SHOW_LINES_CHECK,
-            mp4ExportShowLines_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowLines_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportEmbedPgnCheck_ = CreatePopupCheck(L"Embed PGN / PDN metadata", ID_MP4_EXPORT_EMBED_PGN_CHECK,
-            mp4ExportEmbedPgn_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportEmbedPgn_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowEloAccuracyCheck_ = CreatePopupCheck(L"Show Elo / accuracy", ID_MP4_EXPORT_SHOW_ELO_ACCURACY_CHECK,
-            mp4ExportShowEloAccuracy_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowEloAccuracy_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowEvalBarCheck_ = CreatePopupCheck(L"Include evaluation bar", ID_MP4_EXPORT_SHOW_EVAL_BAR_CHECK,
-            mp4ExportShowEvalBar_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowEvalBar_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowEvalGraphCheck_ = CreatePopupCheck(L"Include 2D evaluation graph", ID_MP4_EXPORT_SHOW_EVAL_GRAPH_CHECK,
-            mp4ExportShowEvalGraph_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowEvalGraph_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowMoveListCheck_ = CreatePopupCheck(L"Include move list with active row", ID_MP4_EXPORT_SHOW_MOVE_LIST_CHECK,
-            mp4ExportShowMoveList_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowMoveList_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowQualitySummaryCheck_ = CreatePopupCheck(L"Include move quality summary", ID_MP4_EXPORT_SHOW_QUALITY_SUMMARY_CHECK,
-            mp4ExportShowQualitySummary_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowQualitySummary_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowArrowsCheck_ = CreatePopupCheck(L"Include saved best-move arrows", ID_MP4_EXPORT_SHOW_ARROWS_CHECK,
-            mp4ExportShowArrows_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowArrows_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportShowBrilliantPathwayCheck_ = CreatePopupCheck(L"Show Brilliant pathway", ID_MP4_EXPORT_SHOW_BRILLIANT_PATHWAY_CHECK,
-            mp4ExportShowBrilliantPathway_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportShowBrilliantPathway_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
+        mp4ExportShowWinnerCheck_ = CreatePopupCheck(L"Show winner / repetition draw", ID_MP4_EXPORT_SHOW_WINNER_CHECK,
+            mp4ExportShowWinner_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
+        mp4ExportFindMoveCheck_ = CreatePopupCheck(L"Find the move countdown", ID_MP4_EXPORT_FIND_MOVE_CHECK,
+            mp4ExportFindMove_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
+        mp4ExportIntroCheck_ = CreatePopupCheck(L"Intro player-versus screen", ID_MP4_EXPORT_INTRO_CHECK,
+            mp4ExportIntro_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportPieceAnimationsCheck_ = CreatePopupCheck(L"Piece animations", ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK,
-            mp4ExportPieceAnimations_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportPieceAnimations_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportSmoothEvalCheck_ = CreatePopupCheck(L"Smooth eval", ID_MP4_EXPORT_SMOOTH_EVAL_CHECK,
-            mp4ExportSmoothEval_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportSmoothEval_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportIncludeAudioCheck_ = CreatePopupCheck(L"Include move / capture audio", ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK,
-            mp4ExportIncludeAudio_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportIncludeAudio_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
         mp4ExportYoutubeShortsCheck_ = CreatePopupCheck(L"YouTube Shorts layout (9:16)", ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK,
-            mp4ExportYoutubeShorts_, checkX, checkStart + checkRow++ * checkStep, 250, 20);
+            mp4ExportYoutubeShorts_, checkX, checkStart + checkRow++ * checkStep, 290, 20);
 
-        CreatePopupLabel(L"Animations are synthesized from the recorded before/after boards. Missing eval, lines, arrows, and quality data are omitted instead of recalculated.",
-            302, 426, 258, 58);
-        CreatePopupLabel(L"Shorts mode uses 1080 x 1920 and vertically stacks the board and analysis panels.",
-            302, 487, 258, 40);
-        CreatePopupLabel(L"Codecs: H.264 video + optional AAC audio (Media Foundation)", 302, 537, 258, 18);
-        CreatePopupLabel(L"Checkers exports preserve PDN moves and any stored 4checkers centipawn analysis.", 302, 561, 258, 32);
+        CreatePopupLabel(L"Find the move uses a 1-based ply number. It pauses immediately before that recorded move, hides arrows/lines, grays the layout, and runs the exact selected countdown.",
+            342, 494, 294, 58);
+        CreatePopupLabel(L"Intro fades from a black player-versus card into the first exported position. Show winner is added only when the export reaches a completed game.",
+            342, 554, 294, 52);
+        CreatePopupLabel(L"Greyboard move time controls Brilliant best-line simulation steps independently of ordinary move hold.",
+            342, 610, 294, 38);
+        CreatePopupLabel(L"Codecs: H.264 video + optional AAC audio (Media Foundation)", 342, 655, 294, 18);
 
         ShowWindow(optionsPopup_, SW_SHOWNORMAL);
         SetWindowPos(optionsPopup_, HWND_TOP, screenPoint.x, screenPoint.y, popupW, popupH, SWP_SHOWWINDOW);
@@ -10258,7 +10325,10 @@ private:
             id == ID_MP4_EXPORT_INCLUDE_AUDIO_CHECK ||
             id == ID_MP4_EXPORT_YOUTUBE_SHORTS_CHECK ||
             id == ID_MP4_EXPORT_PIECE_ANIMATIONS_CHECK ||
-            id == ID_MP4_EXPORT_SMOOTH_EVAL_CHECK)
+            id == ID_MP4_EXPORT_SMOOTH_EVAL_CHECK ||
+            id == ID_MP4_EXPORT_SHOW_WINNER_CHECK ||
+            id == ID_MP4_EXPORT_FIND_MOVE_CHECK ||
+            id == ID_MP4_EXPORT_INTRO_CHECK)
         {
             if (code == BN_CLICKED)
                 CommitMp4ExportPopupState(true);
@@ -12485,7 +12555,6 @@ private:
             DrawHeader();
             DrawMaterialComparison();
             DrawEngineConsole();
-            DrawNamespaceDescription();
             DrawBoardConfigurator();
             DrawEvalBar();
             DrawBoard();
@@ -12515,85 +12584,26 @@ private:
         EndPaint(hwnd_, &ps);
     }
 
-    float MeasureNamespaceDescriptionHeight(
-        const std::wstring& description,
-        float availableWidth) const
-    {
-        if (description.empty() || !dwriteFactory_ || availableWidth <= 1.0f)
-            return 0.0f;
-
-        // Keep this identical to the "Board Configurator" heading font. Unlike
-        // that one-line title, namespace prose is allowed to wrap naturally.
-        ComPtr<IDWriteTextFormat> format;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            13.0f, L"en-us", format.GetAddressOf())))
-        {
-            return 0.0f;
-        }
-
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-
-        ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwriteFactory_->CreateTextLayout(
-            description.c_str(), static_cast<UINT32>(description.size()),
-            format.Get(), std::max(1.0f, availableWidth), 4096.0f,
-            layout.GetAddressOf())))
-        {
-            return 0.0f;
-        }
-
-        DWRITE_TEXT_METRICS metrics{};
-        if (FAILED(layout->GetMetrics(&metrics)))
-            return 0.0f;
-        return std::ceil(metrics.height);
-    }
-
-    void DrawNamespaceDescription()
-    {
-        const std::wstring description = ActiveOptionProfileDescription();
-        if (description.empty() ||
-            namespaceDescriptionRect_.right <= namespaceDescriptionRect_.left ||
-            namespaceDescriptionRect_.bottom <= namespaceDescriptionRect_.top)
-        {
-            return;
-        }
-
-        ComPtr<IDWriteTextFormat> format;
-        if (FAILED(dwriteFactory_->CreateTextFormat(
-            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-            13.0f, L"en-us", format.GetAddressOf())))
-        {
-            return;
-        }
-
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-
-        renderTarget_->DrawText(
-            description.c_str(), static_cast<UINT32>(description.size()),
-            format.Get(), namespaceDescriptionRect_, uiTextBrush_.Get(),
-            D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    }
-
     void UpdateBoardMetrics()
     {
         const D2D1_SIZE_F size = renderTarget_->GetSize();
 
         // The status strip is derived from the actual control-card layout rather
-        // than a hard-coded legacy Y coordinate. Namespace prose receives its own
-        // adaptive reserve before either lower menu is positioned.
+        // than a hard-coded legacy Y coordinate. The top material row receives a
+        // separate reserve and therefore cannot cover the gray status/details line.
         const float padding = 14.0f;
-        const float baseWorkspaceReserve = 38.0f;
+        const float panelContentTop = statusStripBottom_ + 38.0f;
+        const float boardContentTop = statusStripBottom_ + 38.0f;
         const float bottomPadding = 14.0f;
         const float panelGap = 12.0f;
         const float evalGap = 8.0f;
         const float navReserve = 64.0f;
+
+        const float contentBottom = std::max(panelContentTop + 1.0f, size.height - bottomPadding);
+        const float totalContentHeight = std::max(1.0f, contentBottom - panelContentTop);
+
+        logPanelWidth_ = std::min(620.0f, std::max(430.0f, size.width * 0.365f));
+        logPanelLeft_ = std::max(padding + 520.0f, size.width - padding - logPanelWidth_);
 
         const bool showAnalysisPanel =
             AnalysisLineCount() > 0 &&
@@ -12610,167 +12620,77 @@ private:
         const bool showMoveQualityWhyPanel = !FocusedMoveQualityWhyText().empty();
         qualityWhyPanelHeight_ = showMoveQualityWhyPanel ? 36.0f : 0.0f;
 
-        auto layoutLowerWorkspace = [&](float contentTop) {
-            const float contentBottom = std::max(contentTop + 1.0f, size.height - bottomPadding);
-            const float totalContentHeight = std::max(1.0f, contentBottom - contentTop);
+        const float desiredLinesHeight = showAnalysisPanel
+            ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
+            : 0.0f;
+        const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
+        const float qualityWhyReserve = showMoveQualityWhyPanel ? qualityWhyPanelHeight_ + panelGap : 0.0f;
+        const float maxLinesHeight = std::max(0.0f, totalContentHeight - 270.0f - reservedGaps - qualityWhyReserve);
+        analysisLinesPanelHeight_ = showAnalysisPanel
+            ? std::min(desiredLinesHeight, maxLinesHeight)
+            : 0.0f;
 
-            logPanelWidth_ = std::min(620.0f, std::max(430.0f, size.width * 0.365f));
-            logPanelLeft_ = std::max(padding + 520.0f, size.width - padding - logPanelWidth_);
+        logPanelTop_ = panelContentTop;
+        logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ - reservedGaps - qualityWhyReserve;
+        logPanelHeight_ = std::max(230.0f, logPanelHeight_);
 
-            const float desiredLinesHeight = showAnalysisPanel
-                ? std::max(116.0f, 44.0f + static_cast<float>(visibleLineCount) * 21.0f)
-                : 0.0f;
-            const float reservedGaps = showAnalysisPanel ? panelGap : 0.0f;
-            const float qualityWhyReserve = showMoveQualityWhyPanel
-                ? qualityWhyPanelHeight_ + panelGap
-                : 0.0f;
-            const float maxLinesHeight = std::max(
-                0.0f, totalContentHeight - 270.0f - reservedGaps - qualityWhyReserve);
-            analysisLinesPanelHeight_ = showAnalysisPanel
-                ? std::min(desiredLinesHeight, maxLinesHeight)
-                : 0.0f;
+        qualityWhyPanelLeft_ = logPanelLeft_;
+        qualityWhyPanelWidth_ = logPanelWidth_;
+        qualityWhyPanelTop_ = showMoveQualityWhyPanel
+            ? logPanelTop_ + logPanelHeight_ + panelGap
+            : 0.0f;
 
-            logPanelTop_ = contentTop;
-            logPanelHeight_ = totalContentHeight - analysisLinesPanelHeight_ -
-                reservedGaps - qualityWhyReserve;
-            logPanelHeight_ = std::max(230.0f, logPanelHeight_);
+        analysisLinesPanelLeft_ = logPanelLeft_;
+        analysisLinesPanelWidth_ = logPanelWidth_;
+        analysisLinesPanelTop_ = showAnalysisPanel
+            ? logPanelTop_ + logPanelHeight_ + panelGap + qualityWhyReserve
+            : 0.0f;
 
-            qualityWhyPanelLeft_ = logPanelLeft_;
-            qualityWhyPanelWidth_ = logPanelWidth_;
-            qualityWhyPanelTop_ = showMoveQualityWhyPanel
-                ? logPanelTop_ + logPanelHeight_ + panelGap
-                : 0.0f;
+        evalBarWidth_ = 28.0f;
+        const float boardRegionRight = logPanelLeft_ - panelGap;
+        const float boardRegionLeft = padding;
+        const float boardAvailableHeight = std::max(1.0f, contentBottom - boardContentTop - navReserve);
+        const float regionWidth = std::max(1.0f, boardRegionRight - boardRegionLeft);
 
-            analysisLinesPanelLeft_ = logPanelLeft_;
-            analysisLinesPanelWidth_ = logPanelWidth_;
-            analysisLinesPanelTop_ = showAnalysisPanel
-                ? logPanelTop_ + logPanelHeight_ + panelGap + qualityWhyReserve
-                : 0.0f;
+        // Keep the eval bar attached to the board. The available region is divided
+        // into the restored engine console, eval bar + bubble reserve, board, and
+        // the new Board Configurator. At narrow widths the board is reduced by full
+        // square increments rather than letting either side panel overlap it.
+        const float consoleMin = 138.0f;
+        const float evalLabelReserve = 50.0f;
+        const float configuratorGap = 12.0f;
+        const float configuratorMin = 218.0f;
+        const float configuratorDesired = std::min(300.0f, std::max(configuratorMin, size.width * 0.17f));
+        const float maxBoardWidth = std::max(8.0f,
+            regionWidth - consoleMin - evalLabelReserve - evalBarWidth_ - evalGap -
+            configuratorGap - configuratorMin);
+        squareSize_ = std::max(1.0f,
+            std::floor(std::min(maxBoardWidth, boardAvailableHeight) / 8.0f));
+        boardSize_ = squareSize_ * 8.0f;
 
-            evalBarWidth_ = 28.0f;
-            const float boardRegionRight = logPanelLeft_ - panelGap;
-            const float boardRegionLeft = padding;
-            const float boardAvailableHeight = std::max(
-                1.0f, contentBottom - contentTop - navReserve);
-            const float regionWidth = std::max(
-                1.0f, boardRegionRight - boardRegionLeft);
+        float remainingForSidePanels = regionWidth - evalLabelReserve - evalBarWidth_ -
+            evalGap - boardSize_ - configuratorGap;
+        boardConfiguratorWidth_ = std::min(configuratorDesired,
+            std::max(configuratorMin, remainingForSidePanels - consoleMin));
+        consolePanelWidth_ = std::max(0.0f, remainingForSidePanels - boardConfiguratorWidth_);
 
-            // Keep the eval bar attached to the board. The available region is divided
-            // into the restored engine console, eval bar + bubble reserve, board, and
-            // Board Configurator. At narrow widths the board is reduced by full square
-            // increments rather than letting either side panel overlap it.
-            const float consoleMin = 138.0f;
-            const float evalLabelReserve = 50.0f;
-            const float configuratorGap = 12.0f;
-            const float configuratorMin = 218.0f;
-            const float configuratorDesired = std::min(
-                300.0f, std::max(configuratorMin, size.width * 0.17f));
-            const float maxBoardWidth = std::max(8.0f,
-                regionWidth - consoleMin - evalLabelReserve - evalBarWidth_ -
-                evalGap - configuratorGap - configuratorMin);
-            squareSize_ = std::max(1.0f,
-                std::floor(std::min(maxBoardWidth, boardAvailableHeight) / 8.0f));
-            boardSize_ = squareSize_ * 8.0f;
+        consolePanelLeft_ = boardRegionLeft;
+        consolePanelTop_ = std::floor(
+            boardContentTop + (boardAvailableHeight - boardSize_) * 0.5f);
+        consolePanelHeight_ = boardSize_;
+        consolePanelVisible_ = consolePanelWidth_ >= consoleMin && consolePanelHeight_ >= 120.0f;
 
-            float remainingForSidePanels = regionWidth - evalLabelReserve -
-                evalBarWidth_ - evalGap - boardSize_ - configuratorGap;
-            boardConfiguratorWidth_ = std::min(configuratorDesired,
-                std::max(configuratorMin, remainingForSidePanels - consoleMin));
-            consolePanelWidth_ = std::max(
-                0.0f, remainingForSidePanels - boardConfiguratorWidth_);
+        evalBarLeft_ = boardRegionLeft + consolePanelWidth_ + evalLabelReserve;
+        boardLeft_ = evalBarLeft_ + evalBarWidth_ + evalGap;
+        boardTop_ = consolePanelTop_;
+        evalBarTop_ = boardTop_;
+        evalBarHeight_ = boardSize_;
 
-            consolePanelLeft_ = boardRegionLeft;
-            consolePanelTop_ = std::floor(
-                contentTop + (boardAvailableHeight - boardSize_) * 0.5f);
-            consolePanelHeight_ = boardSize_;
-            consolePanelVisible_ =
-                consolePanelWidth_ >= consoleMin && consolePanelHeight_ >= 120.0f;
-
-            evalBarLeft_ = boardRegionLeft + consolePanelWidth_ + evalLabelReserve;
-            boardLeft_ = evalBarLeft_ + evalBarWidth_ + evalGap;
-            boardTop_ = consolePanelTop_;
-            evalBarTop_ = boardTop_;
-            evalBarHeight_ = boardSize_;
-
-            boardConfiguratorLeft_ = boardLeft_ + boardSize_ + configuratorGap;
-            boardConfiguratorTop_ = boardTop_;
-            boardConfiguratorHeight_ = boardSize_;
-            boardConfiguratorVisible_ =
-                boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 400.0f;
-            };
-
-        namespaceDescriptionRect_ = D2D1::RectF(0.0f, 0.0f, 0.0f, 0.0f);
-        float workspaceTop = statusStripBottom_ + baseWorkspaceReserve;
-        layoutLowerWorkspace(workspaceTop);
-
-        const std::wstring namespaceDescription = ActiveOptionProfileDescription();
-        if (!namespaceDescription.empty())
-        {
-            // The requested horizontal span starts 40 pixels to the right of the
-            // board's top-right edge and ends at the analysis dashboard's right edge.
-            // That span affects wrapping/height only; it does not anchor the text to
-            // either menu's internal header.
-            auto descriptionBounds = [&]() {
-                const float left = boardLeft_ + boardSize_ + 40.0f;
-                const float right = logPanelLeft_ + logPanelWidth_;
-                return std::pair<float, float>{ left, right };
-                };
-
-            auto bounds = descriptionBounds();
-            float descriptionLeft = bounds.first;
-            float descriptionRight = bounds.second;
-            if (descriptionRight > descriptionLeft + 24.0f)
-            {
-                float descriptionHeight = MeasureNamespaceDescriptionHeight(
-                    namespaceDescription, descriptionRight - descriptionLeft);
-
-                // A short one-line description fits the existing black-space reserve.
-                // Longer text grows the reserve downward, keeping both lower menus
-                // completely below it. Preserve at least 230 pixels for the dashboard.
-                const float maximumReserve = std::max(
-                    baseWorkspaceReserve,
-                    size.height - statusStripBottom_ - bottomPadding - 230.0f);
-                float descriptionReserve = std::min(
-                    maximumReserve,
-                    std::max(baseWorkspaceReserve, descriptionHeight + 16.0f));
-                workspaceTop = statusStripBottom_ + descriptionReserve;
-                layoutLowerWorkspace(workspaceTop);
-
-                // Re-measure after the final board/configurator width is known. This
-                // catches the rare resize where one word moves to a new line.
-                bounds = descriptionBounds();
-                descriptionLeft = bounds.first;
-                descriptionRight = bounds.second;
-                if (descriptionRight > descriptionLeft + 24.0f)
-                {
-                    descriptionHeight = MeasureNamespaceDescriptionHeight(
-                        namespaceDescription, descriptionRight - descriptionLeft);
-                    const float correctedReserve = std::min(
-                        maximumReserve,
-                        std::max(baseWorkspaceReserve, descriptionHeight + 16.0f));
-                    if (std::abs(correctedReserve - descriptionReserve) > 0.5f)
-                    {
-                        descriptionReserve = correctedReserve;
-                        workspaceTop = statusStripBottom_ + descriptionReserve;
-                        layoutLowerWorkspace(workspaceTop);
-                        bounds = descriptionBounds();
-                        descriptionLeft = bounds.first;
-                        descriptionRight = bounds.second;
-                        descriptionHeight = MeasureNamespaceDescriptionHeight(
-                            namespaceDescription, descriptionRight - descriptionLeft);
-                    }
-
-                    const float descriptionDrawHeight = std::min(
-                        descriptionHeight, std::max(0.0f, descriptionReserve - 8.0f));
-                    const float descriptionTop = statusStripBottom_ +
-                        std::max(0.0f,
-                            (descriptionReserve - descriptionDrawHeight) * 0.5f);
-                    namespaceDescriptionRect_ = D2D1::RectF(
-                        descriptionLeft, descriptionTop,
-                        descriptionRight, descriptionTop + descriptionDrawHeight);
-                }
-            }
-        }
+        boardConfiguratorLeft_ = boardLeft_ + boardSize_ + configuratorGap;
+        boardConfiguratorTop_ = boardTop_;
+        boardConfiguratorHeight_ = boardSize_;
+        boardConfiguratorVisible_ =
+            boardConfiguratorWidth_ >= 190.0f && boardConfiguratorHeight_ >= 400.0f;
 
         LayoutBoardConfiguratorControls();
         LayoutMoveNavButtons();
@@ -14448,10 +14368,61 @@ private:
 
         const std::wstring title = L"Evaluation graph";
         const std::wstring value = DashboardEvaluationText();
+        const std::wstring profileDescription = ActiveOptionProfileDescription();
+
+        float titleRight = card.left + 138.0f;
+        ComPtr<IDWriteTextLayout> titleLayout;
+        if (SUCCEEDED(dwriteFactory_->CreateTextLayout(
+            title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
+            std::max(1.0f, card.right - card.left), 26.0f,
+            titleLayout.GetAddressOf())))
+        {
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(titleLayout->GetMetrics(&metrics)))
+                titleRight = card.left + 12.0f + metrics.widthIncludingTrailingWhitespace;
+        }
 
         renderTarget_->DrawText(title.c_str(), static_cast<UINT32>(title.size()), titleFormat,
             D2D1::RectF(card.left + 12.0f, card.top + 7.0f,
                 card.right - 110.0f, card.top + 31.0f), uiTextBrush_.Get());
+
+        // The namespace description occupies only the black header strip above
+        // the graph. Its left edge begins 20 px after the measured title and its
+        // right edge stops before the current evaluation value. The font shrinks
+        // to fit long descriptions and uses ellipsis only at the minimum size.
+        const float descriptionLeft = titleRight + 20.0f;
+        const float descriptionRight = card.right - 112.0f;
+        if (!profileDescription.empty() && descriptionRight > descriptionLeft + 24.0f)
+        {
+            const float availableWidth = descriptionRight - descriptionLeft;
+            ComPtr<IDWriteTextFormat> descriptionFormat =
+                CreateFittedDashboardTextFormat(
+                    profileDescription, availableWidth, 26.0f,
+                    11.5f, 7.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+            if (descriptionFormat)
+            {
+                descriptionFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                descriptionFormat->SetParagraphAlignment(
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                descriptionFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+                DWRITE_TRIMMING trimming{};
+                trimming.granularity = DWRITE_TRIMMING_GRANULARITY_CHARACTER;
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(
+                    descriptionFormat.Get(), ellipsis.GetAddressOf())))
+                {
+                    descriptionFormat->SetTrimming(&trimming, ellipsis.Get());
+                }
+                renderTarget_->DrawText(
+                    profileDescription.c_str(),
+                    static_cast<UINT32>(profileDescription.size()),
+                    descriptionFormat.Get(),
+                    D2D1::RectF(descriptionLeft, card.top + 4.0f,
+                        descriptionRight, card.top + 31.0f),
+                    mutedBrush);
+            }
+        }
 
         ComPtr<IDWriteTextFormat> valueFormat;
         if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
@@ -31961,6 +31932,295 @@ private:
         frames.swap(expanded);
     }
 
+    static void ClearMp4PresentationMoveHints(GifExportFrame& frame)
+    {
+        frame.animationActive = false;
+        frame.animationProgress = 1.0f;
+        frame.animationPath.clear();
+        frame.smoothEvalTween = false;
+        frame.from = {};
+        frame.to = {};
+        frame.playedUci.clear();
+        frame.hasSuggestedArrow = false;
+        frame.suggestedArrowFrom = {};
+        frame.suggestedArrowTo = {};
+        frame.topLineTexts.clear();
+        frame.topLinePvs.clear();
+        frame.brilliantWhyText.clear();
+        frame.blunderWhyText.clear();
+        frame.blunderLinePv.clear();
+        frame.brilliantSimulationLineText.clear();
+        frame.brilliantPathway = false;
+        frame.isBrilliantPathwayReturn = false;
+        frame.brilliantPathwayFinal = false;
+        frame.brilliantPathwayStep = 0;
+        frame.brilliantPathwayStepCount = 0;
+        frame.qualityKind = MoveQualityKind::None;
+        frame.timingQualityKind = MoveQualityKind::None;
+        frame.engineTopMove = false;
+        frame.hasQualityMarker = false;
+        frame.finalGameFrame = false;
+        frame.resultStatusText.clear();
+        frame.mp4PresentationKind = Mp4PresentationKind::None;
+        frame.mp4PresentationProgress = 0.0;
+        frame.mp4PresentationSecondsRemaining = 0;
+        frame.mp4PresentationTotalSeconds = 0;
+        frame.mp4ExplicitHoldMs = 0;
+        frame.mp4ExplicitRepeatFrames = 0;
+        frame.mp4PresentationText.clear();
+        frame.mp4PresentationSubtext.clear();
+        frame.mp4PresentationFooterText.clear();
+        frame.holdMultiplier = 1.0;
+        frame.timingHoldMultiplier = 1.0;
+    }
+
+    std::wstring Mp4WinnerPresentationText() const
+    {
+        PieceColor winner = gameWinner_;
+        if (winner == PieceColor::None)
+        {
+            const std::string result = CurrentPgnResult();
+            if (result == "1-0")
+                winner = PieceColor::White;
+            else if (result == "0-1")
+                winner = PieceColor::Black;
+        }
+
+        if (winner == PieceColor::White)
+            return Utf8ToWide(ExportPlayerNameForRender(PieceColor::White)) + L" (White) won";
+        if (winner == PieceColor::Black)
+            return Utf8ToWide(ExportPlayerNameForRender(PieceColor::Black)) + L" (Black) won";
+
+        // The requested audience-facing fallback is deliberately consistent for
+        // every no-winner result. Checkers Majority wins resolve to 1-0/0-1, so
+        // those still show the named winning player instead of this draw text.
+        return L"Draw by repetition";
+    }
+
+    Mp4PresentationInsertStats InsertMp4PresentationFrames(
+        std::vector<GifExportFrame>& frames,
+        int& startFrame,
+        int& endFrame,
+        int selectedStartPly,
+        int selectedEndPly) const
+    {
+        Mp4PresentationInsertStats stats;
+        if (frames.empty())
+            return stats;
+
+        startFrame = ClampInt(startFrame, 0, static_cast<int>(frames.size()) - 1);
+        endFrame = ClampInt(endFrame, startFrame, static_cast<int>(frames.size()) - 1);
+
+        const int outputFps = ClampInt(mp4ExportFps_, 1, 120);
+        const int effectFps = std::min(30, outputFps);
+
+        auto presentationBase = [&](const GifExportFrame& source) {
+            GifExportFrame frame = source;
+            ClearMp4PresentationMoveHints(frame);
+            return frame;
+            };
+
+        if (mp4ExportIntro_)
+        {
+            GifExportFrame base = presentationBase(frames[static_cast<size_t>(startFrame)]);
+            const int initialClockMs = ClockInputMsNoWrite();
+            const std::wstring clockText = initialClockMs > 0
+                ? std::to_wstring((initialClockMs + 999) / 1000) + L" seconds"
+                : L"Infinite time";
+
+            constexpr double kIntroDurationSeconds = 2.4;
+            const int introFrameCount = std::max(2,
+                static_cast<int>(std::llround(
+                    kIntroDurationSeconds * effectFps)));
+            const int introOutputFrameCount = std::max(1,
+                static_cast<int>(std::llround(
+                    kIntroDurationSeconds * outputFps)));
+            std::vector<GifExportFrame> introFrames;
+            introFrames.reserve(static_cast<size_t>(introFrameCount));
+            for (int i = 0; i < introFrameCount; ++i)
+            {
+                GifExportFrame intro = base;
+                intro.mp4PresentationKind = Mp4PresentationKind::Intro;
+                intro.mp4PresentationProgress =
+                    static_cast<double>(i + 1) / static_cast<double>(introFrameCount);
+                const int outputEnd = static_cast<int>(
+                    (static_cast<long long>(i + 1) * introOutputFrameCount) /
+                    introFrameCount);
+                const int outputBegin = static_cast<int>(
+                    (static_cast<long long>(i) * introOutputFrameCount) /
+                    introFrameCount);
+                intro.mp4ExplicitRepeatFrames =
+                    std::max(1, outputEnd - outputBegin);
+                intro.mp4PresentationText =
+                    Utf8ToWide(ExportPlayerNameForRender(PieceColor::White)) + L" (White)";
+                intro.mp4PresentationSubtext =
+                    Utf8ToWide(ExportPlayerNameForRender(PieceColor::Black)) + L" (Black)";
+                intro.mp4PresentationFooterText = clockText;
+                introFrames.push_back(std::move(intro));
+            }
+
+            frames.insert(frames.begin() + startFrame,
+                std::make_move_iterator(introFrames.begin()),
+                std::make_move_iterator(introFrames.end()));
+            stats.introFrames = introFrameCount;
+            endFrame += introFrameCount;
+        }
+
+        if (mp4ExportFindMove_)
+        {
+            const int targetPly = mp4ExportFindMoveNumber_;
+            const bool targetInSelectedRange =
+                targetPly >= std::max(1, selectedStartPly) &&
+                targetPly <= selectedEndPly;
+            int targetFrame = -1;
+            if (targetInSelectedRange)
+            {
+                const int targetHistoryIndex = targetPly - 1;
+                for (int i = startFrame; i <= endFrame &&
+                    i < static_cast<int>(frames.size()); ++i)
+                {
+                    const GifExportFrame& candidate = frames[static_cast<size_t>(i)];
+                    if (candidate.mp4PresentationKind == Mp4PresentationKind::None &&
+                        candidate.historyIndex == targetHistoryIndex)
+                    {
+                        targetFrame = i;
+                        break;
+                    }
+                }
+            }
+
+            if (!targetInSelectedRange || targetFrame < 0)
+            {
+                stats.findMoveOutsideRange = true;
+            }
+            else
+            {
+                const int targetHistoryIndex = targetPly - 1;
+                int baseFrameIndex = -1;
+                for (int i = targetFrame - 1; i >= 0; --i)
+                {
+                    const GifExportFrame& candidate = frames[static_cast<size_t>(i)];
+                    if (candidate.mp4PresentationKind == Mp4PresentationKind::None &&
+                        !candidate.animationActive && !candidate.brilliantPathway &&
+                        candidate.historyIndex < targetHistoryIndex)
+                    {
+                        baseFrameIndex = i;
+                        break;
+                    }
+                }
+
+                GifExportFrame base;
+                if (baseFrameIndex >= 0)
+                {
+                    base = presentationBase(frames[static_cast<size_t>(baseFrameIndex)]);
+                }
+                else
+                {
+                    const GifExportFrame& target =
+                        frames[static_cast<size_t>(targetFrame)];
+                    base = presentationBase(target);
+                    base.board = target.boardBefore;
+                    base.boardBefore = target.boardBefore;
+                    base.animationBaseBoard = target.boardBefore;
+                    base.turn = target.mover;
+                    base.fen = target.beforeFen;
+                    base.historyIndex = targetHistoryIndex - 1;
+                    base.caption = L"Position before move " +
+                        std::to_wstring(targetPly);
+                    base.turnStatusText = TurnStatusForColor(base.turn);
+                }
+
+                const int totalSeconds = ClampInt(
+                    mp4ExportFindMoveSeconds_, 1, 60);
+                const int findFrameCount = std::max(1,
+                    totalSeconds * effectFps);
+                const int findOutputFrameCount = std::max(1,
+                    totalSeconds * outputFps);
+                std::vector<GifExportFrame> findFrames;
+                findFrames.reserve(static_cast<size_t>(findFrameCount));
+                for (int i = 0; i < findFrameCount; ++i)
+                {
+                    GifExportFrame prompt = base;
+                    const double progress =
+                        static_cast<double>(i + 1) /
+                        static_cast<double>(findFrameCount);
+                    prompt.mp4PresentationKind =
+                        Mp4PresentationKind::FindMove;
+                    prompt.mp4PresentationProgress = progress;
+                    prompt.mp4PresentationTotalSeconds = totalSeconds;
+                    prompt.mp4PresentationSecondsRemaining = std::max(1,
+                        static_cast<int>(std::ceil(
+                            static_cast<double>(totalSeconds) *
+                            (1.0 - static_cast<double>(i) /
+                                static_cast<double>(findFrameCount)))));
+                    const int outputEnd = static_cast<int>(
+                        (static_cast<long long>(i + 1) *
+                            findOutputFrameCount) / findFrameCount);
+                    const int outputBegin = static_cast<int>(
+                        (static_cast<long long>(i) *
+                            findOutputFrameCount) / findFrameCount);
+                    prompt.mp4ExplicitRepeatFrames =
+                        std::max(1, outputEnd - outputBegin);
+                    prompt.mp4PresentationText = L"Find the best move";
+                    prompt.mp4PresentationFooterText =
+                        L"Move " + std::to_wstring(targetPly);
+                    findFrames.push_back(std::move(prompt));
+                }
+
+                frames.insert(frames.begin() + targetFrame,
+                    std::make_move_iterator(findFrames.begin()),
+                    std::make_move_iterator(findFrames.end()));
+                stats.findMoveFrames = findFrameCount;
+                endFrame += findFrameCount;
+            }
+        }
+
+        if (mp4ExportShowWinner_)
+        {
+            const int maxPly = static_cast<int>(history_.size());
+            if (!gameOver_ || selectedEndPly != maxPly)
+            {
+                stats.winnerUnavailable = true;
+            }
+            else
+            {
+                int baseFrameIndex = -1;
+                for (int i = endFrame; i >= startFrame; --i)
+                {
+                    const GifExportFrame& candidate =
+                        frames[static_cast<size_t>(i)];
+                    if (candidate.mp4PresentationKind ==
+                        Mp4PresentationKind::None &&
+                        !candidate.animationActive &&
+                        !candidate.brilliantPathway)
+                    {
+                        baseFrameIndex = i;
+                        break;
+                    }
+                }
+                if (baseFrameIndex < 0)
+                    baseFrameIndex = endFrame;
+
+                GifExportFrame winner = presentationBase(
+                    frames[static_cast<size_t>(baseFrameIndex)]);
+                winner.mp4PresentationKind = Mp4PresentationKind::Winner;
+                winner.mp4PresentationProgress = 1.0;
+                winner.mp4PresentationText = Mp4WinnerPresentationText();
+                winner.mp4ExplicitHoldMs = ClampInt(
+                    mp4ExportFinalDelayMs_, 10, 60000);
+                winner.finalGameFrame = true;
+                winner.resultStatusText = winner.mp4PresentationText;
+                frames.insert(frames.begin() + endFrame + 1,
+                    std::move(winner));
+                ++endFrame;
+                stats.winnerFrames = 1;
+            }
+        }
+
+        return stats;
+    }
+
+
     static std::string ExportLowerAscii(std::string value)
     {
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
@@ -34000,7 +34260,8 @@ private:
             // Explanatory Brilliant branches and synthetic animation frames do not
             // create extra x-axis plies. A smooth-eval tween instead moves the
             // active point at the real move's existing x coordinate.
-            if (!frame.brilliantPathway && !frame.animationActive)
+            if (!frame.brilliantPathway && !frame.animationActive &&
+                frame.mp4PresentationKind == Mp4PresentationKind::None)
                 graphFrames.push_back(&frame);
         }
         if (graphFrames.empty())
@@ -34135,6 +34396,7 @@ private:
         for (const GifExportFrame& frame : frames)
         {
             if (frame.historyIndex < 0 || frame.animationActive || frame.brilliantPathway ||
+                frame.mp4PresentationKind != Mp4PresentationKind::None ||
                 !frame.hasQualityMarker)
                 continue;
             const int index = QualityStatsIndex(frame.qualityKind);
@@ -34258,6 +34520,7 @@ private:
                 for (const GifExportFrame& candidate : frames)
                 {
                     if (!candidate.brilliantPathway && !candidate.animationActive &&
+                        candidate.mp4PresentationKind == Mp4PresentationKind::None &&
                         candidate.historyIndex == historyIndex)
                     {
                         exportFrame = &candidate;
@@ -34328,6 +34591,382 @@ private:
             GifDrawCenteredText(dc, text, rowRect, textFont,
                 i < static_cast<int>(frame.topLineTexts.size()) ? RGB(213, 236, 218) : RGB(155, 161, 167),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+    }
+
+
+    static void Mp4GrayscaleBitmap(void* bits, UINT width, UINT height)
+    {
+        if (!bits || width == 0 || height == 0)
+            return;
+        BYTE* pixels = static_cast<BYTE*>(bits);
+        const size_t pixelCount =
+            static_cast<size_t>(width) * static_cast<size_t>(height);
+        for (size_t i = 0; i < pixelCount; ++i)
+        {
+            BYTE* pixel = pixels + i * 4u;
+            const int gray =
+                (static_cast<int>(pixel[2]) * 77 +
+                    static_cast<int>(pixel[1]) * 150 +
+                    static_cast<int>(pixel[0]) * 29) >> 8;
+            pixel[0] = static_cast<BYTE>(gray);
+            pixel[1] = static_cast<BYTE>(gray);
+            pixel[2] = static_cast<BYTE>(gray);
+        }
+    }
+
+    static void Mp4AlphaFillRect(
+        HDC dc,
+        const RECT& rect,
+        COLORREF color,
+        BYTE alpha)
+    {
+        if (!dc || rect.right <= rect.left || rect.bottom <= rect.top ||
+            alpha == 0)
+        {
+            return;
+        }
+        if (alpha >= 250)
+        {
+            GifFillRect(dc, rect.left, rect.top, rect.right, rect.bottom,
+                color);
+            return;
+        }
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = 1;
+        info.bmiHeader.biHeight = -1;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bitmap = CreateDIBSection(
+            dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        HDC sourceDc = CreateCompatibleDC(dc);
+        if (!bitmap || !sourceDc || !bits)
+        {
+            if (sourceDc)
+                DeleteDC(sourceDc);
+            if (bitmap)
+                DeleteObject(bitmap);
+            return;
+        }
+
+        BYTE* pixel = static_cast<BYTE*>(bits);
+        pixel[0] = GetBValue(color);
+        pixel[1] = GetGValue(color);
+        pixel[2] = GetRValue(color);
+        pixel[3] = 255;
+        HGDIOBJ oldBitmap = SelectObject(sourceDc, bitmap);
+
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = alpha;
+        blend.AlphaFormat = 0;
+        AlphaBlend(dc,
+            rect.left, rect.top,
+            rect.right - rect.left, rect.bottom - rect.top,
+            sourceDc, 0, 0, 1, 1, blend);
+
+        SelectObject(sourceDc, oldBitmap);
+        DeleteDC(sourceDc);
+        DeleteObject(bitmap);
+    }
+
+    static HFONT Mp4CreateFittedFont(
+        HDC dc,
+        const std::wstring& text,
+        int maximumPx,
+        int minimumPx,
+        int availableWidth,
+        int weight)
+    {
+        maximumPx = std::max(1, maximumPx);
+        minimumPx = ClampInt(minimumPx, 1, maximumPx);
+        availableWidth = std::max(1, availableWidth);
+        for (int px = maximumPx; px >= minimumPx; --px)
+        {
+            HFONT font = CreateFontW(
+                -px, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            if (!font)
+                continue;
+
+            HGDIOBJ oldFont = SelectObject(dc, font);
+            SIZE measured{};
+            const BOOL ok = text.empty() ||
+                GetTextExtentPoint32W(dc, text.c_str(),
+                    static_cast<int>(text.size()), &measured);
+            SelectObject(dc, oldFont);
+            if (ok && (text.empty() || measured.cx <= availableWidth))
+                return font;
+            DeleteObject(font);
+        }
+
+        return CreateFontW(
+            -minimumPx, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    }
+
+    void Mp4DrawPresentationOverlay(
+        HDC dc,
+        void* bitmapBits,
+        UINT rasterWidth,
+        UINT rasterHeight,
+        int width,
+        int height,
+        const GifExportFrame& frame) const
+    {
+        if (!dc || frame.mp4PresentationKind ==
+            Mp4PresentationKind::None)
+        {
+            return;
+        }
+
+        const double progress = std::max(0.0,
+            std::min(1.0, frame.mp4PresentationProgress));
+        RECT full{ 0, 0, width, height };
+
+        if (frame.mp4PresentationKind ==
+            Mp4PresentationKind::Intro)
+        {
+            constexpr double kFadeStart = 0.68;
+            const double fade = progress <= kFadeStart
+                ? 0.0
+                : std::min(1.0,
+                    (progress - kFadeStart) / (1.0 - kFadeStart));
+            const BYTE blackAlpha = static_cast<BYTE>(
+                std::llround(255.0 * (1.0 - fade)));
+            Mp4AlphaFillRect(dc, full, RGB(0, 0, 0), blackAlpha);
+
+            const int brightness = ClampInt(
+                static_cast<int>(std::llround(255.0 * (1.0 - fade))),
+                0, 255);
+            if (brightness > 5)
+            {
+                HFONT nameFont = Mp4CreateFittedFont(
+                    dc, frame.mp4PresentationText,
+                    std::max(34, height / 16), 24,
+                    static_cast<int>(width * 0.80), FW_SEMIBOLD);
+                HFONT versusFont = CreateFontW(
+                    -std::max(24, height / 28), 0, 0, 0, FW_NORMAL,
+                    FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                    L"Segoe UI");
+                HFONT clockFont = CreateFontW(
+                    -std::max(22, height / 32), 0, 0, 0, FW_NORMAL,
+                    FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+                    L"Segoe UI");
+
+                const COLORREF primary = RGB(
+                    brightness, brightness, brightness);
+                const COLORREF secondary = RGB(
+                    brightness * 4 / 5,
+                    brightness * 4 / 5,
+                    brightness * 4 / 5);
+                RECT whiteRect{
+                    static_cast<int>(width * 0.10),
+                    static_cast<int>(height * 0.18),
+                    static_cast<int>(width * 0.90),
+                    static_cast<int>(height * 0.34)
+                };
+                RECT versusRect{
+                    static_cast<int>(width * 0.10),
+                    static_cast<int>(height * 0.35),
+                    static_cast<int>(width * 0.90),
+                    static_cast<int>(height * 0.47)
+                };
+                RECT blackRect{
+                    static_cast<int>(width * 0.10),
+                    static_cast<int>(height * 0.48),
+                    static_cast<int>(width * 0.90),
+                    static_cast<int>(height * 0.64)
+                };
+                RECT clockRect{
+                    static_cast<int>(width * 0.10),
+                    static_cast<int>(height * 0.70),
+                    static_cast<int>(width * 0.90),
+                    static_cast<int>(height * 0.82)
+                };
+                GifDrawCenteredText(dc,
+                    frame.mp4PresentationText,
+                    whiteRect, nameFont, primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                    DT_END_ELLIPSIS);
+                GifDrawCenteredText(dc, L"versus",
+                    versusRect, versusFont, secondary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                GifDrawCenteredText(dc,
+                    frame.mp4PresentationSubtext,
+                    blackRect, nameFont, primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                    DT_END_ELLIPSIS);
+                GifDrawCenteredText(dc,
+                    frame.mp4PresentationFooterText,
+                    clockRect, clockFont, secondary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                if (clockFont)
+                    DeleteObject(clockFont);
+                if (versusFont)
+                    DeleteObject(versusFont);
+                if (nameFont)
+                    DeleteObject(nameFont);
+            }
+            return;
+        }
+
+        if (frame.mp4PresentationKind ==
+            Mp4PresentationKind::FindMove)
+        {
+            GdiFlush();
+            Mp4GrayscaleBitmap(bitmapBits, rasterWidth, rasterHeight);
+            Mp4AlphaFillRect(dc, full, RGB(15, 15, 15), 72);
+
+            const int totalSeconds = std::max(
+                1, frame.mp4PresentationTotalSeconds);
+            const double titleFadeRatio = std::min(
+                0.45, 0.70 / static_cast<double>(totalSeconds));
+            const double titleVisibility = titleFadeRatio <= 0.0
+                ? 0.0
+                : std::max(0.0,
+                    1.0 - progress / titleFadeRatio);
+            const int titleBrightness = ClampInt(
+                static_cast<int>(std::llround(
+                    255.0 * titleVisibility)), 0, 255);
+            if (titleBrightness > 4)
+            {
+                HFONT promptFont = Mp4CreateFittedFont(
+                    dc, frame.mp4PresentationText,
+                    std::max(38, height / 15), 26,
+                    static_cast<int>(width * 0.82), FW_BOLD);
+                RECT promptRect{
+                    static_cast<int>(width * 0.09),
+                    static_cast<int>(height * 0.12),
+                    static_cast<int>(width * 0.91),
+                    static_cast<int>(height * 0.30)
+                };
+                GifDrawCenteredText(dc,
+                    frame.mp4PresentationText,
+                    promptRect, promptFont,
+                    RGB(titleBrightness, titleBrightness,
+                        titleBrightness),
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                    DT_END_ELLIPSIS);
+                if (promptFont)
+                    DeleteObject(promptFont);
+            }
+
+            const int timerSize = ClampInt(
+                std::min(width, height) / 8, 94,
+                height > width ? 154 : 132);
+            const int timerMargin = std::max(24, width / 45);
+            RECT timerRect{
+                width - timerMargin - timerSize,
+                timerMargin,
+                width - timerMargin,
+                timerMargin + timerSize
+            };
+            HGDIOBJ oldBrush = SelectObject(
+                dc, GetStockObject(DC_BRUSH));
+            HGDIOBJ oldPen = SelectObject(
+                dc, GetStockObject(NULL_PEN));
+            SetDCBrushColor(dc, RGB(24, 24, 24));
+            Ellipse(dc, timerRect.left, timerRect.top,
+                timerRect.right, timerRect.bottom);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+
+            HPEN ringPen = CreatePen(
+                PS_SOLID, std::max(5, timerSize / 18),
+                RGB(92, 92, 92));
+            HGDIOBJ previousPen = SelectObject(dc, ringPen);
+            HGDIOBJ previousBrush = SelectObject(
+                dc, GetStockObject(NULL_BRUSH));
+            Ellipse(dc, timerRect.left + 4, timerRect.top + 4,
+                timerRect.right - 4, timerRect.bottom - 4);
+            SelectObject(dc, previousBrush);
+            SelectObject(dc, previousPen);
+            DeleteObject(ringPen);
+
+            const int cx = (timerRect.left + timerRect.right) / 2;
+            const int cy = (timerRect.top + timerRect.bottom) / 2;
+            const int radius = std::max(8, timerSize / 2 - 8);
+            const double startDegrees = -90.0 + progress * 720.0;
+            const double sweepDegrees =
+                std::max(12.0, 348.0 * (1.0 - progress));
+            constexpr double kPi = 3.14159265358979323846;
+            auto pointAt = [&](double degrees) {
+                const double radians = degrees * kPi / 180.0;
+                return POINT{
+                    cx + static_cast<int>(std::llround(
+                        std::cos(radians) * radius)),
+                    cy + static_cast<int>(std::llround(
+                        std::sin(radians) * radius))
+                };
+                };
+            const POINT startPoint = pointAt(startDegrees);
+            const POINT endPoint = pointAt(
+                startDegrees + sweepDegrees);
+            HPEN activePen = CreatePen(
+                PS_SOLID, std::max(7, timerSize / 15),
+                RGB(242, 242, 242));
+            previousPen = SelectObject(dc, activePen);
+            const int oldDirection = SetArcDirection(dc, AD_CLOCKWISE);
+            Arc(dc,
+                cx - radius, cy - radius,
+                cx + radius, cy + radius,
+                startPoint.x, startPoint.y,
+                endPoint.x, endPoint.y);
+            SetArcDirection(dc, oldDirection);
+            SelectObject(dc, previousPen);
+            DeleteObject(activePen);
+
+            const std::wstring secondsText =
+                std::to_wstring(std::max(
+                    1, frame.mp4PresentationSecondsRemaining));
+            HFONT timerFont = Mp4CreateFittedFont(
+                dc, secondsText, std::max(30, timerSize / 2),
+                22, timerSize - 24, FW_BOLD);
+            GifDrawCenteredText(dc, secondsText,
+                timerRect, timerFont, RGB(248, 248, 248),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            if (timerFont)
+                DeleteObject(timerFont);
+            return;
+        }
+
+        if (frame.mp4PresentationKind ==
+            Mp4PresentationKind::Winner)
+        {
+            const int stripTop = height > width
+                ? static_cast<int>(height * 0.71)
+                : static_cast<int>(height * 0.79);
+            RECT strip{ 0, stripTop, width, height };
+            Mp4AlphaFillRect(dc, strip, RGB(0, 0, 0), 226);
+            HFONT winnerFont = Mp4CreateFittedFont(
+                dc, frame.mp4PresentationText,
+                std::max(42, height / 13), 26,
+                static_cast<int>(width * 0.90), FW_BOLD);
+            RECT textRect{
+                static_cast<int>(width * 0.05),
+                stripTop + std::max(8, height / 100),
+                static_cast<int>(width * 0.95),
+                height - std::max(8, height / 100)
+            };
+            GifDrawCenteredText(dc,
+                frame.mp4PresentationText,
+                textRect, winnerFont, RGB(250, 250, 250),
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                DT_END_ELLIPSIS);
+            if (winnerFont)
+                DeleteObject(winnerFont);
         }
     }
 
@@ -34592,6 +35231,9 @@ private:
         GifDrawCenteredText(dc, counterText, counter, smallFont, RGB(162, 170, 176),
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
+        Mp4DrawPresentationOverlay(
+            dc, bitmapBits, rasterWidth, rasterHeight,
+            static_cast<int>(width), static_cast<int>(height), frame);
         GdiFlush();
         const size_t byteCount = static_cast<size_t>(rasterWidth) * static_cast<size_t>(rasterHeight) * 4u;
         pixels.resize(byteCount);
@@ -34685,7 +35327,13 @@ private:
         const int leftAreaRight = showRightPanel ? static_cast<int>(width) - margin - rightPanelW - panelGap : static_cast<int>(width) - margin;
         const int evalReserve = mp4ExportShowEvalBar_ ? std::max(48, static_cast<int>(width * 0.032)) : 0;
         const int boardAreaW = std::max(1, leftAreaRight - margin - evalReserve);
-        const int boardAreaH = std::max(1, static_cast<int>(height) - headerH - footerH - margin * 2);
+        const int winnerPresentationReserve =
+            frame.mp4PresentationKind == Mp4PresentationKind::Winner
+            ? std::max(150, static_cast<int>(height) / 5)
+            : 0;
+        const int boardAreaH = std::max(1,
+            static_cast<int>(height) - headerH - footerH - margin * 2 -
+            winnerPresentationReserve);
         const int boardShelfH = std::max(1, boardAreaH - materialReserve);
         int boardSize = std::min(boardAreaW, boardShelfH);
         boardSize = boardSize * ClampInt(mp4ExportBoardScalePercent_, 60, 120) / 100;
@@ -34891,6 +35539,9 @@ private:
         GifDrawCenteredText(dc, counterText,
             counter, smallFont, RGB(160, 168, 174), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
+        Mp4DrawPresentationOverlay(
+            dc, bitmapBits, rasterWidth, rasterHeight,
+            static_cast<int>(width), static_cast<int>(height), frame);
         GdiFlush();
         const size_t byteCount = static_cast<size_t>(rasterWidth) * static_cast<size_t>(rasterHeight) * 4u;
         pixels.resize(byteCount);
@@ -34943,6 +35594,18 @@ private:
 
     int Mp4HoldMillisecondsForFrame(const std::vector<GifExportFrame>& frames, int frameIndex, int startFrame, int endFrame) const
     {
+        if (frameIndex >= 0 && frameIndex < static_cast<int>(frames.size()))
+        {
+            const int explicitHold =
+                frames[static_cast<size_t>(frameIndex)].mp4ExplicitHoldMs;
+            if (explicitHold > 0)
+            {
+                // Prompt countdown timing must remain exactly what the user entered,
+                // independent of the global playback-speed multiplier.
+                return ClampInt(explicitHold, 10, 60000);
+            }
+        }
+
         int milliseconds = mp4ExportMoveDelayMs_;
         if (frameIndex == startFrame)
             milliseconds = mp4ExportStartDelayMs_;
@@ -34955,6 +35618,8 @@ private:
         {
             double multiplier = 1.0;
             const GifExportFrame& frame = frames[static_cast<size_t>(frameIndex)];
+            if (frame.brilliantPathway)
+                milliseconds = mp4ExportGreyboardMoveDelayMs_;
             if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Brilliant)
                 multiplier *= mp4ExportBrilliantPauseMultiplier_;
             else if (frameIndex > startFrame && frame.qualityKind == MoveQualityKind::Blunder)
@@ -35635,9 +36300,12 @@ private:
                     activeAudioEvents.push_back(Mp4AudioEvent{ startSample, clip });
                 }
 
-                const int holdMs = Mp4HoldMillisecondsForFrame(frames, frameIndex, startFrame, endFrame);
-                const int repeatFrames = std::max(1, static_cast<int>(std::llround(
-                    static_cast<double>(holdMs) * fps / 1000.0)));
+                const int holdMs = Mp4HoldMillisecondsForFrame(
+                    frames, frameIndex, startFrame, endFrame);
+                const int repeatFrames = frame.mp4ExplicitRepeatFrames > 0
+                    ? frame.mp4ExplicitRepeatFrames
+                    : std::max(1, static_cast<int>(std::llround(
+                        static_cast<double>(holdMs) * fps / 1000.0)));
                 for (int repeat = 0; repeat < repeatFrames && SUCCEEDED(hr); ++repeat)
                 {
                     hr = WriteMp4Sample(
@@ -35824,8 +36492,23 @@ private:
             mp4ExportEndPly_ < 0 ? maxPly : mp4ExportEndPly_,
             selectedStartPly,
             maxPly);
-        const int startFrame = ExportStartFrameForPly(frames, selectedStartPly);
-        const int endFrame = std::max(startFrame, ExportEndFrameForPly(frames, selectedEndPly));
+        int startFrame = ExportStartFrameForPly(frames, selectedStartPly);
+        int endFrame = std::max(startFrame, ExportEndFrameForPly(frames, selectedEndPly));
+        const Mp4PresentationInsertStats presentationStats =
+            InsertMp4PresentationFrames(
+                frames, startFrame, endFrame,
+                selectedStartPly, selectedEndPly);
+        if (presentationStats.findMoveOutsideRange)
+        {
+            AddDebugLogLine(
+                "!! MP4 Find the move skipped: selected move number is outside the exported ply range");
+        }
+        if (presentationStats.winnerUnavailable)
+        {
+            AddDebugLogLine(
+                "!! MP4 Show winner skipped: export does not end on a completed full game");
+        }
+
         const UINT outputRenderWidth = mp4ExportYoutubeShorts_
             ? 1080u : static_cast<UINT>(std::max(1280, mp4ExportWidth_ & ~1));
         const UINT outputRenderHeight = mp4ExportYoutubeShorts_
@@ -35904,6 +36587,13 @@ private:
                 engineStatusText_ += L" (generated click fallback used for a missing/unsupported WAV asset)";
             if (pathwayFrameCount > 0)
                 engineStatusText_ += L" / " + std::to_wstring(pathwayFrameCount) + L" best-line simulation frames";
+            if (presentationStats.introFrames > 0)
+                engineStatusText_ += L" / Intro";
+            if (presentationStats.findMoveFrames > 0)
+                engineStatusText_ += L" / Find the move " +
+                std::to_wstring(mp4ExportFindMoveSeconds_) + L"s";
+            if (presentationStats.winnerFrames > 0)
+                engineStatusText_ += L" / Show winner";
             if (mp4ExportShowBrilliantPathway_ && pathwayStats.brilliantMoves > 0)
             {
                 engineStatusText_ += L" / " + std::to_wstring(pathwayStats.simulationsAdded) +
@@ -39365,6 +40055,9 @@ private:
     HWND mp4ExportYoutubeShortsCheck_ = nullptr;
     HWND mp4ExportPieceAnimationsCheck_ = nullptr;
     HWND mp4ExportSmoothEvalCheck_ = nullptr;
+    HWND mp4ExportShowWinnerCheck_ = nullptr;
+    HWND mp4ExportFindMoveCheck_ = nullptr;
+    HWND mp4ExportIntroCheck_ = nullptr;
     int mp4ExportWidth_ = 1920;
     int mp4ExportHeight_ = 1080;
     int mp4ExportFps_ = 60;
@@ -39376,6 +40069,9 @@ private:
     int mp4ExportBoardScalePercent_ = 100;
     double mp4ExportBrilliantPauseMultiplier_ = 2.0;
     double mp4ExportBlunderPauseMultiplier_ = 1.0;
+    int mp4ExportGreyboardMoveDelayMs_ = 650;
+    int mp4ExportFindMoveNumber_ = 1;
+    int mp4ExportFindMoveSeconds_ = 5;
     int mp4ExportStartPly_ = 0;
     int mp4ExportEndPly_ = -1;
     bool mp4ExportUseAssetPieces_ = true;
@@ -39392,6 +40088,9 @@ private:
     bool mp4ExportYoutubeShorts_ = false;
     bool mp4ExportPieceAnimations_ = true;
     bool mp4ExportSmoothEval_ = true;
+    bool mp4ExportShowWinner_ = false;
+    bool mp4ExportFindMove_ = false;
+    bool mp4ExportIntro_ = false;
 
     HWND humanDepthOffsetLabel_ = nullptr;
     HWND humanDepthOffsetEdit_ = nullptr;
@@ -39862,7 +40561,6 @@ private:
     float controlsBottom_ = 350.0f;
     float statusStripTop_ = 356.0f;
     float statusStripBottom_ = 388.0f;
-    D2D1_RECT_F namespaceDescriptionRect_{};
 
     float boardLeft_ = 0.0f;
     float boardTop_ = 0.0f;
