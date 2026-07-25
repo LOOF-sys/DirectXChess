@@ -231,11 +231,16 @@
 // - adds a Time % edit beside Clock, clamped to 0..100 and defaulting to zero
 // - derives winc/binc independently from each side's current remaining milliseconds on every timed search
 // - sends the dynamic increments only as UCI time-management hints; the client clocks themselves remain unchanged
+// v112 collapsible MP4 analysis panels:
+// - removes empty horizontal/Shorts analysis cards when their enabled section has no renderable content
+// - keeps saved principal variations in a compact content-sized card capped at three visible lines
+// - prevents a lone PV/notes card from expanding into all unused right/bottom panel space
+// - preserves compact Brilliant/Blunder Why cards even when general saved-line display is disabled
 
 using Microsoft::WRL::ComPtr;
 
 static constexpr const char* kRemotePlayBuild =
-"ChesskitUiMp4Export_v111_TimePercentIncrement_20260725";
+"ChesskitUiMp4Export_v112_CollapsibleMp4Panels_20260725";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -34608,22 +34613,61 @@ private:
         }
     }
 
-    void Mp4DrawPrincipalVariation(HDC dc, const GifExportFrame& frame, const RECT& panel, HFONT titleFont, HFONT textFont) const
+    static bool Mp4FrameHasMoveQualityNotes(const GifExportFrame& frame)
     {
-        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
-        RECT titleRect{ panel.left + 12, panel.top + 7, panel.right - 12, panel.top + 31 };
-        const wchar_t* panelTitle = frame.brilliantPathway
-            ? L"Best line simulation"
-            : L"Principal variations / notes";
-        GifDrawCenteredText(dc, panelTitle, titleRect, titleFont, RGB(245, 247, 249),
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-        int y = panel.top + 34;
-        const bool showMoveQualityWhy =
+        return
             ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
                 (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
             (frame.qualityKind == MoveQualityKind::Blunder &&
                 (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
+    }
+
+    static bool Mp4FrameHasSavedPrincipalVariation(const GifExportFrame& frame)
+    {
+        for (const std::wstring& text : frame.topLineTexts)
+        {
+            if (!ExportTrimWide(text).empty())
+                return true;
+        }
+        for (const std::string& pv : frame.topLinePvs)
+        {
+            if (!TrimAscii(pv).empty())
+                return true;
+        }
+        return false;
+    }
+
+    static int Mp4PrincipalVariationPanelHeight(
+        const GifExportFrame& frame,
+        bool includeSavedLines)
+    {
+        // 34 px title/header, optional 38 px Why card, exactly enough room
+        // for up to three 25 px PV rows, and 8 px bottom padding.
+        int height = 34 + 8;
+        if (Mp4FrameHasMoveQualityNotes(frame))
+            height += 38;
+        if (includeSavedLines)
+            height += 3 * 25;
+        return height;
+    }
+
+    void Mp4DrawPrincipalVariation(HDC dc, const GifExportFrame& frame, const RECT& panel, HFONT titleFont, HFONT textFont) const
+    {
+        const bool showMoveQualityWhy = Mp4FrameHasMoveQualityNotes(frame);
+        const bool includeSavedLines =
+            mp4ExportShowLines_ && Mp4FrameHasSavedPrincipalVariation(frame);
+        if (!showMoveQualityWhy && !includeSavedLines)
+            return;
+
+        Mp4DrawPanel(dc, panel, RGB(30, 34, 38), RGB(66, 72, 78), 12);
+        RECT titleRect{ panel.left + 12, panel.top + 7, panel.right - 12, panel.top + 31 };
+        const wchar_t* panelTitle = frame.brilliantPathway
+            ? L"Best line simulation"
+            : (includeSavedLines ? L"Saved principal variations" : L"Move explanation");
+        GifDrawCenteredText(dc, panelTitle, titleRect, titleFont, RGB(245, 247, 249),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        int y = panel.top + 34;
         if (showMoveQualityWhy)
         {
             RECT whyRect{ panel.left + 10, y, panel.right - 10, y + 32 };
@@ -34631,18 +34675,29 @@ private:
             y += 38;
         }
 
+        if (!includeSavedLines)
+            return;
+
         const int rowH = 25;
-        const int maxRows = std::max(0, static_cast<int>((panel.bottom - y - 8) / rowH));
+        const int availableRows = std::max(0,
+            static_cast<int>((panel.bottom - y - 8) / rowH));
+        const int maxRows = std::min(3, availableRows);
         for (int i = 0; i < maxRows; ++i)
         {
-            std::wstring text = i < static_cast<int>(frame.topLineTexts.size())
-                ? frame.topLineTexts[static_cast<size_t>(i)]
-                : (i == 0 ? L"No saved principal variation for this move" : L"");
+            std::wstring text;
+            if (i < static_cast<int>(frame.topLineTexts.size()))
+                text = ExportTrimWide(frame.topLineTexts[static_cast<size_t>(i)]);
+            if (text.empty() && i < static_cast<int>(frame.topLinePvs.size()))
+            {
+                text = ExportJoinUciMoves(
+                    SplitUciPvMoves(frame.topLinePvs[static_cast<size_t>(i)]));
+            }
             if (text.empty())
                 break;
-            RECT rowRect{ panel.left + 12, y + i * rowH, panel.right - 12, y + (i + 1) * rowH };
-            GifDrawCenteredText(dc, text, rowRect, textFont,
-                i < static_cast<int>(frame.topLineTexts.size()) ? RGB(213, 236, 218) : RGB(155, 161, 167),
+
+            RECT rowRect{ panel.left + 12, y + i * rowH,
+                panel.right - 12, y + (i + 1) * rowH };
+            GifDrawCenteredText(dc, text, rowRect, textFont, RGB(213, 236, 218),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
     }
@@ -35183,24 +35238,28 @@ private:
         const int panelBottom = static_cast<int>(height) - footerH - margin;
         const bool showGraph = mp4ExportShowEvalGraph_;
         const bool showMiddle = mp4ExportShowQualitySummary_ || mp4ExportShowMoveList_;
-        const bool forceMoveQualityNotes =
-            ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
-            (frame.qualityKind == MoveQualityKind::Blunder &&
-                (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
-        const bool showLines = mp4ExportShowLines_ || forceMoveQualityNotes;
-        int sectionCount = (showGraph ? 1 : 0) + (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
-        const int availablePanelH = std::max(1, panelBottom - panelTop - std::max(0, sectionCount - 1) * gap);
-        int graphH = showGraph ? ClampInt(static_cast<int>(availablePanelH * 0.25), 150, 225) : 0;
-        int linesH = showLines ? ClampInt(static_cast<int>(availablePanelH * 0.20), 130, 190) : 0;
-        int middleH = showMiddle ? std::max(170, availablePanelH - graphH - linesH) : 0;
-        if (!showMiddle)
+        const bool showSavedLines =
+            mp4ExportShowLines_ && Mp4FrameHasSavedPrincipalVariation(frame);
+        const bool showMoveQualityNotes = Mp4FrameHasMoveQualityNotes(frame);
+        const bool showLines = showSavedLines || showMoveQualityNotes;
+        const int sectionCount = (showGraph ? 1 : 0) +
+            (showMiddle ? 1 : 0) + (showLines ? 1 : 0);
+        const int availablePanelH = std::max(1, panelBottom - panelTop -
+            std::max(0, sectionCount - 1) * gap);
+        int linesH = showLines
+            ? std::min(availablePanelH,
+                Mp4PrincipalVariationPanelHeight(frame, showSavedLines))
+            : 0;
+        int graphH = showGraph
+            ? ClampInt(static_cast<int>(availablePanelH * 0.25), 150, 225)
+            : 0;
+        int middleH = showMiddle
+            ? std::max(170, availablePanelH - graphH - linesH)
+            : 0;
+        if (!showMiddle && showGraph)
         {
-            const int unassigned = availablePanelH - graphH - linesH;
-            if (showGraph)
-                graphH += std::max(0, unassigned / (showLines ? 2 : 1));
-            if (showLines)
-                linesH += std::max(0, unassigned - (showGraph ? unassigned / 2 : 0));
+            // Graphs may use remaining space. Compact PV/Why cards never do.
+            graphH += std::max(0, availablePanelH - graphH - linesH);
         }
 
         int cursorY = panelTop;
@@ -35240,7 +35299,8 @@ private:
 
         if (showLines && cursorY < panelBottom)
         {
-            RECT linesRect{ margin, cursorY, static_cast<int>(width) - margin, panelBottom };
+            RECT linesRect{ margin, cursorY, static_cast<int>(width) - margin,
+                std::min(panelBottom, cursorY + linesH) };
             Mp4DrawPrincipalVariation(dc, frame, linesRect, textFont, smallFont);
         }
 
@@ -35366,12 +35426,10 @@ private:
         const int materialRowH = ClampInt(static_cast<int>(height * 0.030), 25, 38);
         const int materialGap = std::max(6, materialRowH / 5);
         const int materialReserve = (materialRowH + materialGap) * 2;
-        const bool forceMoveQualityNotes =
-            ((frame.qualityKind == MoveQualityKind::Brilliant || frame.brilliantPathway) &&
-                (!frame.brilliantWhyText.empty() || !frame.brilliantSimulationLineText.empty())) ||
-            (frame.qualityKind == MoveQualityKind::Blunder &&
-                (!frame.blunderWhyText.empty() || !frame.blunderLinePv.empty()));
-        const bool showLinesPanel = mp4ExportShowLines_ || forceMoveQualityNotes;
+        const bool showSavedLinesPanel =
+            mp4ExportShowLines_ && Mp4FrameHasSavedPrincipalVariation(frame);
+        const bool showMoveQualityNotes = Mp4FrameHasMoveQualityNotes(frame);
+        const bool showLinesPanel = showSavedLinesPanel || showMoveQualityNotes;
         const bool showRightPanel = mp4ExportShowEvalGraph_ || mp4ExportShowMoveList_ ||
             mp4ExportShowQualitySummary_ || showLinesPanel;
         const int rightPanelW = showRightPanel
@@ -35524,10 +35582,17 @@ private:
                 cursorY = graphRect.bottom + panelGap;
             }
 
-            const int linesReserve = showLinesPanel ? std::max(120, static_cast<int>((panelBottom - panelTop) * 0.22)) + panelGap : 0;
-            const int middleBottom = std::max(cursorY, panelBottom - linesReserve);
             const bool showQuality = mp4ExportShowQualitySummary_;
             const bool showMoves = mp4ExportShowMoveList_;
+            const int compactLinesH = showLinesPanel
+                ? std::min(panelBottom - panelTop,
+                    Mp4PrincipalVariationPanelHeight(frame, showSavedLinesPanel))
+                : 0;
+            const int linesGap = showLinesPanel && (showQuality || showMoves)
+                ? panelGap : 0;
+            const int middleBottom = (showQuality || showMoves)
+                ? std::max(cursorY, panelBottom - compactLinesH - linesGap)
+                : cursorY;
             if (showQuality || showMoves)
             {
                 if (showQuality && showMoves)
@@ -35548,12 +35613,14 @@ private:
                     RECT moveRect{ panelLeft, cursorY, static_cast<int>(width) - margin, middleBottom };
                     Mp4DrawMoveList(dc, allFrames, activePly, moveRect, textFont, smallFont);
                 }
+                cursorY = middleBottom + linesGap;
             }
 
-            if (showLinesPanel)
+            if (showLinesPanel && cursorY < panelBottom)
             {
-                RECT linesRect{ panelLeft, panelBottom - linesReserve + panelGap,
-                    static_cast<int>(width) - margin, panelBottom };
+                RECT linesRect{ panelLeft, cursorY,
+                    static_cast<int>(width) - margin,
+                    std::min(panelBottom, cursorY + compactLinesH) };
                 Mp4DrawPrincipalVariation(dc, frame, linesRect, textFont, smallFont);
             }
         }
