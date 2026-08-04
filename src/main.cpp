@@ -47,7 +47,1793 @@
 #include <iterator>
 #include <ctime>
 #include <utility>
+#include <map>
 #undef small
+
+// ============================================================================
+// BEGIN EMBEDDED DIRECTX NETWORK PLAY SUPPORT
+// This v114.1 mega-file build intentionally contains the complete DXNP TCP
+// protocol and shared legal-rules mirror. No project-local network/rules header
+// is required by the main DirectXChess application.
+// ============================================================================
+
+// ---- Embedded NetworkPlayProtocol.hpp implementation ----
+namespace dxnet
+{
+    inline constexpr std::uint32_t kProtocolVersion = 1;
+    inline constexpr std::uint16_t kDefaultPort = 27180;
+    inline constexpr std::uint32_t kMaxFrameBytes = 1024U * 1024U;
+
+    enum class EventType
+    {
+        Listening,
+        Connected,
+        Message,
+        Disconnected,
+        Error
+    };
+
+    struct Event
+    {
+        EventType type = EventType::Error;
+        std::string text;
+    };
+
+    enum class Role
+    {
+        None,
+        Host,
+        Client
+    };
+
+    enum class GameVariant
+    {
+        Chess,
+        Checkers,
+        ComplexCheckers
+    };
+
+    enum class ColorPreference
+    {
+        Random,
+        White,
+        Black
+    };
+
+    struct ParsedMessage
+    {
+        std::string type;
+        std::map<std::string, std::string, std::less<>> fields;
+
+        std::string Get(const std::string& key, const std::string& fallback = {}) const
+        {
+            const auto it = fields.find(key);
+            return it == fields.end() ? fallback : it->second;
+        }
+
+        int GetInt(const std::string& key, int fallback = 0) const
+        {
+            const auto it = fields.find(key);
+            if (it == fields.end())
+                return fallback;
+            char* end = nullptr;
+            const long value = std::strtol(it->second.c_str(), &end, 10);
+            if (end == it->second.c_str() || *end != '\0')
+                return fallback;
+            return static_cast<int>(value);
+        }
+
+        bool GetBool(const std::string& key, bool fallback = false) const
+        {
+            std::string value = Get(key);
+            std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+                });
+            if (value == "1" || value == "true" || value == "yes" || value == "on")
+                return true;
+            if (value == "0" || value == "false" || value == "no" || value == "off")
+                return false;
+            return fallback;
+        }
+    };
+
+    inline std::string PercentEncode(const std::string& value)
+    {
+        std::ostringstream out;
+        out << std::uppercase << std::hex;
+        for (const unsigned char ch : value)
+        {
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' || ch == '.' || ch == '~')
+            {
+                out << static_cast<char>(ch);
+            }
+            else
+            {
+                out << '%' << std::setw(2) << std::setfill('0') << static_cast<int>(ch);
+            }
+        }
+        return out.str();
+    }
+
+    inline int HexDigit(char ch)
+    {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + ch - 'a';
+        if (ch >= 'A' && ch <= 'F') return 10 + ch - 'A';
+        return -1;
+    }
+
+    inline std::string PercentDecode(const std::string& value)
+    {
+        std::string out;
+        out.reserve(value.size());
+        for (std::size_t i = 0; i < value.size(); ++i)
+        {
+            if (value[i] == '%' && i + 2 < value.size())
+            {
+                const int hi = HexDigit(value[i + 1]);
+                const int lo = HexDigit(value[i + 2]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    out.push_back(static_cast<char>((hi << 4) | lo));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.push_back(value[i]);
+        }
+        return out;
+    }
+
+    inline std::string BuildMessage(
+        const std::string& type,
+        const std::vector<std::pair<std::string, std::string>>& fields = {})
+    {
+        std::string out = type;
+        for (const auto& [key, value] : fields)
+        {
+            if (key.empty())
+                continue;
+            out.push_back('|');
+            out += key;
+            out.push_back('=');
+            out += PercentEncode(value);
+        }
+        return out;
+    }
+
+    inline ParsedMessage ParseMessage(const std::string& wire)
+    {
+        ParsedMessage parsed;
+        std::size_t begin = 0;
+        std::size_t end = wire.find('|');
+        parsed.type = wire.substr(0, end);
+        while (end != std::string::npos)
+        {
+            begin = end + 1;
+            end = wire.find('|', begin);
+            const std::string token = wire.substr(begin,
+                end == std::string::npos ? std::string::npos : end - begin);
+            const std::size_t equals = token.find('=');
+            if (equals != std::string::npos && equals > 0)
+                parsed.fields[token.substr(0, equals)] = PercentDecode(token.substr(equals + 1));
+        }
+        return parsed;
+    }
+
+    inline std::string ToString(GameVariant variant)
+    {
+        switch (variant)
+        {
+        case GameVariant::Checkers: return "checkers";
+        case GameVariant::ComplexCheckers: return "complex-checkers";
+        default: return "chess";
+        }
+    }
+
+    inline GameVariant ParseVariant(const std::string& text)
+    {
+        if (text == "checkers") return GameVariant::Checkers;
+        if (text == "complex-checkers") return GameVariant::ComplexCheckers;
+        return GameVariant::Chess;
+    }
+
+    inline std::string ToString(ColorPreference preference)
+    {
+        switch (preference)
+        {
+        case ColorPreference::White: return "white";
+        case ColorPreference::Black: return "black";
+        default: return "random";
+        }
+    }
+
+    inline ColorPreference ParseColorPreference(const std::string& text)
+    {
+        if (text == "white") return ColorPreference::White;
+        if (text == "black") return ColorPreference::Black;
+        return ColorPreference::Random;
+    }
+
+    inline std::uint64_t Fnv1a64(const std::string& text)
+    {
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const unsigned char ch : text)
+        {
+            hash ^= static_cast<std::uint64_t>(ch);
+            hash *= 1099511628211ULL;
+        }
+        return hash;
+    }
+
+    inline std::string HashHex(const std::string& text)
+    {
+        std::ostringstream out;
+        out << std::hex << std::setw(16) << std::setfill('0') << Fnv1a64(text);
+        return out.str();
+    }
+
+    inline std::string RandomHex(std::size_t bytes = 16)
+    {
+        std::random_device device;
+        const auto now = static_cast<std::uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        std::mt19937_64 generator(
+            (static_cast<std::uint64_t>(device()) << 32) ^ now);
+        std::uniform_int_distribution<unsigned int> distribution(0, 255);
+        std::ostringstream out;
+        out << std::hex << std::setfill('0');
+        for (std::size_t i = 0; i < bytes; ++i)
+            out << std::setw(2) << distribution(generator);
+        return out.str();
+    }
+
+#ifdef _WIN32
+    inline std::string LastSocketErrorText(const char* operation)
+    {
+        const int code = WSAGetLastError();
+        std::ostringstream out;
+        out << (operation ? operation : "socket operation") << " failed (WSA " << code << ')';
+        return out.str();
+    }
+
+    class Peer
+    {
+    public:
+        Peer() = default;
+        Peer(const Peer&) = delete;
+        Peer& operator=(const Peer&) = delete;
+
+        ~Peer()
+        {
+            Stop();
+        }
+
+        bool Host(std::uint16_t port, HWND notifyWindow, UINT notifyMessage)
+        {
+            Stop();
+            if (!InitializeWinsock())
+                return false;
+            role_.store(Role::Host, std::memory_order_release);
+            notifyWindow_ = notifyWindow;
+            notifyMessage_ = notifyMessage;
+            stopRequested_.store(false, std::memory_order_release);
+            worker_ = std::thread([this, port]() { HostWorker(port); });
+            return true;
+        }
+
+        bool Connect(const std::string& ip, std::uint16_t port,
+            HWND notifyWindow, UINT notifyMessage)
+        {
+            Stop();
+            if (!InitializeWinsock())
+                return false;
+            role_.store(Role::Client, std::memory_order_release);
+            notifyWindow_ = notifyWindow;
+            notifyMessage_ = notifyMessage;
+            stopRequested_.store(false, std::memory_order_release);
+            worker_ = std::thread([this, ip, port]() { ConnectWorker(ip, port); });
+            return true;
+        }
+
+        void Stop()
+        {
+            stopRequested_.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                if (peerSocket_ != INVALID_SOCKET)
+                    shutdown(peerSocket_, SD_BOTH);
+                if (listenSocket_ != INVALID_SOCKET)
+                    closesocket(listenSocket_);
+                listenSocket_ = INVALID_SOCKET;
+            }
+
+            if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id())
+                worker_.join();
+
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                if (peerSocket_ != INVALID_SOCKET)
+                    closesocket(peerSocket_);
+                peerSocket_ = INVALID_SOCKET;
+                if (listenSocket_ != INVALID_SOCKET)
+                    closesocket(listenSocket_);
+                listenSocket_ = INVALID_SOCKET;
+            }
+
+            connected_.store(false, std::memory_order_release);
+            listening_.store(false, std::memory_order_release);
+            role_.store(Role::None, std::memory_order_release);
+            notifyWindow_ = nullptr;
+            notifyMessage_ = 0;
+        }
+
+        bool Send(const std::string& payload)
+        {
+            if (payload.empty() || payload.size() > kMaxFrameBytes)
+                return false;
+
+            std::lock_guard<std::mutex> sendLock(sendMutex_);
+            SOCKET socket = INVALID_SOCKET;
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                socket = peerSocket_;
+            }
+            if (socket == INVALID_SOCKET || !connected_.load(std::memory_order_acquire))
+                return false;
+
+            const std::uint32_t size = static_cast<std::uint32_t>(payload.size());
+            const std::uint32_t networkSize = htonl(size);
+            if (!SendAll(socket, reinterpret_cast<const char*>(&networkSize), sizeof(networkSize)) ||
+                !SendAll(socket, payload.data(), payload.size()))
+            {
+                Post(EventType::Error, LastSocketErrorText("send"));
+                return false;
+            }
+            return true;
+        }
+
+        bool IsConnected() const
+        {
+            return connected_.load(std::memory_order_acquire);
+        }
+
+        bool IsListening() const
+        {
+            return listening_.load(std::memory_order_acquire);
+        }
+
+        Role GetRole() const
+        {
+            return role_.load(std::memory_order_acquire);
+        }
+
+    private:
+        bool InitializeWinsock()
+        {
+            static std::once_flag once;
+            static bool initialized = false;
+            std::call_once(once, []() {
+                WSADATA data{};
+                initialized = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+                });
+            if (!initialized)
+                Post(EventType::Error, LastSocketErrorText("WSAStartup"));
+            return initialized;
+        }
+
+        static bool SendAll(SOCKET socket, const char* data, std::size_t size)
+        {
+            std::size_t sent = 0;
+            while (sent < size)
+            {
+                const int chunk = send(socket, data + sent,
+                    static_cast<int>(std::min<std::size_t>(size - sent, 64U * 1024U)), 0);
+                if (chunk <= 0)
+                    return false;
+                sent += static_cast<std::size_t>(chunk);
+            }
+            return true;
+        }
+
+        bool ReceiveAll(SOCKET socket, char* data, std::size_t size)
+        {
+            std::size_t received = 0;
+            while (received < size && !stopRequested_.load(std::memory_order_acquire))
+            {
+                fd_set readSet;
+                FD_ZERO(&readSet);
+                FD_SET(socket, &readSet);
+                timeval timeout{};
+                timeout.tv_sec = 0;
+                timeout.tv_usec = 200000;
+                const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+                if (ready == SOCKET_ERROR)
+                    return false;
+                if (ready == 0)
+                    continue;
+
+                const int chunk = recv(socket, data + received,
+                    static_cast<int>(std::min<std::size_t>(size - received, 64U * 1024U)), 0);
+                if (chunk <= 0)
+                    return false;
+                received += static_cast<std::size_t>(chunk);
+            }
+            return received == size;
+        }
+
+        void Post(EventType type, std::string text)
+        {
+            HWND window = notifyWindow_;
+            const UINT message = notifyMessage_;
+            if (!window || !message || !IsWindow(window))
+                return;
+            Event* event = new Event{ type, std::move(text) };
+            if (!PostMessageW(window, message, 0, reinterpret_cast<LPARAM>(event)))
+                delete event;
+        }
+
+        void HostWorker(std::uint16_t port)
+        {
+            addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_protocol = IPPROTO_TCP;
+            hints.ai_flags = AI_PASSIVE;
+
+            addrinfo* addresses = nullptr;
+            const std::string service = std::to_string(port);
+            const int addressResult = getaddrinfo(nullptr, service.c_str(), &hints, &addresses);
+            if (addressResult != 0)
+            {
+                Post(EventType::Error, "getaddrinfo failed (" + std::to_string(addressResult) + ")");
+                return;
+            }
+
+            SOCKET listener = INVALID_SOCKET;
+            for (addrinfo* item = addresses; item; item = item->ai_next)
+            {
+                SOCKET candidate = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+                if (candidate == INVALID_SOCKET)
+                    continue;
+
+                BOOL reuse = TRUE;
+                setsockopt(candidate, SOL_SOCKET, SO_REUSEADDR,
+                    reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+                if (item->ai_family == AF_INET6)
+                {
+                    // One dual-stack listener accepts both IPv6 and IPv4-mapped peers
+                    // on Windows when the platform permits it.
+                    DWORD v6Only = 0;
+                    setsockopt(candidate, IPPROTO_IPV6, IPV6_V6ONLY,
+                        reinterpret_cast<const char*>(&v6Only), sizeof(v6Only));
+                }
+
+                if (bind(candidate, item->ai_addr, static_cast<int>(item->ai_addrlen)) == 0 &&
+                    listen(candidate, 1) == 0)
+                {
+                    listener = candidate;
+                    break;
+                }
+                closesocket(candidate);
+            }
+            freeaddrinfo(addresses);
+
+            if (listener == INVALID_SOCKET)
+            {
+                Post(EventType::Error, LastSocketErrorText("bind/listen"));
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                listenSocket_ = listener;
+            }
+            listening_.store(true, std::memory_order_release);
+            Post(EventType::Listening, std::to_string(port));
+
+            SOCKET accepted = INVALID_SOCKET;
+            while (!stopRequested_.load(std::memory_order_acquire))
+            {
+                fd_set readSet;
+                FD_ZERO(&readSet);
+                FD_SET(listener, &readSet);
+                timeval timeout{};
+                timeout.tv_sec = 0;
+                timeout.tv_usec = 200000;
+                const int ready = select(0, &readSet, nullptr, nullptr, &timeout);
+                if (ready == SOCKET_ERROR)
+                    break;
+                if (ready == 0)
+                    continue;
+
+                sockaddr_storage remote{};
+                int remoteLength = sizeof(remote);
+                accepted = accept(listener, reinterpret_cast<sockaddr*>(&remote), &remoteLength);
+                if (accepted != INVALID_SOCKET)
+                    break;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                if (listenSocket_ != INVALID_SOCKET)
+                    closesocket(listenSocket_);
+                listenSocket_ = INVALID_SOCKET;
+            }
+            listening_.store(false, std::memory_order_release);
+
+            if (accepted == INVALID_SOCKET)
+            {
+                if (!stopRequested_.load(std::memory_order_acquire))
+                    Post(EventType::Error, LastSocketErrorText("accept"));
+                return;
+            }
+
+            AdoptConnectedSocket(accepted);
+            ReceiveLoop(accepted);
+        }
+
+        void ConnectWorker(const std::string& ip, std::uint16_t port)
+        {
+            addrinfo hints{};
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            hints.ai_protocol = IPPROTO_TCP;
+
+            addrinfo* addresses = nullptr;
+            const std::string service = std::to_string(port);
+            const int addressResult = getaddrinfo(ip.c_str(), service.c_str(), &hints, &addresses);
+            if (addressResult != 0)
+            {
+                Post(EventType::Error, "getaddrinfo failed (" + std::to_string(addressResult) + ")");
+                return;
+            }
+
+            SOCKET connectedSocket = INVALID_SOCKET;
+            for (addrinfo* item = addresses;
+                item && !stopRequested_.load(std::memory_order_acquire);
+                item = item->ai_next)
+            {
+                SOCKET candidate = socket(item->ai_family, item->ai_socktype, item->ai_protocol);
+                if (candidate == INVALID_SOCKET)
+                    continue;
+
+                u_long nonBlocking = 1;
+                ioctlsocket(candidate, FIONBIO, &nonBlocking);
+                const int connectResult = connect(candidate, item->ai_addr,
+                    static_cast<int>(item->ai_addrlen));
+                if (connectResult == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK)
+                {
+                    closesocket(candidate);
+                    continue;
+                }
+
+                bool successful = connectResult == 0;
+                const ULONGLONG deadline = GetTickCount64() + 10000ULL;
+                while (!successful && !stopRequested_.load(std::memory_order_acquire) &&
+                    GetTickCount64() < deadline)
+                {
+                    fd_set writeSet;
+                    fd_set errorSet;
+                    FD_ZERO(&writeSet);
+                    FD_ZERO(&errorSet);
+                    FD_SET(candidate, &writeSet);
+                    FD_SET(candidate, &errorSet);
+                    timeval timeout{};
+                    timeout.tv_sec = 0;
+                    timeout.tv_usec = 200000;
+                    const int ready = select(0, nullptr, &writeSet, &errorSet, &timeout);
+                    if (ready == SOCKET_ERROR || FD_ISSET(candidate, &errorSet))
+                        break;
+                    if (ready > 0 && FD_ISSET(candidate, &writeSet))
+                    {
+                        int socketError = 0;
+                        int length = sizeof(socketError);
+                        getsockopt(candidate, SOL_SOCKET, SO_ERROR,
+                            reinterpret_cast<char*>(&socketError), &length);
+                        successful = socketError == 0;
+                        break;
+                    }
+                }
+
+                if (!successful)
+                {
+                    closesocket(candidate);
+                    continue;
+                }
+
+                nonBlocking = 0;
+                ioctlsocket(candidate, FIONBIO, &nonBlocking);
+                connectedSocket = candidate;
+                break;
+            }
+            freeaddrinfo(addresses);
+
+            if (connectedSocket == INVALID_SOCKET)
+            {
+                if (!stopRequested_.load(std::memory_order_acquire))
+                    Post(EventType::Error, "Could not connect to " + ip + ':' + std::to_string(port));
+                return;
+            }
+
+            AdoptConnectedSocket(connectedSocket);
+            ReceiveLoop(connectedSocket);
+        }
+
+        void AdoptConnectedSocket(SOCKET socket)
+        {
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                peerSocket_ = socket;
+            }
+            BOOL noDelay = TRUE;
+            setsockopt(socket, IPPROTO_TCP, TCP_NODELAY,
+                reinterpret_cast<const char*>(&noDelay), sizeof(noDelay));
+            connected_.store(true, std::memory_order_release);
+            Post(EventType::Connected, role_.load(std::memory_order_acquire) == Role::Host
+                ? "peer accepted" : "connection established");
+        }
+
+        void ReceiveLoop(SOCKET socket)
+        {
+            while (!stopRequested_.load(std::memory_order_acquire))
+            {
+                std::uint32_t networkSize = 0;
+                if (!ReceiveAll(socket, reinterpret_cast<char*>(&networkSize), sizeof(networkSize)))
+                    break;
+                const std::uint32_t size = ntohl(networkSize);
+                if (size == 0 || size > kMaxFrameBytes)
+                {
+                    Post(EventType::Error, "Network frame size is invalid");
+                    break;
+                }
+
+                std::string payload(size, '\0');
+                if (!ReceiveAll(socket, payload.data(), payload.size()))
+                    break;
+                Post(EventType::Message, std::move(payload));
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(socketMutex_);
+                if (peerSocket_ == socket)
+                {
+                    closesocket(peerSocket_);
+                    peerSocket_ = INVALID_SOCKET;
+                }
+            }
+            const bool wasConnected = connected_.exchange(false, std::memory_order_acq_rel);
+            if (wasConnected && !stopRequested_.load(std::memory_order_acquire))
+                Post(EventType::Disconnected, "peer disconnected");
+        }
+
+        std::atomic<Role> role_{ Role::None };
+        std::atomic<bool> stopRequested_{ false };
+        std::atomic<bool> connected_{ false };
+        std::atomic<bool> listening_{ false };
+        HWND notifyWindow_ = nullptr;
+        UINT notifyMessage_ = 0;
+        std::thread worker_;
+        mutable std::mutex socketMutex_;
+        std::mutex sendMutex_;
+        SOCKET listenSocket_ = INVALID_SOCKET;
+        SOCKET peerSocket_ = INVALID_SOCKET;
+    };
+#endif // _WIN32
+}
+
+// ---- Embedded GameRules.hpp implementation ----
+namespace onlineboard
+{
+    enum class Color
+    {
+        None,
+        White,
+        Black
+    };
+
+    enum class PieceType
+    {
+        None,
+        Pawn,
+        Knight,
+        Bishop,
+        Rook,
+        Queen,
+        King
+    };
+
+    struct Piece
+    {
+        PieceType type = PieceType::None;
+        Color color = Color::None;
+
+        bool Empty() const { return type == PieceType::None; }
+    };
+
+    struct Square
+    {
+        int row = -1;
+        int col = -1;
+
+        bool Valid() const { return row >= 0 && row < 8 && col >= 0 && col < 8; }
+        bool operator==(const Square&) const = default;
+    };
+
+    struct ChessMove
+    {
+        Square from{};
+        Square to{};
+        PieceType promotion = PieceType::None;
+        bool enPassant = false;
+        bool castleKingSide = false;
+        bool castleQueenSide = false;
+    };
+
+    struct CheckersMove
+    {
+        std::vector<Square> path;
+        std::vector<Square> captured;
+        bool capture = false;
+        bool promotes = false;
+
+        bool Valid() const { return path.size() >= 2 && path.front().Valid() && path.back().Valid(); }
+        Square From() const { return path.empty() ? Square{} : path.front(); }
+        Square To() const { return path.empty() ? Square{} : path.back(); }
+    };
+
+    struct CastlingRights
+    {
+        bool whiteKingSide = true;
+        bool whiteQueenSide = true;
+        bool blackKingSide = true;
+        bool blackQueenSide = true;
+    };
+
+    enum class ResultKind
+    {
+        Ongoing,
+        WhiteWin,
+        BlackWin,
+        Draw
+    };
+
+    struct GameResult
+    {
+        ResultKind kind = ResultKind::Ongoing;
+        std::string reason;
+    };
+
+    using Board = std::array<std::array<Piece, 8>, 8>;
+
+    inline Color Opponent(Color color)
+    {
+        return color == Color::White ? Color::Black :
+            (color == Color::Black ? Color::White : Color::None);
+    }
+
+    inline char ColorChar(Color color)
+    {
+        return color == Color::Black ? 'b' : 'w';
+    }
+
+    inline std::string SquareName(Square square)
+    {
+        if (!square.Valid())
+            return "-";
+        std::string out;
+        out.push_back(static_cast<char>('a' + square.col));
+        out.push_back(static_cast<char>('8' - square.row));
+        return out;
+    }
+
+    inline Square ParseSquare(const std::string& text, std::size_t offset = 0)
+    {
+        if (offset + 1 >= text.size())
+            return {};
+        const char file = static_cast<char>(std::tolower(static_cast<unsigned char>(text[offset])));
+        const char rank = text[offset + 1];
+        if (file < 'a' || file > 'h' || rank < '1' || rank > '8')
+            return {};
+        return Square{ '8' - rank, file - 'a' };
+    }
+
+    class GameState
+    {
+    public:
+        GameState()
+        {
+            Reset(dxnet::GameVariant::Chess, false, true);
+        }
+
+        void Reset(dxnet::GameVariant variant, bool forceCapture, bool majorityWins)
+        {
+            variant_ = variant;
+            forceCapture_ = forceCapture;
+            majorityWins_ = majorityWins;
+            board_ = {};
+            history_.clear();
+            moveTextHistory_.clear();
+            repetition_.clear();
+            halfmoveClock_ = 0;
+            fullmoveNumber_ = 1;
+            castling_ = {};
+            enPassant_ = {};
+            result_ = {};
+
+            if (variant_ == dxnet::GameVariant::Chess)
+            {
+                static constexpr PieceType backRank[8] = {
+                    PieceType::Rook, PieceType::Knight, PieceType::Bishop, PieceType::Queen,
+                    PieceType::King, PieceType::Bishop, PieceType::Knight, PieceType::Rook
+                };
+                for (int col = 0; col < 8; ++col)
+                {
+                    board_[0][col] = Piece{ backRank[col], Color::Black };
+                    board_[1][col] = Piece{ PieceType::Pawn, Color::Black };
+                    board_[6][col] = Piece{ PieceType::Pawn, Color::White };
+                    board_[7][col] = Piece{ backRank[col], Color::White };
+                }
+                turn_ = Color::White;
+            }
+            else if (variant_ == dxnet::GameVariant::Checkers)
+            {
+                castling_ = { false, false, false, false };
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 8; ++col)
+                        if (((row + col) & 1) == 1)
+                            board_[row][col] = Piece{ PieceType::Pawn, Color::Black };
+                for (int row = 5; row < 8; ++row)
+                    for (int col = 0; col < 8; ++col)
+                        if (((row + col) & 1) == 1)
+                            board_[row][col] = Piece{ PieceType::Pawn, Color::White };
+                turn_ = Color::Black;
+            }
+            else
+            {
+                castling_ = { false, false, false, false };
+                for (int row = 0; row < 2; ++row)
+                    for (int col = 0; col < 8; ++col)
+                        board_[row][col] = Piece{ PieceType::Pawn, Color::Black };
+                for (int row = 6; row < 8; ++row)
+                    for (int col = 0; col < 8; ++col)
+                        board_[row][col] = Piece{ PieceType::Pawn, Color::White };
+                turn_ = Color::Black;
+            }
+            RecordPosition();
+        }
+
+        dxnet::GameVariant Variant() const { return variant_; }
+        bool IsCheckers() const { return variant_ != dxnet::GameVariant::Chess; }
+        bool ForceCapture() const { return forceCapture_; }
+        bool MajorityWins() const { return majorityWins_; }
+        void SetForceCapture(bool value) { forceCapture_ = value; RecalculateResult(); }
+        void SetMajorityWins(bool value) { majorityWins_ = value; RecalculateResult(); }
+        Color Turn() const { return turn_; }
+        const Board& GetBoard() const { return board_; }
+        const CastlingRights& Castling() const { return castling_; }
+        Square EnPassantSquare() const { return enPassant_; }
+        const GameResult& Result() const { return result_; }
+        const std::vector<std::string>& MoveHistory() const { return moveTextHistory_; }
+        int HalfmoveClock() const { return halfmoveClock_; }
+        int FullmoveNumber() const { return fullmoveNumber_; }
+
+        std::vector<ChessMove> LegalChessMoves() const
+        {
+            std::vector<ChessMove> moves;
+            if (variant_ != dxnet::GameVariant::Chess || result_.kind != ResultKind::Ongoing)
+                return moves;
+            for (int row = 0; row < 8; ++row)
+                for (int col = 0; col < 8; ++col)
+                    if (board_[row][col].color == turn_)
+                    {
+                        const auto fromMoves = LegalChessMovesFrom(Square{ row, col });
+                        moves.insert(moves.end(), fromMoves.begin(), fromMoves.end());
+                    }
+            return moves;
+        }
+
+        std::vector<ChessMove> LegalChessMovesFrom(Square from) const
+        {
+            std::vector<ChessMove> legal;
+            if (variant_ != dxnet::GameVariant::Chess || !from.Valid() ||
+                board_[from.row][from.col].color != turn_)
+                return legal;
+
+            const std::vector<ChessMove> pseudo = PseudoChessMovesFrom(board_, from, turn_, castling_, enPassant_);
+            for (const ChessMove& move : pseudo)
+            {
+                GameState copy = *this;
+                copy.ApplyChessMoveUnchecked(move, false);
+                if (!copy.IsKingInCheck(turn_))
+                    legal.push_back(move);
+            }
+            return legal;
+        }
+
+        std::vector<CheckersMove> LegalCheckersMoves() const
+        {
+            if (!IsCheckers() || result_.kind != ResultKind::Ongoing)
+                return {};
+            return GenerateAllCheckersMoves(turn_, board_);
+        }
+
+        std::vector<CheckersMove> LegalCheckersMovesFrom(Square from) const
+        {
+            std::vector<CheckersMove> result;
+            if (!IsCheckers() || !from.Valid() || board_[from.row][from.col].color != turn_)
+                return result;
+            for (const CheckersMove& move : GenerateAllCheckersMoves(turn_, board_))
+                if (move.From() == from)
+                    result.push_back(move);
+            return result;
+        }
+
+        std::optional<ChessMove> FindChessMove(const std::string& notation) const
+        {
+            std::string normalized;
+            for (const unsigned char ch : notation)
+                if (!std::isspace(ch))
+                    normalized.push_back(static_cast<char>(std::tolower(ch)));
+            if (normalized.size() < 4)
+                return std::nullopt;
+            const Square from = ParseSquare(normalized, 0);
+            const Square to = ParseSquare(normalized, 2);
+            if (!from.Valid() || !to.Valid())
+                return std::nullopt;
+            PieceType promotion = PieceType::None;
+            if (normalized.size() >= 5)
+            {
+                switch (normalized[4])
+                {
+                case 'q': promotion = PieceType::Queen; break;
+                case 'r': promotion = PieceType::Rook; break;
+                case 'b': promotion = PieceType::Bishop; break;
+                case 'n': promotion = PieceType::Knight; break;
+                default: break;
+                }
+            }
+            for (const ChessMove& move : LegalChessMovesFrom(from))
+            {
+                if (!(move.to == to))
+                    continue;
+                if (move.promotion != PieceType::None)
+                {
+                    const PieceType requested = promotion == PieceType::None ? PieceType::Queen : promotion;
+                    if (move.promotion != requested)
+                        continue;
+                }
+                return move;
+            }
+            return std::nullopt;
+        }
+
+        std::optional<CheckersMove> FindCheckersMove(const std::string& notation) const
+        {
+            std::vector<Square> path;
+            bool capture = notation.find('x') != std::string::npos || notation.find('X') != std::string::npos;
+            std::string token;
+            for (std::size_t i = 0; i <= notation.size(); ++i)
+            {
+                const char ch = i < notation.size() ? notation[i] : '-';
+                if (ch == '-' || ch == 'x' || ch == 'X' || ch == ',' || ch == ':')
+                {
+                    if (!token.empty())
+                    {
+                        const Square square = ParseSquare(token);
+                        if (!square.Valid())
+                            return std::nullopt;
+                        path.push_back(square);
+                        token.clear();
+                    }
+                }
+                else if (!std::isspace(static_cast<unsigned char>(ch)))
+                {
+                    token.push_back(ch);
+                }
+            }
+            if (path.size() < 2)
+                return std::nullopt;
+            for (const CheckersMove& move : LegalCheckersMovesFrom(path.front()))
+                if (move.path == path && move.capture == capture)
+                    return move;
+            return std::nullopt;
+        }
+
+        bool ApplyNetworkMove(const std::string& notation, std::vector<Square>* animationPath = nullptr,
+            bool* captureOut = nullptr)
+        {
+            if (result_.kind != ResultKind::Ongoing)
+                return false;
+            if (variant_ == dxnet::GameVariant::Chess)
+            {
+                const auto move = FindChessMove(notation);
+                if (!move)
+                    return false;
+                if (animationPath) *animationPath = { move->from, move->to };
+                if (captureOut)
+                    *captureOut = move->enPassant || !board_[move->to.row][move->to.col].Empty();
+                return ApplyChessMove(*move);
+            }
+            const auto move = FindCheckersMove(notation);
+            if (!move)
+                return false;
+            if (animationPath) *animationPath = move->path;
+            if (captureOut) *captureOut = move->capture;
+            return ApplyCheckersMove(*move);
+        }
+
+        bool ApplyChessMove(const ChessMove& move)
+        {
+            if (variant_ != dxnet::GameVariant::Chess)
+                return false;
+            bool found = false;
+            for (const ChessMove& legal : LegalChessMovesFrom(move.from))
+            {
+                if (SameChessMove(legal, move))
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return false;
+            const std::string notation = ChessMoveText(move);
+            ApplyChessMoveUnchecked(move, true);
+            moveTextHistory_.push_back(notation);
+            RecalculateResult();
+            RecordPosition();
+            return true;
+        }
+
+        bool ApplyCheckersMove(const CheckersMove& move)
+        {
+            if (!IsCheckers())
+                return false;
+            bool found = false;
+            for (const CheckersMove& legal : LegalCheckersMovesFrom(move.From()))
+            {
+                if (legal.path == move.path && legal.capture == move.capture)
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                return false;
+
+            const std::string notation = CheckersMoveText(move);
+            Piece moving = board_[move.From().row][move.From().col];
+            board_[move.From().row][move.From().col] = Piece{};
+            for (const Square captured : move.captured)
+                if (captured.Valid())
+                    board_[captured.row][captured.col] = Piece{};
+            if (move.promotes)
+                moving.type = PieceType::King;
+            board_[move.To().row][move.To().col] = moving;
+
+            halfmoveClock_ = move.capture ? 0 : halfmoveClock_ + 1;
+            // DirectXChess numbers one complete Checkers turn as Black then White,
+            // so advance the full-move counter after White has replied.
+            if (turn_ == Color::White)
+                ++fullmoveNumber_;
+            turn_ = Opponent(turn_);
+            enPassant_ = {};
+            moveTextHistory_.push_back(notation);
+            RecalculateResult();
+            RecordPosition();
+            return true;
+        }
+
+        static std::string ChessMoveText(const ChessMove& move)
+        {
+            std::string out = SquareName(move.from) + SquareName(move.to);
+            if (move.promotion != PieceType::None)
+            {
+                char ch = 'q';
+                if (move.promotion == PieceType::Rook) ch = 'r';
+                if (move.promotion == PieceType::Bishop) ch = 'b';
+                if (move.promotion == PieceType::Knight) ch = 'n';
+                out.push_back(ch);
+            }
+            return out;
+        }
+
+        static std::string CheckersMoveText(const CheckersMove& move)
+        {
+            std::string out;
+            const char separator = move.capture ? 'x' : '-';
+            for (std::size_t i = 0; i < move.path.size(); ++i)
+            {
+                if (i) out.push_back(separator);
+                out += SquareName(move.path[i]);
+            }
+            return out;
+        }
+
+        std::string Serialize() const
+        {
+            std::string boardText;
+            boardText.reserve(64);
+            for (int row = 0; row < 8; ++row)
+            {
+                for (int col = 0; col < 8; ++col)
+                {
+                    const Piece piece = board_[row][col];
+                    char ch = '.';
+                    if (variant_ == dxnet::GameVariant::Chess)
+                    {
+                        switch (piece.type)
+                        {
+                        case PieceType::Pawn: ch = 'p'; break;
+                        case PieceType::Knight: ch = 'n'; break;
+                        case PieceType::Bishop: ch = 'b'; break;
+                        case PieceType::Rook: ch = 'r'; break;
+                        case PieceType::Queen: ch = 'q'; break;
+                        case PieceType::King: ch = 'k'; break;
+                        default: break;
+                        }
+                        if (piece.color == Color::White)
+                            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                    }
+                    else if (!piece.Empty())
+                    {
+                        if (piece.color == Color::White)
+                            ch = piece.type == PieceType::King ? 'W' : 'w';
+                        else
+                            ch = piece.type == PieceType::King ? 'B' : 'b';
+                    }
+                    boardText.push_back(ch);
+                }
+            }
+
+            std::string castle;
+            if (castling_.whiteKingSide) castle += 'K';
+            if (castling_.whiteQueenSide) castle += 'Q';
+            if (castling_.blackKingSide) castle += 'k';
+            if (castling_.blackQueenSide) castle += 'q';
+            if (castle.empty()) castle = "-";
+
+            std::ostringstream out;
+            out << "v=" << dxnet::ToString(variant_)
+                << "|t=" << ColorChar(turn_)
+                << "|b=" << boardText
+                << "|c=" << castle
+                << "|e=" << SquareName(enPassant_)
+                << "|h=" << halfmoveClock_
+                << "|f=" << fullmoveNumber_
+                << "|fc=" << (forceCapture_ ? 1 : 0)
+                << "|mw=" << (majorityWins_ ? 1 : 0);
+            return out.str();
+        }
+
+        bool Deserialize(const std::string& serialized)
+        {
+            std::map<std::string, std::string> fields;
+            std::size_t begin = 0;
+            while (begin <= serialized.size())
+            {
+                const std::size_t end = serialized.find('|', begin);
+                const std::string token = serialized.substr(begin,
+                    end == std::string::npos ? std::string::npos : end - begin);
+                const std::size_t equals = token.find('=');
+                if (equals != std::string::npos)
+                    fields[token.substr(0, equals)] = token.substr(equals + 1);
+                if (end == std::string::npos)
+                    break;
+                begin = end + 1;
+            }
+            const auto boardIt = fields.find("b");
+            if (boardIt == fields.end() || boardIt->second.size() != 64)
+                return false;
+
+            variant_ = dxnet::ParseVariant(fields["v"]);
+            turn_ = fields["t"] == "b" ? Color::Black : Color::White;
+            forceCapture_ = fields["fc"] == "1";
+            majorityWins_ = fields["mw"] != "0";
+            board_ = {};
+            for (int index = 0; index < 64; ++index)
+            {
+                const char ch = boardIt->second[static_cast<std::size_t>(index)];
+                Piece piece{};
+                if (variant_ == dxnet::GameVariant::Chess)
+                {
+                    const bool white = std::isupper(static_cast<unsigned char>(ch)) != 0;
+                    switch (static_cast<char>(std::tolower(static_cast<unsigned char>(ch))))
+                    {
+                    case 'p': piece.type = PieceType::Pawn; break;
+                    case 'n': piece.type = PieceType::Knight; break;
+                    case 'b': piece.type = PieceType::Bishop; break;
+                    case 'r': piece.type = PieceType::Rook; break;
+                    case 'q': piece.type = PieceType::Queen; break;
+                    case 'k': piece.type = PieceType::King; break;
+                    default: break;
+                    }
+                    if (!piece.Empty()) piece.color = white ? Color::White : Color::Black;
+                }
+                else
+                {
+                    if (ch == 'w' || ch == 'W')
+                        piece = Piece{ ch == 'W' ? PieceType::King : PieceType::Pawn, Color::White };
+                    else if (ch == 'b' || ch == 'B')
+                        piece = Piece{ ch == 'B' ? PieceType::King : PieceType::Pawn, Color::Black };
+                }
+                board_[index / 8][index % 8] = piece;
+            }
+
+            castling_ = {};
+            castling_.whiteKingSide = fields["c"].find('K') != std::string::npos;
+            castling_.whiteQueenSide = fields["c"].find('Q') != std::string::npos;
+            castling_.blackKingSide = fields["c"].find('k') != std::string::npos;
+            castling_.blackQueenSide = fields["c"].find('q') != std::string::npos;
+            enPassant_ = fields["e"] == "-" ? Square{} : ParseSquare(fields["e"]);
+            halfmoveClock_ = ParseNonNegative(fields["h"], 0);
+            fullmoveNumber_ = std::max(1, ParseNonNegative(fields["f"], 1));
+            history_.clear();
+            moveTextHistory_.clear();
+            repetition_.clear();
+            result_ = {};
+            RecordPosition();
+            RecalculateResult();
+            return true;
+        }
+
+        std::string PositionHash() const
+        {
+            return dxnet::HashHex(Serialize());
+        }
+
+        std::string CopyGameText(const std::string& whiteName, const std::string& blackName) const
+        {
+            std::ostringstream out;
+            out << "[White \"" << whiteName << "\"]\n";
+            out << "[Black \"" << blackName << "\"]\n";
+            if (variant_ == dxnet::GameVariant::Checkers)
+                out << "[Variant \"Checkers\"]\n";
+            else if (variant_ == dxnet::GameVariant::ComplexCheckers)
+                out << "[Variant \"Complex Checkers\"]\n";
+            out << "[ForceCapture \"" << (forceCapture_ ? "1" : "0") << "\"]\n";
+            out << "[Majority \"" << (majorityWins_ ? "1" : "0") << "\"]\n\n";
+
+            if (variant_ == dxnet::GameVariant::Chess)
+            {
+                for (std::size_t i = 0; i < moveTextHistory_.size(); ++i)
+                {
+                    if ((i & 1U) == 0)
+                        out << (i / 2 + 1) << ". ";
+                    out << moveTextHistory_[i] << ' ';
+                }
+            }
+            else
+            {
+                for (std::size_t i = 0; i < moveTextHistory_.size(); ++i)
+                    out << (i + 1) << ". " << moveTextHistory_[i] << ' ';
+            }
+            if (result_.kind == ResultKind::WhiteWin) out << "1-0";
+            else if (result_.kind == ResultKind::BlackWin) out << "0-1";
+            else if (result_.kind == ResultKind::Draw) out << "1/2-1/2";
+            else out << '*';
+            return out.str();
+        }
+
+    private:
+        struct Snapshot
+        {
+            Board board{};
+            Color turn = Color::White;
+            CastlingRights castling{};
+            Square enPassant{};
+            int halfmove = 0;
+            int fullmove = 1;
+        };
+
+        static int ParseNonNegative(const std::string& text, int fallback)
+        {
+            char* end = nullptr;
+            const long value = std::strtol(text.c_str(), &end, 10);
+            if (end == text.c_str() || *end != '\0' || value < 0)
+                return fallback;
+            return static_cast<int>(value);
+        }
+
+        static bool SameChessMove(const ChessMove& a, const ChessMove& b)
+        {
+            return a.from == b.from && a.to == b.to && a.promotion == b.promotion &&
+                a.enPassant == b.enPassant && a.castleKingSide == b.castleKingSide &&
+                a.castleQueenSide == b.castleQueenSide;
+        }
+
+        static void AddPromotions(std::vector<ChessMove>& moves, Square from, Square to,
+            bool enPassant = false)
+        {
+            for (const PieceType type : { PieceType::Queen, PieceType::Rook, PieceType::Bishop, PieceType::Knight })
+                moves.push_back(ChessMove{ from, to, type, enPassant, false, false });
+        }
+
+        static bool SquareAttacked(const Board& board, Square square, Color attacker)
+        {
+            if (!square.Valid())
+                return false;
+            const int pawnSourceDelta = attacker == Color::White ? 1 : -1;
+            for (const int dc : { -1, 1 })
+            {
+                const Square source{ square.row + pawnSourceDelta, square.col + dc };
+                if (source.Valid() && board[source.row][source.col].type == PieceType::Pawn &&
+                    board[source.row][source.col].color == attacker)
+                    return true;
+            }
+
+            static constexpr int knightOffsets[8][2] = {
+                {-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}
+            };
+            for (const auto& offset : knightOffsets)
+            {
+                const Square source{ square.row + offset[0], square.col + offset[1] };
+                if (source.Valid() && board[source.row][source.col].type == PieceType::Knight &&
+                    board[source.row][source.col].color == attacker)
+                    return true;
+            }
+
+            static constexpr int directions[8][2] = {
+                {-1,0},{1,0},{0,-1},{0,1},{-1,-1},{-1,1},{1,-1},{1,1}
+            };
+            for (int i = 0; i < 8; ++i)
+            {
+                for (int step = 1;; ++step)
+                {
+                    const Square source{ square.row + directions[i][0] * step,
+                        square.col + directions[i][1] * step };
+                    if (!source.Valid())
+                        break;
+                    const Piece piece = board[source.row][source.col];
+                    if (piece.Empty())
+                        continue;
+                    if (piece.color != attacker)
+                        break;
+                    if (step == 1 && piece.type == PieceType::King)
+                        return true;
+                    const bool orthogonal = i < 4;
+                    if ((orthogonal && (piece.type == PieceType::Rook || piece.type == PieceType::Queen)) ||
+                        (!orthogonal && (piece.type == PieceType::Bishop || piece.type == PieceType::Queen)))
+                        return true;
+                    break;
+                }
+            }
+            return false;
+        }
+
+        bool IsKingInCheck(Color color) const
+        {
+            Square king{};
+            for (int row = 0; row < 8; ++row)
+                for (int col = 0; col < 8; ++col)
+                    if (board_[row][col].type == PieceType::King && board_[row][col].color == color)
+                        king = Square{ row, col };
+            return king.Valid() && SquareAttacked(board_, king, Opponent(color));
+        }
+
+        static std::vector<ChessMove> PseudoChessMovesFrom(const Board& board, Square from,
+            Color turn, const CastlingRights& castling, Square enPassant)
+        {
+            std::vector<ChessMove> moves;
+            if (!from.Valid())
+                return moves;
+            const Piece piece = board[from.row][from.col];
+            if (piece.Empty() || piece.color != turn)
+                return moves;
+
+            auto addTarget = [&](Square to) {
+                if (!to.Valid()) return false;
+                const Piece target = board[to.row][to.col];
+                if (target.color == piece.color) return false;
+                moves.push_back(ChessMove{ from, to });
+                return target.Empty();
+                };
+
+            if (piece.type == PieceType::Pawn)
+            {
+                const int forward = piece.color == Color::White ? -1 : 1;
+                const int startRow = piece.color == Color::White ? 6 : 1;
+                const int promotionRow = piece.color == Color::White ? 0 : 7;
+                const Square one{ from.row + forward, from.col };
+                if (one.Valid() && board[one.row][one.col].Empty())
+                {
+                    if (one.row == promotionRow) AddPromotions(moves, from, one);
+                    else moves.push_back(ChessMove{ from, one });
+                    const Square two{ from.row + 2 * forward, from.col };
+                    if (from.row == startRow && two.Valid() && board[two.row][two.col].Empty())
+                        moves.push_back(ChessMove{ from, two });
+                }
+                for (const int dc : { -1, 1 })
+                {
+                    const Square to{ from.row + forward, from.col + dc };
+                    if (!to.Valid()) continue;
+                    const bool normalCapture = !board[to.row][to.col].Empty() &&
+                        board[to.row][to.col].color == Opponent(piece.color);
+                    const bool epCapture = to == enPassant;
+                    if (!normalCapture && !epCapture) continue;
+                    if (to.row == promotionRow) AddPromotions(moves, from, to, epCapture);
+                    else moves.push_back(ChessMove{ from, to, PieceType::None, epCapture });
+                }
+                return moves;
+            }
+
+            if (piece.type == PieceType::Knight)
+            {
+                static constexpr int offsets[8][2] = {
+                    {-2,-1},{-2,1},{-1,-2},{-1,2},{1,-2},{1,2},{2,-1},{2,1}
+                };
+                for (const auto& offset : offsets)
+                    addTarget(Square{ from.row + offset[0], from.col + offset[1] });
+                return moves;
+            }
+
+            if (piece.type == PieceType::King)
+            {
+                for (int dr = -1; dr <= 1; ++dr)
+                    for (int dc = -1; dc <= 1; ++dc)
+                        if (dr != 0 || dc != 0)
+                            addTarget(Square{ from.row + dr, from.col + dc });
+
+                const int homeRow = piece.color == Color::White ? 7 : 0;
+                const bool inCheck = SquareAttacked(board, from, Opponent(piece.color));
+                if (from.row == homeRow && from.col == 4 && !inCheck)
+                {
+                    const bool kingRight = piece.color == Color::White ? castling.whiteKingSide : castling.blackKingSide;
+                    if (kingRight && board[homeRow][5].Empty() && board[homeRow][6].Empty() &&
+                        board[homeRow][7].type == PieceType::Rook && board[homeRow][7].color == piece.color &&
+                        !SquareAttacked(board, Square{ homeRow, 5 }, Opponent(piece.color)) &&
+                        !SquareAttacked(board, Square{ homeRow, 6 }, Opponent(piece.color)))
+                        moves.push_back(ChessMove{ from, Square{ homeRow, 6 }, PieceType::None, false, true, false });
+
+                    const bool queenRight = piece.color == Color::White ? castling.whiteQueenSide : castling.blackQueenSide;
+                    if (queenRight && board[homeRow][1].Empty() && board[homeRow][2].Empty() && board[homeRow][3].Empty() &&
+                        board[homeRow][0].type == PieceType::Rook && board[homeRow][0].color == piece.color &&
+                        !SquareAttacked(board, Square{ homeRow, 3 }, Opponent(piece.color)) &&
+                        !SquareAttacked(board, Square{ homeRow, 2 }, Opponent(piece.color)))
+                        moves.push_back(ChessMove{ from, Square{ homeRow, 2 }, PieceType::None, false, false, true });
+                }
+                return moves;
+            }
+
+            std::vector<std::pair<int, int>> directions;
+            if (piece.type == PieceType::Bishop || piece.type == PieceType::Queen)
+                directions.insert(directions.end(), { {-1,-1},{-1,1},{1,-1},{1,1} });
+            if (piece.type == PieceType::Rook || piece.type == PieceType::Queen)
+                directions.insert(directions.end(), { {-1,0},{1,0},{0,-1},{0,1} });
+            for (const auto& [dr, dc] : directions)
+                for (int step = 1; step < 8; ++step)
+                    if (!addTarget(Square{ from.row + dr * step, from.col + dc * step }))
+                        break;
+            return moves;
+        }
+
+        void ApplyChessMoveUnchecked(const ChessMove& move, bool saveHistory)
+        {
+            if (saveHistory)
+                history_.push_back(Snapshot{ board_, turn_, castling_, enPassant_, halfmoveClock_, fullmoveNumber_ });
+            Piece moving = board_[move.from.row][move.from.col];
+            const PieceType originalMovingType = moving.type;
+            Piece captured = board_[move.to.row][move.to.col];
+            board_[move.from.row][move.from.col] = Piece{};
+
+            if (move.enPassant)
+            {
+                const int capturedRow = move.to.row + (moving.color == Color::White ? 1 : -1);
+                captured = board_[capturedRow][move.to.col];
+                board_[capturedRow][move.to.col] = Piece{};
+            }
+
+            if (move.castleKingSide)
+            {
+                const int row = move.from.row;
+                board_[row][5] = board_[row][7];
+                board_[row][7] = Piece{};
+            }
+            else if (move.castleQueenSide)
+            {
+                const int row = move.from.row;
+                board_[row][3] = board_[row][0];
+                board_[row][0] = Piece{};
+            }
+
+            if (move.promotion != PieceType::None)
+                moving.type = move.promotion;
+            board_[move.to.row][move.to.col] = moving;
+
+            auto removeRookRight = [&](Square square) {
+                if (square == Square{ 7,0 }) castling_.whiteQueenSide = false;
+                if (square == Square{ 7,7 }) castling_.whiteKingSide = false;
+                if (square == Square{ 0,0 }) castling_.blackQueenSide = false;
+                if (square == Square{ 0,7 }) castling_.blackKingSide = false;
+                };
+            if (originalMovingType == PieceType::King)
+            {
+                if (moving.color == Color::White)
+                    castling_.whiteKingSide = castling_.whiteQueenSide = false;
+                else
+                    castling_.blackKingSide = castling_.blackQueenSide = false;
+            }
+            if (originalMovingType == PieceType::Rook)
+                removeRookRight(move.from);
+            if (captured.type == PieceType::Rook)
+                removeRookRight(move.to);
+
+            enPassant_ = {};
+            if (originalMovingType == PieceType::Pawn && std::abs(move.to.row - move.from.row) == 2)
+                enPassant_ = Square{ (move.to.row + move.from.row) / 2, move.from.col };
+
+            ++halfmoveClock_;
+            if (originalMovingType == PieceType::Pawn || !captured.Empty())
+                halfmoveClock_ = 0;
+            if (turn_ == Color::Black)
+                ++fullmoveNumber_;
+            turn_ = Opponent(turn_);
+        }
+
+        void CollectCheckersCapturesRecursive(const Board& state, Square from, Piece moving,
+            std::vector<Square> path, std::vector<Square> captured,
+            std::vector<CheckersMove>& output) const
+        {
+            bool extended = false;
+            const int forward = moving.color == Color::White ? -1 : 1;
+            static constexpr int directions[4][2] = { {-1,-1},{-1,1},{1,-1},{1,1} };
+            for (const auto& direction : directions)
+            {
+                if (moving.type == PieceType::Pawn && direction[0] != forward)
+                    continue;
+                const Square jumped{ from.row + direction[0], from.col + direction[1] };
+                const Square landing{ from.row + 2 * direction[0], from.col + 2 * direction[1] };
+                if (!jumped.Valid() || !landing.Valid())
+                    continue;
+                const Piece victim = state[jumped.row][jumped.col];
+                if (victim.Empty() || victim.color == moving.color || !state[landing.row][landing.col].Empty())
+                    continue;
+                if (std::find(captured.begin(), captured.end(), jumped) != captured.end())
+                    continue;
+
+                extended = true;
+                Board next = state;
+                next[from.row][from.col] = Piece{};
+                next[landing.row][landing.col] = moving;
+                std::vector<Square> nextPath = path;
+                nextPath.push_back(landing);
+                std::vector<Square> nextCaptured = captured;
+                nextCaptured.push_back(jumped);
+
+                const bool promotes = moving.type == PieceType::Pawn &&
+                    ((moving.color == Color::White && landing.row == 0) ||
+                        (moving.color == Color::Black && landing.row == 7));
+                if (promotes)
+                    output.push_back(CheckersMove{ std::move(nextPath), std::move(nextCaptured), true, true });
+                else
+                    CollectCheckersCapturesRecursive(next, landing, moving,
+                        std::move(nextPath), std::move(nextCaptured), output);
+            }
+            if (!extended && !captured.empty())
+                output.push_back(CheckersMove{ std::move(path), std::move(captured), true, false });
+        }
+
+        std::vector<CheckersMove> GenerateAllCheckersMoves(Color color, const Board& state) const
+        {
+            std::vector<CheckersMove> captures;
+            for (int row = 0; row < 8; ++row)
+                for (int col = 0; col < 8; ++col)
+                {
+                    const Piece piece = state[row][col];
+                    if (piece.color == color && !piece.Empty())
+                        CollectCheckersCapturesRecursive(state, Square{ row, col }, piece,
+                            { Square{ row, col } }, {}, captures);
+                }
+            if (!captures.empty() && forceCapture_)
+                return captures;
+
+            std::vector<CheckersMove> normal;
+            static constexpr int directions[4][2] = { {-1,-1},{-1,1},{1,-1},{1,1} };
+            const int forward = color == Color::White ? -1 : 1;
+            for (int row = 0; row < 8; ++row)
+                for (int col = 0; col < 8; ++col)
+                {
+                    const Piece piece = state[row][col];
+                    if (piece.color != color || piece.Empty())
+                        continue;
+                    for (const auto& direction : directions)
+                    {
+                        if (piece.type == PieceType::Pawn && direction[0] != forward)
+                            continue;
+                        const Square to{ row + direction[0], col + direction[1] };
+                        if (!to.Valid() || !state[to.row][to.col].Empty())
+                            continue;
+                        const bool promotes = piece.type == PieceType::Pawn &&
+                            ((piece.color == Color::White && to.row == 0) ||
+                                (piece.color == Color::Black && to.row == 7));
+                        normal.push_back(CheckersMove{ {Square{row,col}, to}, {}, false, promotes });
+                    }
+                }
+            if (!forceCapture_ && !captures.empty())
+            {
+                captures.insert(captures.end(), normal.begin(), normal.end());
+                return captures;
+            }
+            return normal;
+        }
+
+        int CheckerCount(Color color) const
+        {
+            int count = 0;
+            for (const auto& row : board_)
+                for (const Piece piece : row)
+                    if (piece.color == color && !piece.Empty())
+                        ++count;
+            return count;
+        }
+
+        bool CheckersSquareComplexContested(bool standardPlayableComplex) const
+        {
+            bool whitePresent = false;
+            bool blackPresent = false;
+            for (int row = 0; row < 8; ++row)
+            {
+                for (int col = 0; col < 8; ++col)
+                {
+                    const bool standardSquare = ((row + col) & 1) == 1;
+                    if (standardSquare != standardPlayableComplex)
+                        continue;
+                    const Piece piece = board_[row][col];
+                    if (piece.Empty())
+                        continue;
+                    whitePresent = whitePresent || piece.color == Color::White;
+                    blackPresent = blackPresent || piece.color == Color::Black;
+                }
+            }
+            return whitePresent && blackPresent;
+        }
+
+        bool IsDisconnectedCheckersComplexDraw() const
+        {
+            // Diagonal movement preserves physical square colour. If neither
+            // colour complex contains pieces from both players, no capture can
+            // ever occur and DirectXChess treats the position as an immediate
+            // dead draw (or a Majority win for the material leader).
+            if (CheckerCount(Color::White) == 0 || CheckerCount(Color::Black) == 0)
+                return false;
+            return !CheckersSquareComplexContested(true) &&
+                !CheckersSquareComplexContested(false);
+        }
+
+        void RecalculateResult()
+        {
+            result_ = {};
+            if (variant_ == dxnet::GameVariant::Chess)
+            {
+                const std::vector<ChessMove> moves = LegalChessMovesIgnoringResult();
+                if (moves.empty())
+                {
+                    if (IsKingInCheck(turn_))
+                    {
+                        result_.kind = turn_ == Color::White ? ResultKind::BlackWin : ResultKind::WhiteWin;
+                        result_.reason = "checkmate";
+                    }
+                    else
+                    {
+                        result_.kind = ResultKind::Draw;
+                        result_.reason = "stalemate";
+                    }
+                    return;
+                }
+                if (halfmoveClock_ >= 100)
+                {
+                    result_.kind = ResultKind::Draw;
+                    result_.reason = "fifty-move rule";
+                    return;
+                }
+            }
+            else
+            {
+                const int white = CheckerCount(Color::White);
+                const int black = CheckerCount(Color::Black);
+                if (white == 0 || black == 0 || GenerateAllCheckersMoves(turn_, board_).empty())
+                {
+                    const Color winner = white == 0 ? Color::Black :
+                        (black == 0 ? Color::White : Opponent(turn_));
+                    result_.kind = winner == Color::White ? ResultKind::WhiteWin : ResultKind::BlackWin;
+                    result_.reason = "no legal checkers moves";
+                    return;
+                }
+                if (IsDisconnectedCheckersComplexDraw())
+                {
+                    ResolveCheckersDraw("disconnected square-colour dead position");
+                    return;
+                }
+                if (halfmoveClock_ >= 80)
+                {
+                    ResolveCheckersDraw("no-progress draw");
+                    return;
+                }
+            }
+
+            const auto it = repetition_.find(RepetitionKey());
+            if (it != repetition_.end() && it->second >= 3)
+            {
+                if (IsCheckers()) ResolveCheckersDraw("threefold repetition");
+                else
+                {
+                    result_.kind = ResultKind::Draw;
+                    result_.reason = "threefold repetition";
+                }
+            }
+        }
+
+        std::vector<ChessMove> LegalChessMovesIgnoringResult() const
+        {
+            std::vector<ChessMove> moves;
+            for (int row = 0; row < 8; ++row)
+                for (int col = 0; col < 8; ++col)
+                    if (board_[row][col].color == turn_)
+                    {
+                        const Square from{ row, col };
+                        for (const ChessMove& move : PseudoChessMovesFrom(board_, from, turn_, castling_, enPassant_))
+                        {
+                            GameState copy = *this;
+                            copy.ApplyChessMoveUnchecked(move, false);
+                            if (!copy.IsKingInCheck(turn_)) moves.push_back(move);
+                        }
+                    }
+            return moves;
+        }
+
+        void ResolveCheckersDraw(const std::string& reason)
+        {
+            if (majorityWins_)
+            {
+                const int white = CheckerCount(Color::White);
+                const int black = CheckerCount(Color::Black);
+                if (white != black)
+                {
+                    result_.kind = white > black ? ResultKind::WhiteWin : ResultKind::BlackWin;
+                    result_.reason = reason + "; majority wins";
+                    return;
+                }
+            }
+            result_.kind = ResultKind::Draw;
+            result_.reason = reason;
+        }
+
+        std::string RepetitionKey() const
+        {
+            std::string serialized = Serialize();
+            const std::size_t half = serialized.find("|h=");
+            if (half != std::string::npos)
+                serialized.erase(half);
+            return serialized;
+        }
+
+        void RecordPosition()
+        {
+            ++repetition_[RepetitionKey()];
+            RecalculateResult();
+        }
+
+        dxnet::GameVariant variant_ = dxnet::GameVariant::Chess;
+        bool forceCapture_ = false;
+        bool majorityWins_ = true;
+        Board board_{};
+        Color turn_ = Color::White;
+        CastlingRights castling_{};
+        Square enPassant_{};
+        int halfmoveClock_ = 0;
+        int fullmoveNumber_ = 1;
+        GameResult result_{};
+        std::vector<Snapshot> history_;
+        std::vector<std::string> moveTextHistory_;
+        std::map<std::string, int> repetition_;
+    };
+}
+
+// ============================================================================
+// END EMBEDDED DIRECTX NETWORK PLAY SUPPORT
+// ============================================================================
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "dwrite.lib")
@@ -241,11 +2027,22 @@
 // - expands and lowers the board/eval module when graph, move-list, or quality sections are disabled
 // - anchors compact saved-PV/Why cards above the footer instead of leaving unused space beneath them
 // - preserves full standard-format board sizing while keeping compact right-side cards content-sized
+// v114 direct TCP Network Play:
+// - adds a Network Play mode interoperable with the standalone DirectX Online Board application
+// - hosts or joins one peer directly by IPv4/IPv6/DNS name over a length-prefixed Winsock TCP stream
+// - makes the host authoritative for Chess/Checkers/Complex Checkers, Force Capture, Majority Wins, and colors
+// - validates every network move with a shared legal-rules mirror plus sequence and before/after position hashes
+// - keeps the existing Direct2D board, asset icons, DirectSound feedback, smooth animations, history, PGN/PDN, and exports
+
+// v114.1 single-file Network Play consolidation:
+// - embeds the complete DXNP protocol and legal-rules mirror directly in this mega source
+// - removes the main client dependency on GameRules.hpp and NetworkPlayProtocol.hpp
+// - keeps the standalone DirectX Online Board project modular; client behavior and wire format are unchanged
 
 using Microsoft::WRL::ComPtr;
 
 static constexpr const char* kRemotePlayBuild =
-"ChesskitUiMp4Export_v113_AdaptiveMp4BoardLayout_20260725";
+"ChesskitUiMp4Export_v114_1_NetworkPlayMega_20260804";
 
 #define HR_CHECK(x) do { HRESULT _hr = (x); if (FAILED(_hr)) return _hr; } while (0)
 
@@ -262,6 +2059,7 @@ static constexpr UINT WM_STARTUP_SLOT_READY = WM_APP + 109;
 static constexpr UINT WM_PLAY_ENGINE_IDLE = WM_APP + 110;
 static constexpr UINT WM_PUZZLE_READY = WM_APP + 111;
 static constexpr UINT WM_PUZZLE_OPPONENT_MOVE = WM_APP + 112;
+static constexpr UINT WM_NETWORK_PEER_EVENT = WM_APP + 113;
 
 static constexpr int ID_ELO_EDIT = 1001;
 static constexpr int ID_MAX_STRENGTH_CHECK = 1002;
@@ -349,6 +2147,14 @@ static constexpr int ID_PUZZLE_ELO_EDIT = 1082;
 static constexpr int ID_PLAY_PUZZLE_BUTTON = 1083;
 static constexpr int ID_PUZZLE_HINT_BUTTON = 1084;
 static constexpr int ID_PUZZLE_SHOW_SOLUTION_BUTTON = 1085;
+static constexpr int ID_MODE_NETWORK_PLAY_RADIO = 1087;
+static constexpr int ID_NETWORK_IP_EDIT = 1088;
+static constexpr int ID_NETWORK_PORT_EDIT = 1089;
+static constexpr int ID_NETWORK_COLOR_COMBO = 1090;
+static constexpr int ID_NETWORK_HOST_BUTTON = 1091;
+static constexpr int ID_NETWORK_CONNECT_BUTTON = 1092;
+static constexpr int ID_NETWORK_DISCONNECT_BUTTON = 1093;
+static constexpr int ID_NETWORK_NEW_GAME_BUTTON = 1094;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_EDIT_BASE = 2000;
 static constexpr int ID_SECONDARY_CUSTOM_OPTION_EDIT_BASE = 2100;
 static constexpr int ID_PRIMARY_CUSTOM_OPTION_CHECK_BASE = 2200;
@@ -2515,6 +4321,7 @@ enum class AppMode
     RemotePlay,
     CustomPlay,
     Puzzles,
+    NetworkPlay,
     NoOperation
 };
 
@@ -2779,6 +4586,7 @@ public:
         secondaryEngine_.EmergencyKillForExit();
         analysisEngine_.EmergencyKillForExit();
         puzzleEngine_.EmergencyKillForExit();
+        networkPeer_.Stop();
 
         TerminateProcess(GetCurrentProcess(), 0);
         ExitProcess(0);
@@ -2816,6 +4624,7 @@ public:
         secondaryEngine_.RequestStopSearch();
         analysisEngine_.RequestStopSearch();
         puzzleEngine_.RequestStopSearch();
+        networkPeer_.Stop();
 
         StopRemoteServer();
 
@@ -3558,6 +5367,14 @@ private:
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
 
+        case WM_NETWORK_PEER_EVENT:
+        {
+            std::unique_ptr<dxnet::Event> event(reinterpret_cast<dxnet::Event*>(lParam));
+            if (event)
+                HandleNetworkPeerEvent(*event);
+            return 0;
+        }
+
         case WM_STARTUP_ENGINE_READY:
         {
             EngineCandidate* candidate = reinterpret_cast<EngineCandidate*>(lParam);
@@ -3720,6 +5537,30 @@ private:
                     ApplySelectedOptionProfileToSlot(id == ID_SECONDARY_OPTION_PROFILE_COMBO ? 2 : 1, true, true);
                 return 0;
             }
+            if (id == ID_NETWORK_HOST_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    StartNetworkHost();
+                return 0;
+            }
+            if (id == ID_NETWORK_CONNECT_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    StartNetworkConnect();
+                return 0;
+            }
+            if (id == ID_NETWORK_DISCONNECT_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED)
+                    DisconnectNetworkPlay(L"Network peer disconnected.");
+                return 0;
+            }
+            if (id == ID_NETWORK_NEW_GAME_BUTTON)
+            {
+                if (HIWORD(wParam) == BN_CLICKED && networkPeer_.GetRole() == dxnet::Role::Host)
+                    HostStartNetworkGame();
+                return 0;
+            }
             if (id == ID_PLAY_PUZZLE_BUTTON)
             {
                 if (HIWORD(wParam) == BN_CLICKED)
@@ -3770,7 +5611,7 @@ private:
             if (id == ID_MODE_PLAY_STOCKFISH_RADIO || id == ID_MODE_ANALYZE_POSITION_RADIO ||
                 id == ID_MODE_ENGINE_VS_ENGINE_RADIO || id == ID_MODE_REMOTE_PLAY_RADIO ||
                 id == ID_MODE_CUSTOM_PLAY_RADIO || id == ID_MODE_PUZZLES_RADIO ||
-                id == ID_MODE_NO_OPERATION_RADIO)
+                id == ID_MODE_NETWORK_PLAY_RADIO || id == ID_MODE_NO_OPERATION_RADIO)
             {
                 AppMode mode = AppMode::PlayStockfish;
                 if (id == ID_MODE_ANALYZE_POSITION_RADIO)
@@ -3783,6 +5624,8 @@ private:
                     mode = AppMode::CustomPlay;
                 else if (id == ID_MODE_PUZZLES_RADIO)
                     mode = AppMode::Puzzles;
+                else if (id == ID_MODE_NETWORK_PLAY_RADIO)
+                    mode = AppMode::NetworkPlay;
                 else if (id == ID_MODE_NO_OPERATION_RADIO)
                     mode = AppMode::NoOperation;
                 OnAppModeChanged(mode);
@@ -4344,6 +6187,20 @@ private:
             }
             if (wParam == 'R')
             {
+                if (appMode_ == AppMode::NetworkPlay)
+                {
+                    if (networkPeer_.GetRole() == dxnet::Role::Host && networkPeer_.IsConnected())
+                        HostStartNetworkGame();
+                    else
+                    {
+                        engineStatusText_ = networkPeer_.GetRole() == dxnet::Role::Client
+                            ? L"Network Play: only the host can reset the game."
+                            : L"Network Play: host or connect before starting a game.";
+                        UpdateGameStatus();
+                        InvalidateRect(hwnd_, nullptr, FALSE);
+                    }
+                    return 0;
+                }
                 if (appMode_ == AppMode::Puzzles && puzzleActive_)
                 {
                     ResetCurrentPuzzlePosition();
@@ -4869,6 +6726,7 @@ private:
         modeRemotePlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Remote Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 120, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_REMOTE_PLAY_RADIO), instance_, nullptr);
         modeCustomPlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Custom play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 124, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_CUSTOM_PLAY_RADIO), instance_, nullptr);
         modePuzzlesRadio_ = CreateWindowExW(0, L"BUTTON", L"Puzzles", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 94, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_PUZZLES_RADIO), instance_, nullptr);
+        modeNetworkPlayRadio_ = CreateWindowExW(0, L"BUTTON", L"Network Play", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 126, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_NETWORK_PLAY_RADIO), instance_, nullptr);
         modeNoOperationRadio_ = CreateWindowExW(0, L"BUTTON", L"Board edit", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0, 118, 24, hwnd_, reinterpret_cast<HMENU>(ID_MODE_NO_OPERATION_RADIO), instance_, nullptr);
         showLinesCheck_ = CreateWindowExW(0, L"STATIC", L"Lines:", WS_CHILD | WS_VISIBLE, 0, 0, 46, 24, hwnd_, nullptr, instance_, nullptr);
         linesCountEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"1", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL, 0, 0, 42, 24, hwnd_, reinterpret_cast<HMENU>(ID_LINES_COUNT_EDIT), instance_, nullptr);
@@ -4895,6 +6753,28 @@ private:
         humanDepthOffsetDownButton_ = CreateWindowExW(0, L"BUTTON", L"-", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 18, 12, hwnd_, reinterpret_cast<HMENU>(ID_HUMAN_DEPTH_OFFSET_DOWN_BUTTON), instance_, nullptr);
         drawsCheck_ = CreateWindowExW(0, L"BUTTON", L"Draws", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 95, 24, hwnd_, reinterpret_cast<HMENU>(ID_DRAWS_CHECK), instance_, nullptr);
         SendMessageW(drawsCheck_, BM_SETCHECK, BST_CHECKED, 0);
+
+        networkIpLabel_ = CreateWindowExW(0, L"STATIC", L"IP:", WS_CHILD, 0, 0, 28, 24, hwnd_, nullptr, instance_, nullptr);
+        networkIpEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"127.0.0.1", WS_CHILD | ES_AUTOHSCROLL,
+            0, 0, 150, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_IP_EDIT), instance_, nullptr);
+        networkPortLabel_ = CreateWindowExW(0, L"STATIC", L"Port:", WS_CHILD, 0, 0, 42, 24, hwnd_, nullptr, instance_, nullptr);
+        networkPortEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"27180", WS_CHILD | ES_NUMBER | ES_AUTOHSCROLL,
+            0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_PORT_EDIT), instance_, nullptr);
+        networkColorLabel_ = CreateWindowExW(0, L"STATIC", L"Host color:", WS_CHILD, 0, 0, 76, 24, hwnd_, nullptr, instance_, nullptr);
+        networkColorCombo_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VSCROLL | CBS_DROPDOWNLIST,
+            0, 0, 98, 160, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_COLOR_COMBO), instance_, nullptr);
+        SendMessageW(networkColorCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Random"));
+        SendMessageW(networkColorCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"White"));
+        SendMessageW(networkColorCombo_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Black"));
+        SendMessageW(networkColorCombo_, CB_SETCURSEL, 0, 0);
+        networkHostButton_ = CreateWindowExW(0, L"BUTTON", L"Host", WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 72, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_HOST_BUTTON), instance_, nullptr);
+        networkConnectButton_ = CreateWindowExW(0, L"BUTTON", L"Connect", WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 82, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_CONNECT_BUTTON), instance_, nullptr);
+        networkDisconnectButton_ = CreateWindowExW(0, L"BUTTON", L"Disconnect", WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 92, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_DISCONNECT_BUTTON), instance_, nullptr);
+        networkNewGameButton_ = CreateWindowExW(0, L"BUTTON", L"New game", WS_CHILD | BS_PUSHBUTTON,
+            0, 0, 86, 24, hwnd_, reinterpret_cast<HMENU>(ID_NETWORK_NEW_GAME_BUTTON), instance_, nullptr);
         uciConfigSwitchButton_ = CreateWindowExW(0, L"BUTTON", L"Switch to secondary", WS_CHILD | BS_PUSHBUTTON, 0, 0, 132, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SWITCH_BUTTON), instance_, nullptr);
         uciConfigSaveButton_ = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | BS_PUSHBUTTON, 0, 0, 58, 24, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_SAVE_BUTTON), instance_, nullptr);
         uciConfigEdit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN, 0, 0, 330, 88, hwnd_, reinterpret_cast<HMENU>(ID_UCI_CONFIG_EDIT), instance_, nullptr);
@@ -5028,10 +6908,10 @@ private:
         const int actionsY = 4;
         const int actionsH = 48;
         const int modeY = 54;
-        const int modeH = 68;
-        const int enginesY = 124;
+        const int modeH = 96;
+        const int enginesY = 152;
         const int enginesH = 76;
-        const int lowerY = 202;
+        const int lowerY = 230;
         const int lowerH = 148;
         const int analysisH = 96;
         const int humanY = lowerY + 98;
@@ -5120,6 +7000,8 @@ private:
         move(modeCustomPlayRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modePuzzlesRadio_, 92);
         move(modePuzzlesRadio_, x, modeRow1, w, controlH); x += w + 7;
+        w = captionWidth(modeNetworkPlayRadio_, 126);
+        move(modeNetworkPlayRadio_, x, modeRow1, w, controlH); x += w + 7;
         w = captionWidth(modeNoOperationRadio_, 112);
         move(modeNoOperationRadio_, x, modeRow1, w, controlH);
 
@@ -5135,6 +7017,20 @@ private:
         move(timePercentLabel_, x, modeRow2 + 3, 58, controlH); x += 59;
         move(timePercentEdit_, x, modeRow2, 44, controlH); x += 52;
         move(drawsCheck_, x, modeRow2, captionWidth(drawsCheck_, 74), controlH);
+
+        // Network Play row. It is visible only while Network Play is selected.
+        x = margin + 14;
+        const int modeRow3 = modeY + 68;
+        move(networkIpLabel_, x, modeRow3 + 3, 24, controlH); x += 26;
+        move(networkIpEdit_, x, modeRow3, 160, controlH); x += 167;
+        move(networkPortLabel_, x, modeRow3 + 3, 38, controlH); x += 40;
+        move(networkPortEdit_, x, modeRow3, 58, controlH); x += 66;
+        move(networkHostButton_, x, modeRow3, 72, controlH); x += 78;
+        move(networkConnectButton_, x, modeRow3, 82, controlH); x += 88;
+        move(networkDisconnectButton_, x, modeRow3, 94, controlH); x += 100;
+        move(networkNewGameButton_, x, modeRow3, 86, controlH); x += 94;
+        move(networkColorLabel_, x, modeRow3 + 3, 76, controlH); x += 78;
+        move(networkColorCombo_, x, modeRow3, 104, 160);
 
         // Primary engine card.
         const int engineLine1 = enginesY + 20;
@@ -5413,6 +7309,632 @@ private:
         }
     }
 
+    static dxnet::GameVariant NetworkVariantFromBoardVariant(BoardVariant variant)
+    {
+        if (variant == BoardVariant::Checkers)
+            return dxnet::GameVariant::Checkers;
+        if (variant == BoardVariant::ComplexCheckers)
+            return dxnet::GameVariant::ComplexCheckers;
+        return dxnet::GameVariant::Chess;
+    }
+
+    static BoardVariant BoardVariantFromNetworkVariant(dxnet::GameVariant variant)
+    {
+        if (variant == dxnet::GameVariant::Checkers)
+            return BoardVariant::Checkers;
+        if (variant == dxnet::GameVariant::ComplexCheckers)
+            return BoardVariant::ComplexCheckers;
+        return BoardVariant::Standard;
+    }
+
+    static PieceColor ClientColorFromNetwork(onlineboard::Color color)
+    {
+        if (color == onlineboard::Color::Black)
+            return PieceColor::Black;
+        if (color == onlineboard::Color::White)
+            return PieceColor::White;
+        return PieceColor::None;
+    }
+
+    static onlineboard::Color NetworkColorFromClient(PieceColor color)
+    {
+        if (color == PieceColor::Black)
+            return onlineboard::Color::Black;
+        if (color == PieceColor::White)
+            return onlineboard::Color::White;
+        return onlineboard::Color::None;
+    }
+
+    int NetworkPort() const
+    {
+        return ReadIntEditNoWrite(networkPortEdit_, dxnet::kDefaultPort, 1, 65535);
+    }
+
+    std::string NetworkIpAddress() const
+    {
+        if (!networkIpEdit_)
+            return "127.0.0.1";
+        const int length = std::max(0, GetWindowTextLengthW(networkIpEdit_));
+        std::vector<wchar_t> buffer(static_cast<size_t>(length) + 1U, L'\0');
+        if (length > 0)
+            GetWindowTextW(networkIpEdit_, buffer.data(), length + 1);
+        std::string value = TrimAscii(WideToUtf8(buffer.data()));
+        return value.empty() ? "127.0.0.1" : value;
+    }
+
+    dxnet::ColorPreference NetworkHostColorPreference() const
+    {
+        const LRESULT selected = networkColorCombo_
+            ? SendMessageW(networkColorCombo_, CB_GETCURSEL, 0, 0) : 0;
+        if (selected == 1)
+            return dxnet::ColorPreference::White;
+        if (selected == 2)
+            return dxnet::ColorPreference::Black;
+        return dxnet::ColorPreference::Random;
+    }
+
+    std::string NetworkLocalPlayerName() const
+    {
+        if (networkLocalColor_ == PieceColor::White && !configuredWhiteName_.empty())
+            return configuredWhiteName_;
+        if (networkLocalColor_ == PieceColor::Black && !configuredBlackName_.empty())
+            return configuredBlackName_;
+        if (networkLocalColor_ == PieceColor::White && !pgnWhiteName_.empty())
+            return pgnWhiteName_;
+        if (networkLocalColor_ == PieceColor::Black && !pgnBlackName_.empty())
+            return pgnBlackName_;
+        return "DirectXChess Player";
+    }
+
+    std::string NetworkGamePositionText() const
+    {
+        const onlineboard::Board& source = networkGame_.GetBoard();
+        if (networkGame_.IsCheckers())
+        {
+            Board converted{};
+            for (int row = 0; row < 8; ++row)
+            {
+                for (int col = 0; col < 8; ++col)
+                {
+                    const onlineboard::Piece piece = source[row][col];
+                    if (piece.Empty())
+                        continue;
+                    converted[row][col].color = ClientColorFromNetwork(piece.color);
+                    converted[row][col].type = piece.type == onlineboard::PieceType::King
+                        ? PieceType::King : PieceType::Pawn;
+                }
+            }
+            return BuildCheckersPdnFen(converted, ClientColorFromNetwork(networkGame_.Turn()));
+        }
+
+        std::ostringstream fen;
+        for (int row = 0; row < 8; ++row)
+        {
+            int empty = 0;
+            for (int col = 0; col < 8; ++col)
+            {
+                const onlineboard::Piece piece = source[row][col];
+                if (piece.Empty())
+                {
+                    ++empty;
+                    continue;
+                }
+                if (empty > 0)
+                {
+                    fen << empty;
+                    empty = 0;
+                }
+                char ch = 'p';
+                switch (piece.type)
+                {
+                case onlineboard::PieceType::Knight: ch = 'n'; break;
+                case onlineboard::PieceType::Bishop: ch = 'b'; break;
+                case onlineboard::PieceType::Rook: ch = 'r'; break;
+                case onlineboard::PieceType::Queen: ch = 'q'; break;
+                case onlineboard::PieceType::King: ch = 'k'; break;
+                default: ch = 'p'; break;
+                }
+                if (piece.color == onlineboard::Color::White)
+                    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                fen << ch;
+            }
+            if (empty > 0)
+                fen << empty;
+            if (row != 7)
+                fen << '/';
+        }
+
+        fen << ' ' << (networkGame_.Turn() == onlineboard::Color::Black ? 'b' : 'w') << ' ';
+        std::string castling;
+        const onlineboard::CastlingRights& rights = networkGame_.Castling();
+        if (rights.whiteKingSide) castling += 'K';
+        if (rights.whiteQueenSide) castling += 'Q';
+        if (rights.blackKingSide) castling += 'k';
+        if (rights.blackQueenSide) castling += 'q';
+        fen << (castling.empty() ? "-" : castling) << ' ';
+        fen << onlineboard::SquareName(networkGame_.EnPassantSquare()) << ' ';
+        fen << networkGame_.HalfmoveClock() << ' ' << networkGame_.FullmoveNumber();
+        return fen.str();
+    }
+
+    void UpdateNetworkPgnNames()
+    {
+        if (networkLocalColor_ == PieceColor::None || networkRemoteColor_ == PieceColor::None)
+            return;
+        const std::string localName = NetworkLocalPlayerName();
+        const std::string remoteName = networkRemoteName_.empty() ? "Network Opponent" : networkRemoteName_;
+        if (networkLocalColor_ == PieceColor::White)
+        {
+            pgnWhiteName_ = localName;
+            pgnBlackName_ = remoteName;
+        }
+        else
+        {
+            pgnWhiteName_ = remoteName;
+            pgnBlackName_ = localName;
+        }
+        UpdateBoardConfiguratorPlayerNameControls();
+    }
+
+    bool ApplyNetworkGameToClient(bool resetHistory)
+    {
+        const BoardVariant desired = BoardVariantFromNetworkVariant(networkGame_.Variant());
+        SetBoardVariant(desired, false);
+
+        forceJumpEnabled_ = networkGame_.IsCheckers() && networkGame_.ForceCapture();
+        majorityEnabled_ = networkGame_.IsCheckers() && networkGame_.MajorityWins();
+        if (forceJumpCheck_)
+            SendMessageW(forceJumpCheck_, BM_SETCHECK, forceJumpEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (majorityCheck_)
+            SendMessageW(majorityCheck_, BM_SETCHECK, majorityEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (drawsCheck_)
+            SendMessageW(drawsCheck_, BM_SETCHECK, BST_CHECKED, 0);
+
+        if (!SetCurrentBoardFromFen(NetworkGamePositionText(), resetHistory))
+            return false;
+
+        playerColor_ = networkLocalColor_ == PieceColor::None ? PieceColor::White : networkLocalColor_;
+        engineColor_ = Opponent(playerColor_);
+        if (playWhiteRadio_)
+            SendMessageW(playWhiteRadio_, BM_SETCHECK, playerColor_ == PieceColor::White ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (playBlackRadio_)
+            SendMessageW(playBlackRadio_, BM_SETCHECK, playerColor_ == PieceColor::Black ? BST_CHECKED : BST_UNCHECKED, 0);
+        UpdateNetworkPgnNames();
+        ClearSelection();
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        return true;
+    }
+
+    bool NetworkCanMoveLocally() const
+    {
+        return appMode_ == AppMode::NetworkPlay && networkReady_ && networkPeer_.IsConnected() &&
+            networkLocalColor_ != PieceColor::None && currentTurn_ == networkLocalColor_ &&
+            networkGame_.Result().kind == onlineboard::ResultKind::Ongoing && !IsViewingHistory();
+    }
+
+    void DisconnectNetworkPlay(const std::wstring& message, bool preserveBoard = true)
+    {
+        networkPeer_.Stop();
+        networkReady_ = false;
+        networkSession_.clear();
+        networkSequence_ = 0;
+        networkLocalColor_ = PieceColor::None;
+        networkRemoteColor_ = PieceColor::None;
+        networkRemoteName_ = "Network Opponent";
+        if (!message.empty())
+            networkStatusText_ = message;
+        if (!preserveBoard && appMode_ == AppMode::NetworkPlay)
+            ResetBoard(false);
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void StartNetworkHost()
+    {
+        if (appMode_ != AppMode::NetworkPlay)
+            OnAppModeChanged(AppMode::NetworkPlay);
+        DisconnectNetworkPlay(L"Starting Network Play host...");
+        networkHostPreference_ = NetworkHostColorPreference();
+        if (!networkPeer_.Host(static_cast<std::uint16_t>(NetworkPort()), hwnd_, WM_NETWORK_PEER_EVENT))
+            networkStatusText_ = L"Network Play could not start the host socket.";
+        else
+            networkStatusText_ = L"Opening TCP listener...";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void StartNetworkConnect()
+    {
+        if (appMode_ != AppMode::NetworkPlay)
+            OnAppModeChanged(AppMode::NetworkPlay);
+        const std::string ip = NetworkIpAddress();
+        DisconnectNetworkPlay(L"Connecting to network host...");
+        if (!networkPeer_.Connect(ip, static_cast<std::uint16_t>(NetworkPort()), hwnd_, WM_NETWORK_PEER_EVENT))
+            networkStatusText_ = L"Network Play could not start the connection worker.";
+        else
+            networkStatusText_ = std::wstring(L"Connecting to ") + Utf8ToWide(ip) + L"...";
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void SendNetworkHello()
+    {
+        networkPeer_.Send(dxnet::BuildMessage("HELLO", {
+            {"version", std::to_string(dxnet::kProtocolVersion)},
+            {"app", "DirectXChess v114.1 Mega"},
+            {"name", NetworkLocalPlayerName()}
+            }));
+    }
+
+    void HostStartNetworkGame()
+    {
+        if (appMode_ != AppMode::NetworkPlay || networkPeer_.GetRole() != dxnet::Role::Host ||
+            !networkPeer_.IsConnected())
+            return;
+
+        if (boardVariant_ == BoardVariant::FogOfWar)
+            SetBoardVariant(BoardVariant::Standard, true);
+
+        const dxnet::GameVariant variant = NetworkVariantFromBoardVariant(boardVariant_);
+        const bool checkers = variant != dxnet::GameVariant::Chess;
+        networkGame_.Reset(variant, checkers && forceJumpEnabled_, checkers && majorityEnabled_);
+        networkSession_ = dxnet::RandomHex();
+        networkSequence_ = 0;
+        networkReady_ = false;
+
+        if (networkHostPreference_ == dxnet::ColorPreference::White)
+            networkLocalColor_ = PieceColor::White;
+        else if (networkHostPreference_ == dxnet::ColorPreference::Black)
+            networkLocalColor_ = PieceColor::Black;
+        else
+            networkLocalColor_ = (GetTickCount64() & 1ULL) ? PieceColor::White : PieceColor::Black;
+        networkRemoteColor_ = Opponent(networkLocalColor_);
+        ApplyNetworkGameToClient(true);
+
+        networkPeer_.Send(dxnet::BuildMessage("START", {
+            {"version", std::to_string(dxnet::kProtocolVersion)},
+            {"session", networkSession_},
+            {"seq", "0"},
+            {"hostColor", networkLocalColor_ == PieceColor::Black ? "black" : "white"},
+            {"hostName", NetworkLocalPlayerName()},
+            {"state", networkGame_.Serialize()}
+            }));
+        networkStatusText_ = L"Game settings sent; waiting for the opponent to become ready.";
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void HandleNetworkPeerEvent(const dxnet::Event& event)
+    {
+        switch (event.type)
+        {
+        case dxnet::EventType::Listening:
+            networkStatusText_ = std::wstring(L"Hosting on TCP port ") + Utf8ToWide(event.text) +
+                L". Share this computer's LAN/VPN IP address.";
+            break;
+        case dxnet::EventType::Connected:
+            networkStatusText_ = L"TCP connected; negotiating game settings...";
+            SendNetworkHello();
+            if (networkPeer_.GetRole() == dxnet::Role::Host)
+                HostStartNetworkGame();
+            break;
+        case dxnet::EventType::Message:
+            HandleNetworkProtocolMessage(dxnet::ParseMessage(event.text));
+            break;
+        case dxnet::EventType::Disconnected:
+            networkReady_ = false;
+            networkStatusText_ = L"Network opponent disconnected.";
+            break;
+        case dxnet::EventType::Error:
+            networkReady_ = false;
+            networkStatusText_ = std::wstring(L"Network error: ") + Utf8ToWide(event.text);
+            break;
+        }
+        UpdateControlEnabledState();
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
+    void ApplyIncomingNetworkOptionsToControls()
+    {
+        forceJumpEnabled_ = networkGame_.IsCheckers() && networkGame_.ForceCapture();
+        majorityEnabled_ = networkGame_.IsCheckers() && networkGame_.MajorityWins();
+        if (forceJumpCheck_)
+            SendMessageW(forceJumpCheck_, BM_SETCHECK, forceJumpEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+        if (majorityCheck_)
+            SendMessageW(majorityCheck_, BM_SETCHECK, majorityEnabled_ ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+
+    void HandleNetworkProtocolMessage(const dxnet::ParsedMessage& message)
+    {
+        if (message.type == "HELLO")
+        {
+            networkRemoteName_ = message.Get("name", "Network Opponent");
+            UpdateNetworkPgnNames();
+            return;
+        }
+
+        if (message.type == "START")
+        {
+            if (networkPeer_.GetRole() != dxnet::Role::Client ||
+                message.GetInt("version", 0) != static_cast<int>(dxnet::kProtocolVersion))
+                return;
+            onlineboard::GameState incoming;
+            if (!incoming.Deserialize(message.Get("state")))
+            {
+                networkStatusText_ = L"The host sent an invalid starting position.";
+                return;
+            }
+            networkGame_ = std::move(incoming);
+            networkSession_ = message.Get("session");
+            networkSequence_ = static_cast<std::uint64_t>(std::max(0, message.GetInt("seq", 0)));
+            networkRemoteColor_ = message.Get("hostColor") == "black" ? PieceColor::Black : PieceColor::White;
+            networkLocalColor_ = Opponent(networkRemoteColor_);
+            networkRemoteName_ = message.Get("hostName", networkRemoteName_);
+            ApplyIncomingNetworkOptionsToControls();
+            networkReady_ = ApplyNetworkGameToClient(true);
+            networkPeer_.Send(dxnet::BuildMessage("READY", {
+                {"session", networkSession_},
+                {"name", NetworkLocalPlayerName()}
+                }));
+            networkStatusText_ = L"Connected. You are " +
+                std::wstring(networkLocalColor_ == PieceColor::Black ? L"Black." : L"White.");
+            return;
+        }
+
+        if (message.type == "READY")
+        {
+            if (networkPeer_.GetRole() == dxnet::Role::Host && message.Get("session") == networkSession_)
+            {
+                networkRemoteName_ = message.Get("name", networkRemoteName_);
+                networkReady_ = true;
+                UpdateNetworkPgnNames();
+                networkStatusText_ = L"Opponent ready. You are " +
+                    std::wstring(networkLocalColor_ == PieceColor::Black ? L"Black." : L"White.");
+            }
+            return;
+        }
+
+        if (message.type == "MOVE")
+        {
+            ApplyRemoteNetworkMove(message);
+            return;
+        }
+
+        if (message.type == "RESYNC")
+        {
+            if (networkPeer_.GetRole() == dxnet::Role::Host)
+                SendNetworkAuthoritativeState();
+            return;
+        }
+
+        if (message.type == "STATE")
+        {
+            if (message.Get("session") != networkSession_)
+                return;
+            onlineboard::GameState incoming;
+            if (!incoming.Deserialize(message.Get("state")))
+                return;
+            networkGame_ = std::move(incoming);
+            networkSequence_ = static_cast<std::uint64_t>(std::max(0, message.GetInt("seq", 0)));
+            ApplyIncomingNetworkOptionsToControls();
+            if (ApplyNetworkGameToClient(true))
+                networkStatusText_ = L"Network position resynchronized; move history restarted at this position.";
+            return;
+        }
+    }
+
+    void RequestNetworkResync(const std::string& reason)
+    {
+        networkPeer_.Send(dxnet::BuildMessage("RESYNC", {
+            {"session", networkSession_},
+            {"seq", std::to_string(networkSequence_)},
+            {"reason", reason}
+            }));
+        networkStatusText_ = L"Position mismatch; requesting the host's authoritative state.";
+    }
+
+    void SendNetworkAuthoritativeState()
+    {
+        networkPeer_.Send(dxnet::BuildMessage("STATE", {
+            {"session", networkSession_},
+            {"seq", std::to_string(networkSequence_)},
+            {"state", networkGame_.Serialize()}
+            }));
+    }
+
+    bool ApplyNetworkTerminalResultStatus()
+    {
+        if (appMode_ != AppMode::NetworkPlay || networkSession_.empty())
+            return false;
+
+        const onlineboard::GameResult& result = networkGame_.Result();
+        if (result.kind == onlineboard::ResultKind::Ongoing)
+            return false;
+
+        gameOver_ = true;
+        gameEndedOnTime_ = false;
+        gameWinner_ = PieceColor::None;
+        std::string reason = result.reason;
+        const std::string majoritySuffix = "; majority wins";
+        const bool majorityResult = reason.size() >= majoritySuffix.size() &&
+            reason.compare(reason.size() - majoritySuffix.size(), majoritySuffix.size(), majoritySuffix) == 0;
+        if (majorityResult)
+            reason.erase(reason.size() - majoritySuffix.size());
+
+        auto winnerText = [&](PieceColor winner) {
+            gameWinner_ = winner;
+            const wchar_t* color = winner == PieceColor::Black ? L"Black" : L"White";
+            if (majorityResult)
+            {
+                gameResultText_ = std::wstring(color) + L" won by Majority after " + Utf8ToWide(reason);
+                const int white = CheckersPieceCountOnBoard(board_, PieceColor::White);
+                const int black = CheckersPieceCountOnBoard(board_, PieceColor::Black);
+                const int advantage = std::abs(white - black);
+                if (advantage > 0)
+                {
+                    gameResultText_ += L" (+" + std::to_wstring(advantage);
+                    gameResultText_ += advantage == 1 ? L" checker)" : L" checkers)";
+                }
+            }
+            else if (reason == "checkmate")
+            {
+                gameResultText_ = std::wstring(color) + L" won by checkmate";
+            }
+            else if (reason == "no legal checkers moves")
+            {
+                gameResultText_ = std::wstring(color) + L" won at checkers";
+            }
+            else
+            {
+                gameResultText_ = std::wstring(color) + L" won: " + Utf8ToWide(reason);
+            }
+            };
+
+        if (result.kind == onlineboard::ResultKind::WhiteWin)
+            winnerText(PieceColor::White);
+        else if (result.kind == onlineboard::ResultKind::BlackWin)
+            winnerText(PieceColor::Black);
+        else
+        {
+            if (reason == "stalemate")
+                gameResultText_ = L"Draw by stalemate";
+            else if (reason == "threefold repetition")
+                gameResultText_ = L"Draw by threefold repetition";
+            else if (reason == "fifty-move rule")
+                gameResultText_ = L"Draw by fifty-move rule";
+            else
+                gameResultText_ = L"Draw by " + Utf8ToWide(reason);
+        }
+
+        statusText_ = gameResultText_;
+        engineStatusText_ = gameResultText_;
+        networkStatusText_ = gameResultText_;
+        return true;
+    }
+
+    bool SendLocalNetworkMove(const std::string& notation)
+    {
+        if (!NetworkCanMoveLocally())
+        {
+            networkStatusText_ = networkReady_
+                ? L"Network Play: wait for the opponent's move."
+                : L"Network Play: host or connect before moving.";
+            PlayInvalidSound();
+            return false;
+        }
+
+        onlineboard::GameState candidate = networkGame_;
+        const std::string beforeHash = networkGame_.PositionHash();
+        if (!candidate.ApplyNetworkMove(notation))
+        {
+            networkStatusText_ = L"Network Play rejected the move in the shared rules mirror.";
+            PlayInvalidSound();
+            return false;
+        }
+
+        const std::uint64_t nextSequence = networkSequence_ + 1;
+        if (!networkPeer_.Send(dxnet::BuildMessage("MOVE", {
+            {"session", networkSession_},
+            {"seq", std::to_string(nextSequence)},
+            {"move", notation},
+            {"before", beforeHash},
+            {"after", candidate.PositionHash()}
+            })))
+        {
+            networkStatusText_ = L"Network move could not be sent; the board was not changed.";
+            PlayInvalidSound();
+            return false;
+        }
+
+        networkGame_ = std::move(candidate);
+        networkSequence_ = nextSequence;
+        return true;
+    }
+
+    void ApplyRemoteNetworkMove(const dxnet::ParsedMessage& message)
+    {
+        if (!networkReady_ || message.Get("session") != networkSession_)
+            return;
+        const std::uint64_t expectedSequence = networkSequence_ + 1;
+        const std::uint64_t incomingSequence = static_cast<std::uint64_t>(
+            std::max(0, message.GetInt("seq", -1)));
+        if (incomingSequence != expectedSequence || message.Get("before") != networkGame_.PositionHash())
+        {
+            RequestNetworkResync("sequence or before-hash mismatch");
+            return;
+        }
+        if (currentTurn_ != networkRemoteColor_)
+        {
+            RequestNetworkResync("received move for the wrong side");
+            return;
+        }
+
+        const std::string notation = message.Get("move");
+        onlineboard::GameState candidate = networkGame_;
+        if (!candidate.ApplyNetworkMove(notation) || candidate.PositionHash() != message.Get("after"))
+        {
+            RequestNetworkResync("illegal move or after-hash mismatch");
+            return;
+        }
+
+        if (networkGame_.Variant() == dxnet::GameVariant::Chess)
+        {
+            Move move{};
+            if (!FindLegalMoveFromUci(notation, move))
+            {
+                RequestNetworkResync("client chess legality disagreed with shared rules");
+                return;
+            }
+            const bool capture = move.enPassant || board_[move.to.row][move.to.col].type != PieceType::None;
+            MakeMove(move);
+            PlayMoveSound(capture);
+        }
+        else
+        {
+            const std::optional<onlineboard::CheckersMove> networkMove = networkGame_.FindCheckersMove(notation);
+            if (!networkMove)
+            {
+                RequestNetworkResync("could not decode checkers path");
+                return;
+            }
+            std::vector<Square> path;
+            path.reserve(networkMove->path.size());
+            for (const onlineboard::Square square : networkMove->path)
+                path.push_back(Square{ square.row, square.col });
+            const CheckersMove* found = FindLegalCheckersMoveByPath(path);
+            if (!found)
+            {
+                RequestNetworkResync("client checkers legality disagreed with shared rules");
+                return;
+            }
+            const CheckersMove move = *found;
+            MakeCheckersMove(move, true, true);
+        }
+
+        networkGame_ = std::move(candidate);
+        networkSequence_ = incomingSequence;
+        ClearSelection();
+        if (BuildFen() != NetworkGamePositionText())
+        {
+            AddDebugLogLine("!! Network Play local board differs from shared mirror after remote move");
+            RequestNetworkResync("post-move client/mirror mismatch");
+        }
+        networkPeer_.Send(dxnet::BuildMessage("ACK", {
+            {"session", networkSession_},
+            {"seq", std::to_string(networkSequence_)},
+            {"hash", networkGame_.PositionHash()}
+            }));
+        networkStatusText_ = L"Opponent move received.";
+        UpdateGameStatus();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+
     void ScheduleMaybeStartEngineMove()
     {
         if (!hwnd_ || closing_.load())
@@ -5439,7 +7961,8 @@ private:
         return mode != AppMode::EngineVsEngine &&
             mode != AppMode::NoOperation &&
             mode != AppMode::CustomPlay &&
-            mode != AppMode::Puzzles;
+            mode != AppMode::Puzzles &&
+            mode != AppMode::NetworkPlay;
     }
 
     bool EngineLifecycleWorkersIdle() const
@@ -6407,6 +8930,8 @@ private:
                 SendMessageW(modeCustomPlayRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (modePuzzlesRadio_)
                 SendMessageW(modePuzzlesRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (modeNetworkPlayRadio_)
+                SendMessageW(modeNetworkPlayRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (modeNoOperationRadio_)
                 SendMessageW(modeNoOperationRadio_, BM_SETCHECK, BST_UNCHECKED, 0);
             if (playWhiteRadio_)
@@ -7273,7 +9798,8 @@ private:
             EnableWindow(randomizeLinesCheck_, engineConfigEnabled);
         if (evaluateMovesCheck_)
             EnableWindow(evaluateMovesCheck_, (haveEngines && analysisCompatible && appMode_ != AppMode::NoOperation &&
-                appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles) ? TRUE : FALSE);
+                appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles &&
+                appMode_ != AppMode::NetworkPlay) ? TRUE : FALSE);
         if (fullContinuousAnalysisCheck_)
             EnableWindow(fullContinuousAnalysisCheck_, (haveEngines && analysisCompatible && appMode_ == AppMode::AnalyzePosition) ? TRUE : FALSE);
         if (remoteEvalCheck_)
@@ -7325,9 +9851,11 @@ private:
         if (boardVariantComplexCheckersRadio_)
             EnableWindow(boardVariantComplexCheckersRadio_, (appMode_ == AppMode::RemotePlay || puzzleGenerating_) ? FALSE : TRUE);
         if (boardConfigMoveEdit_)
-            EnableWindow(boardConfigMoveEdit_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+            EnableWindow(boardConfigMoveEdit_,
+                (appMode_ == AppMode::RemotePlay || appMode_ == AppMode::NetworkPlay) ? FALSE : TRUE);
         if (boardConfigApplyButton_)
-            EnableWindow(boardConfigApplyButton_, appMode_ == AppMode::RemotePlay ? FALSE : TRUE);
+            EnableWindow(boardConfigApplyButton_,
+                (appMode_ == AppMode::RemotePlay || appMode_ == AppMode::NetworkPlay) ? FALSE : TRUE);
         if (boardConfigWhiteNameEdit_)
             EnableWindow(boardConfigWhiteNameEdit_, TRUE);
         if (boardConfigBlackNameEdit_)
@@ -7355,6 +9883,53 @@ private:
         if (puzzleShowSolutionButton_)
             EnableWindow(puzzleShowSolutionButton_, (appMode_ == AppMode::Puzzles && puzzleActive_ &&
                 !puzzleGenerating_ && !puzzleSolutionPlaybackActive_) ? TRUE : FALSE);
+
+        const bool networkMode = appMode_ == AppMode::NetworkPlay;
+        const bool networkBusy = networkPeer_.IsListening() || networkPeer_.IsConnected();
+        const bool networkHost = networkPeer_.GetRole() == dxnet::Role::Host;
+        for (HWND control : { networkIpLabel_, networkIpEdit_, networkPortLabel_, networkPortEdit_,
+            networkColorLabel_, networkColorCombo_, networkHostButton_, networkConnectButton_,
+            networkDisconnectButton_, networkNewGameButton_ })
+        {
+            if (control)
+                ShowWindow(control, networkMode ? SW_SHOWNA : SW_HIDE);
+        }
+        if (networkIpEdit_) EnableWindow(networkIpEdit_, networkMode && !networkBusy);
+        if (networkPortEdit_) EnableWindow(networkPortEdit_, networkMode && !networkBusy);
+        if (networkColorCombo_) EnableWindow(networkColorCombo_, networkMode && !networkBusy);
+        if (networkHostButton_) EnableWindow(networkHostButton_, networkMode && !networkBusy);
+        if (networkConnectButton_) EnableWindow(networkConnectButton_, networkMode && !networkBusy);
+        if (networkDisconnectButton_) EnableWindow(networkDisconnectButton_, networkMode && networkBusy);
+        if (networkNewGameButton_) EnableWindow(networkNewGameButton_, networkMode && networkReady_ && networkHost);
+
+        if (networkMode && networkBusy)
+        {
+            if (boardVariantStandardRadio_) EnableWindow(boardVariantStandardRadio_, FALSE);
+            if (boardVariantFogRadio_) EnableWindow(boardVariantFogRadio_, FALSE);
+            if (boardVariantCheckersRadio_) EnableWindow(boardVariantCheckersRadio_, FALSE);
+            if (boardVariantComplexCheckersRadio_) EnableWindow(boardVariantComplexCheckersRadio_, FALSE);
+            if (forceJumpCheck_) EnableWindow(forceJumpCheck_, FALSE);
+            if (majorityCheck_) EnableWindow(majorityCheck_, FALSE);
+            if (drawsCheck_) EnableWindow(drawsCheck_, FALSE);
+            if (boardConfigMoveEdit_) EnableWindow(boardConfigMoveEdit_, FALSE);
+            if (boardConfigApplyButton_) EnableWindow(boardConfigApplyButton_, FALSE);
+            if (boardConfigWhiteNameEdit_) EnableWindow(boardConfigWhiteNameEdit_, FALSE);
+            if (boardConfigBlackNameEdit_) EnableWindow(boardConfigBlackNameEdit_, FALSE);
+        }
+        else if (networkMode)
+        {
+            if (boardVariantFogRadio_) EnableWindow(boardVariantFogRadio_, FALSE);
+            if (forceJumpCheck_) EnableWindow(forceJumpCheck_, IsCheckersVariant(boardVariant_) ? TRUE : FALSE);
+            if (majorityCheck_) EnableWindow(majorityCheck_, IsCheckersVariant(boardVariant_) ? TRUE : FALSE);
+        }
+
+        if (clockLabel_) EnableWindow(clockLabel_, networkMode ? FALSE : TRUE);
+        if (clockEdit_) EnableWindow(clockEdit_, networkMode ? FALSE : TRUE);
+        if (timePercentLabel_) EnableWindow(timePercentLabel_, networkMode ? FALSE : TRUE);
+        if (timePercentEdit_) EnableWindow(timePercentEdit_, networkMode ? FALSE : TRUE);
+        if (playWhiteRadio_) EnableWindow(playWhiteRadio_, networkMode ? FALSE : TRUE);
+        if (playBlackRadio_) EnableWindow(playBlackRadio_, networkMode ? FALSE : TRUE);
+        if (swapEngineSidesButton_ && networkMode) EnableWindow(swapEngineSidesButton_, FALSE);
 
         UpdateEngineSideLabels();
         UpdateSoundToggleButton();
@@ -15830,6 +18405,23 @@ private:
         if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(uci, &chosen, nullptr))
             return;
 
+        if (appMode_ == AppMode::NetworkPlay)
+        {
+            if (!SendLocalNetworkMove(uci))
+            {
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            MakeMove(chosen);
+            PlayMoveSound(wasCapture);
+            ClearSelection();
+            networkStatusText_ = L"Move sent to network opponent.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
+
         if (appMode_ == AppMode::RemotePlay)
         {
             if (!BeginRemoteLocalMove(uci, beforeFen))
@@ -15860,6 +18452,15 @@ private:
         UpdateGameStatus();
         InvalidateRect(hwnd_, nullptr, FALSE);
         const int historyIndex = static_cast<int>(history_.size()) - 1;
+
+        if (appMode_ == AppMode::NetworkPlay && !networkReady_)
+        {
+            gameOver_ = false;
+            statusText_ = networkStatusText_.empty()
+                ? L"Network Play | enter an IP to connect, or host on TCP port 27180"
+                : networkStatusText_;
+            return;
+        }
 
         if (appMode_ == AppMode::Puzzles)
         {
@@ -15915,6 +18516,32 @@ private:
 
         if (appMode_ == AppMode::Puzzles && !ValidatePuzzleUserMove(notation, nullptr, &chosen))
             return;
+
+        if (appMode_ == AppMode::NetworkPlay)
+        {
+            // Shared transport uses physical-square algebraic paths so Standard and
+            // Complex Checkers use one unambiguous wire format.
+            onlineboard::CheckersMove networkMove{};
+            for (Square square : chosen.path)
+                networkMove.path.push_back(onlineboard::Square{ square.row, square.col });
+            networkMove.capture = chosen.capture;
+            networkMove.promotes = chosen.promotes;
+            for (Square square : chosen.captured)
+                networkMove.captured.push_back(onlineboard::Square{ square.row, square.col });
+            const std::string wireMove = onlineboard::GameState::CheckersMoveText(networkMove);
+            if (!SendLocalNetworkMove(wireMove))
+            {
+                UpdateGameStatus();
+                InvalidateRect(hwnd_, nullptr, FALSE);
+                return;
+            }
+            MakeCheckersMove(chosen);
+            ClearSelection();
+            networkStatusText_ = L"Move sent to network opponent.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return;
+        }
 
         MakeCheckersMove(chosen);
         const std::string afterPosition = BuildFen();
@@ -16251,6 +18878,9 @@ private:
         if (appMode_ == AppMode::RemotePlay)
             return piece.color == playerColor_ && !IsRemotePlayAsEngineEnabled();
 
+        if (appMode_ == AppMode::NetworkPlay)
+            return NetworkCanMoveLocally() && piece.color == networkLocalColor_;
+
         if (appMode_ == AppMode::AnalyzePosition)
             return piece.color == currentTurn_;
 
@@ -16393,6 +19023,18 @@ private:
                 return false;
             }
 
+            return true;
+        }
+
+        if (appMode_ == AppMode::NetworkPlay)
+        {
+            if (!NetworkCanMoveLocally() || playableDragPiece_.color != networkLocalColor_)
+            {
+                reason = networkReady_
+                    ? L"Network Play: wait for the opponent's move."
+                    : L"Network Play: host or connect before moving.";
+                return false;
+            }
             return true;
         }
 
@@ -16879,6 +19521,16 @@ private:
         if (appMode_ == AppMode::PlayStockfish && (engineThinking_ || currentTurn_ == engineColor_))
         {
             PlayInvalidSound();
+            return;
+        }
+        if (appMode_ == AppMode::NetworkPlay && !NetworkCanMoveLocally())
+        {
+            PlayInvalidSound();
+            networkStatusText_ = networkReady_
+                ? L"Network Play: waiting for the opponent."
+                : L"Network Play: host or connect before moving.";
+            UpdateGameStatus();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return;
         }
         if (appMode_ == AppMode::RemotePlay && currentTurn_ != playerColor_)
@@ -18905,8 +21557,16 @@ private:
         CancelLivePieceAnimation();
 
         boardVariant_ = variant;
+        if (appMode_ == AppMode::NetworkPlay && IsCheckersVariant(boardVariant_) &&
+            !networkPeer_.IsListening() && !networkPeer_.IsConnected())
+        {
+            forceJumpEnabled_ = false;
+            majorityEnabled_ = true;
+            if (forceJumpCheck_) SendMessageW(forceJumpCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+            if (majorityCheck_) SendMessageW(majorityCheck_, BM_SETCHECK, BST_CHECKED, 0);
+        }
         RequestPlayEngineRestartDeferred(L"board variant changed", 50,
-            appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles);
+            appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles && appMode_ != AppMode::NetworkPlay);
         SendMessageW(boardVariantStandardRadio_, BM_SETCHECK,
             variant == BoardVariant::Standard ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(boardVariantFogRadio_, BM_SETCHECK,
@@ -18943,7 +21603,7 @@ private:
                 engineStatusText_ = L"Chess/Fog selected. Choose a chess engine; 4checkers engines are blocked here.";
             }
         }
-        else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles)
+        else if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles && appMode_ != AppMode::NetworkPlay)
         {
             StartPositionAnalysis(BuildFen());
         }
@@ -18951,7 +21611,7 @@ private:
         // Playing and analysing are separate responsibilities. A mismatched
         // optional analysis selector must never suppress the primary 4checkers
         // engine's Black opening move when the human selected White.
-        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles)
+        if (appMode_ != AppMode::NoOperation && appMode_ != AppMode::CustomPlay && appMode_ != AppMode::Puzzles && appMode_ != AppMode::NetworkPlay)
             ScheduleMaybeStartEngineMove();
 
         UpdateGameStatus();
@@ -19370,6 +22030,9 @@ private:
             return;
         }
 
+        if (ApplyNetworkTerminalResultStatus())
+            return;
+
         if (IsCheckersVariant(boardVariant_))
         {
             if (!DrawsEnabled())
@@ -19417,6 +22080,11 @@ private:
                 statusText_ += L" | Optional captures";
             if (majorityEnabled_)
                 statusText_ += L" | Majority";
+            if (appMode_ == AppMode::NetworkPlay)
+            {
+                statusText_ += L" | Network Play | You are ";
+                statusText_ += (networkLocalColor_ == PieceColor::Black ? L"Black" : L"White");
+            }
             return;
         }
 
@@ -19505,15 +22173,23 @@ private:
             statusText_ += L" | Remote Play localhost:3000";
             statusText_ += remoteEvalEnabled_ ? L" | Client eval on" : L" | Client eval off";
         }
+        else if (appMode_ == AppMode::NetworkPlay)
+        {
+            statusText_ += L" | Network Play | You are ";
+            statusText_ += (networkLocalColor_ == PieceColor::Black ? L"Black" : L"White");
+        }
         else if (UseSecondaryForAnalysis())
             statusText_ += L" | Analysis: secondary engine";
         else
             statusText_ += L" | Analysis: primary engine";
 
-        if (!engineReady_)
-            statusText_ += L" | Primary not ready";
-        if (!secondaryEngineReady_)
-            statusText_ += L" | Secondary not ready";
+        if (appMode_ != AppMode::NetworkPlay)
+        {
+            if (!engineReady_)
+                statusText_ += L" | Primary not ready";
+            if (!secondaryEngineReady_)
+                statusText_ += L" | Secondary not ready";
+        }
     }
 
     std::vector<Move> GenerateLegalMovesFrom(Square from) const
@@ -30485,6 +33161,9 @@ private:
             ClearLiveMoveBadge();
         }
 
+        if (appMode_ == AppMode::NetworkPlay && mode != AppMode::NetworkPlay)
+            DisconnectNetworkPlay(L"Network Play closed.");
+
         if (appMode_ == AppMode::Puzzles && mode != AppMode::Puzzles)
         {
             ClearPuzzleState(true, false);
@@ -30558,6 +33237,7 @@ private:
         SendMessageW(modeRemotePlayRadio_, BM_SETCHECK, appMode_ == AppMode::RemotePlay ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeCustomPlayRadio_, BM_SETCHECK, appMode_ == AppMode::CustomPlay ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modePuzzlesRadio_, BM_SETCHECK, appMode_ == AppMode::Puzzles ? BST_CHECKED : BST_UNCHECKED, 0);
+        SendMessageW(modeNetworkPlayRadio_, BM_SETCHECK, appMode_ == AppMode::NetworkPlay ? BST_CHECKED : BST_UNCHECKED, 0);
         SendMessageW(modeNoOperationRadio_, BM_SETCHECK, appMode_ == AppMode::NoOperation ? BST_CHECKED : BST_UNCHECKED, 0);
         UpdateControlEnabledState();
 
@@ -30600,6 +33280,31 @@ private:
             analysisBlackArrowFrom_ = {};
             analysisBlackArrowTo_ = {};
             engineStatusText_ = L"Puzzles mode: choose Standard chess, Checkers, or Complex Checkers, set Elo, then press Play Puzzle.";
+            ClearSelection();
+        }
+        else if (appMode_ == AppMode::NetworkPlay)
+        {
+            ++positionAnalysisToken_;
+            ++moveAnalysisToken_;
+            analysisThinking_ = false;
+            if (IsCheckersVariant(boardVariant_))
+            {
+                // Network Checkers defaults requested for fresh sessions. The host may
+                // change these before opening the listener; the joiner then inherits them.
+                forceJumpEnabled_ = false;
+                majorityEnabled_ = true;
+                if (forceJumpCheck_) SendMessageW(forceJumpCheck_, BM_SETCHECK, BST_UNCHECKED, 0);
+                if (majorityCheck_) SendMessageW(majorityCheck_, BM_SETCHECK, BST_CHECKED, 0);
+            }
+            if (drawsCheck_) SendMessageW(drawsCheck_, BM_SETCHECK, BST_CHECKED, 0);
+            const bool previousSuppress = suppressControlChangeRestart_;
+            suppressControlChangeRestart_ = true;
+            if (clockEdit_) SetWindowTextW(clockEdit_, L"0");
+            if (timePercentEdit_) SetWindowTextW(timePercentEdit_, L"0");
+            suppressControlChangeRestart_ = previousSuppress;
+            ResetGameClockFromInput(false);
+            networkStatusText_ = L"Network Play: choose the host's game/rules/color, then Host, or enter an IP and Connect.";
+            engineStatusText_ = networkStatusText_;
             ClearSelection();
         }
         else if (appMode_ == AppMode::NoOperation)
@@ -30815,6 +33520,15 @@ private:
             return "Remote Opponent";
         }
 
+        if (appMode_ == AppMode::NetworkPlay)
+        {
+            if (side == networkLocalColor_)
+                return NetworkLocalPlayerName();
+            if (side == networkRemoteColor_ && !networkRemoteName_.empty())
+                return networkRemoteName_;
+            return side == PieceColor::White ? "White" : "Black";
+        }
+
         if (appMode_ == AppMode::AnalyzePosition || appMode_ == AppMode::NoOperation)
             return side == PieceColor::White ? "White" : "Black";
 
@@ -30830,6 +33544,13 @@ private:
 
     std::string PgnHeaderName(PieceColor side) const
     {
+        if (appMode_ == AppMode::NetworkPlay)
+        {
+            if (side == networkRemoteColor_ && !networkRemoteName_.empty())
+                return networkRemoteName_;
+            if (side == networkLocalColor_)
+                return NetworkLocalPlayerName();
+        }
         if (side == PieceColor::White && !configuredWhiteName_.empty())
             return configuredWhiteName_;
         if (side == PieceColor::Black && !configuredBlackName_.empty())
@@ -40285,7 +43006,18 @@ private:
     HWND modeRemotePlayRadio_ = nullptr;
     HWND modeCustomPlayRadio_ = nullptr;
     HWND modePuzzlesRadio_ = nullptr;
+    HWND modeNetworkPlayRadio_ = nullptr;
     HWND modeNoOperationRadio_ = nullptr;
+    HWND networkIpLabel_ = nullptr;
+    HWND networkIpEdit_ = nullptr;
+    HWND networkPortLabel_ = nullptr;
+    HWND networkPortEdit_ = nullptr;
+    HWND networkColorLabel_ = nullptr;
+    HWND networkColorCombo_ = nullptr;
+    HWND networkHostButton_ = nullptr;
+    HWND networkConnectButton_ = nullptr;
+    HWND networkDisconnectButton_ = nullptr;
+    HWND networkNewGameButton_ = nullptr;
     HWND boardConfigMoveLabel_ = nullptr;
     HWND boardConfigMoveEdit_ = nullptr;
     HWND boardConfigApplyButton_ = nullptr;
@@ -40488,6 +43220,17 @@ private:
     int pgnMoveAnalysisPendingMaxDepth_ = 0;
     std::string pgnWhiteName_;
     std::string pgnBlackName_;
+
+    dxnet::Peer networkPeer_;
+    onlineboard::GameState networkGame_;
+    dxnet::ColorPreference networkHostPreference_ = dxnet::ColorPreference::Random;
+    bool networkReady_ = false;
+    std::string networkSession_;
+    std::uint64_t networkSequence_ = 0;
+    PieceColor networkLocalColor_ = PieceColor::None;
+    PieceColor networkRemoteColor_ = PieceColor::None;
+    std::string networkRemoteName_ = "Network Opponent";
+    std::wstring networkStatusText_ = L"Network Play is idle.";
     std::string configuredWhiteName_;
     std::string configuredBlackName_;
     std::string automaticEngineWhiteName_;
