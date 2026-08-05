@@ -30055,6 +30055,32 @@ private:
         return PieceColor::None;
     }
 
+    bool PuzzleChessMoveIsImmediateMate(
+        const Board& state,
+        PieceColor turn,
+        const std::string& move,
+        Square enPassant) const
+    {
+        Board after = state;
+        Square afterEnPassant = enPassant;
+        ChesskitApplyUciMoveToBoard(after, move, afterEnPassant);
+        const PieceColor defender = Opponent(turn);
+        return IsKingInCheck(after, defender) &&
+            ChesskitLegalUciMovesFromBoard(after, defender, afterEnPassant).empty();
+    }
+
+    bool PuzzleChessMoveEndsGame(
+        const Board& state,
+        PieceColor turn,
+        const std::string& move,
+        Square enPassant) const
+    {
+        Board after = state;
+        Square afterEnPassant = enPassant;
+        ChesskitApplyUciMoveToBoard(after, move, afterEnPassant);
+        return ChesskitLegalUciMovesFromBoard(after, Opponent(turn), afterEnPassant).empty();
+    }
+
     bool BuildWildPuzzleCandidate(
         BoardVariant variant,
         int elo,
@@ -30277,6 +30303,21 @@ private:
             if (legal.empty())
                 continue;
 
+            // At master/GM puzzle ratings, an available mate in one is a
+            // premature ending rather than a puzzle of the requested length.
+            // Reject the whole position instead of allowing the solution builder
+            // to select that move from a random tactical board.
+            if (elo >= 2000)
+            {
+                const bool hasImmediateMate = std::any_of(
+                    legal.begin(), legal.end(),
+                    [&](const std::string& move) {
+                        return PuzzleChessMoveIsImmediateMate(state, turn, move, enPassant);
+                    });
+                if (hasImmediateMate)
+                    continue;
+            }
+
             int tacticalMoves = 0;
             for (const std::string& moveText : legal)
             {
@@ -30378,8 +30419,14 @@ private:
         std::vector<std::string> result;
         maxPly = std::max(1, maxPly);
         elo = ClampInt(elo, 400, 3200);
+        const PieceColor puzzlePlayer = turn;
+        const int requiredUserMoves = std::max(1, (maxPly + 1) / 2);
         const int lookaheadWeightPercent = ClampInt(
             35 + ((elo - 400) * 60) / 2800, 35, 95);
+
+        const Board lineStartBoard = state;
+        const PieceColor lineStartTurn = turn;
+        const Square lineStartEnPassant = enPassant;
 
         // First consume the one optional engine PV. Invalid or short output is not
         // a generation failure; the client finishes the line with its legal,
@@ -30404,6 +30451,17 @@ private:
                     break;
                 result.push_back(CheckersMoveToPdn(*found));
                 ApplyCheckersMoveToBoard(state, *found);
+
+                const bool lineEnded =
+                    GeneratePuzzleCheckersMoves(Opponent(turn), state, forceJump).empty();
+                if (lineEnded && static_cast<int>(result.size()) < maxPly)
+                {
+                    result.clear();
+                    state = lineStartBoard;
+                    turn = lineStartTurn;
+                    enPassant = lineStartEnPassant;
+                    break;
+                }
             }
             else
             {
@@ -30415,8 +30473,22 @@ private:
                     });
                 if (found == legal.end())
                     break;
-                result.push_back(*found);
-                ChesskitApplyUciMoveToBoard(state, *found, enPassant);
+                const std::string selected = *found;
+                const Board beforeMove = state;
+                const Square beforeEnPassant = enPassant;
+                result.push_back(selected);
+                ChesskitApplyUciMoveToBoard(state, selected, enPassant);
+
+                const bool lineEnded = PuzzleChessMoveEndsGame(
+                    beforeMove, turn, selected, beforeEnPassant);
+                if (lineEnded && static_cast<int>(result.size()) < maxPly)
+                {
+                    result.clear();
+                    state = lineStartBoard;
+                    turn = lineStartTurn;
+                    enPassant = lineStartEnPassant;
+                    break;
+                }
             }
             turn = Opponent(turn);
         }
@@ -30427,6 +30499,10 @@ private:
         // from producing identical-looking continuations.
         while (static_cast<int>(result.size()) < maxPly)
         {
+            const bool playerMove = turn == puzzlePlayer;
+            const bool finalPlayerMove = playerMove &&
+                static_cast<int>(result.size() / 2) + 1 >= requiredUserMoves;
+
             if (IsCheckersVariant(variant))
             {
                 const std::vector<CheckersMove> legal =
@@ -30455,6 +30531,8 @@ private:
 
                     const std::vector<CheckersMove> replies =
                         GeneratePuzzleCheckersMoves(Opponent(turn), after, forceJump);
+                    if (replies.empty() && !finalPlayerMove)
+                        continue;
                     if (replies.empty())
                     {
                         score += 20000LL;
@@ -30506,6 +30584,8 @@ private:
                     }
                 }
 
+                if (bestIndices.empty())
+                    break;
                 std::uniform_int_distribution<size_t> choose(0, bestIndices.size() - 1);
                 const CheckersMove& selected = legal[bestIndices[choose(rng)]];
                 result.push_back(CheckersMoveToPdn(selected));
@@ -30553,6 +30633,8 @@ private:
 
                     const std::vector<std::string> replies =
                         ChesskitLegalUciMovesFromBoard(after, Opponent(turn), afterEnPassant);
+                    if (replies.empty() && !finalPlayerMove)
+                        continue;
                     if (replies.empty())
                     {
                         score += givesCheck ? 30000LL : -500LL;
@@ -30649,9 +30731,12 @@ private:
             turn = Opponent(turn);
         }
 
-        // End after one of the user's moves. A one-ply puzzle is valid.
+        // End after one of the user's moves and never publish a shorter line
+        // than the Elo-derived target.
         if (!result.empty() && (result.size() % 2) == 0)
             result.pop_back();
+        if (static_cast<int>((result.size() + 1) / 2) < requiredUserMoves)
+            result.clear();
         return result;
     }
 
@@ -30684,15 +30769,51 @@ private:
             return reply.release();
         }
 
+        const int maxPly = std::max(1, reply->requestedUserMoves * 2 - 1);
         Board candidate{};
         PieceColor turn = PieceColor::White;
         Square enPassant{};
         int halfmove = 0;
         int fullmove = 1;
-        if (!BuildWildPuzzleCandidate(variant, elo, rng, forceJump, majority,
-            candidate, turn, enPassant, halfmove, fullmove))
+        std::vector<std::string> fallbackSolution;
+        int candidateAttempts = 0;
+        bool candidateReady = false;
+        const int candidateAttemptLimit = elo >= 2400 ? 16 : 8;
+        for (int attempt = 1; attempt <= candidateAttemptLimit; ++attempt)
         {
-            reply->error = L"The client could not construct a legal wild position.";
+            if (closing_.load() ||
+                token != puzzleGenerationToken_.load(std::memory_order_acquire))
+            {
+                reply->error = L"Puzzle generation was cancelled.";
+                return reply.release();
+            }
+
+            if (!BuildWildPuzzleCandidate(variant, elo, rng, forceJump, majority,
+                candidate, turn, enPassant, halfmove, fullmove))
+            {
+                continue;
+            }
+
+            // Validate the requested length before spending the one optional
+            // engine search. The fallback line is also retained in case the
+            // engine PV ends in a premature mate or stalemate.
+            std::mt19937 validationRng = rng;
+            std::vector<std::string> validatedLine = BuildPuzzleSolutionLine(
+                candidate, turn, enPassant, variant, {}, maxPly, elo,
+                forceJump, validationRng);
+            if (static_cast<int>(validatedLine.size()) < maxPly)
+                continue;
+
+            rng = validationRng;
+            fallbackSolution = std::move(validatedLine);
+            candidateAttempts = attempt;
+            candidateReady = true;
+            break;
+        }
+
+        if (!candidateReady)
+        {
+            reply->error = L"The client could not construct a wild position with the requested puzzle length.";
             return reply.release();
         }
 
@@ -30723,13 +30844,14 @@ private:
             }
         }
 
-        const int maxPly = std::max(1, reply->requestedUserMoves * 2 - 1);
         std::vector<std::string> line = BuildPuzzleSolutionLine(
             candidate, turn, enPassant, variant, topPv, maxPly, elo,
             forceJump, rng);
-        if (line.empty())
+        if (static_cast<int>(line.size()) < maxPly)
+            line = std::move(fallbackSolution);
+        if (static_cast<int>(line.size()) < maxPly)
         {
-            reply->error = L"The generated position had no playable solution move.";
+            reply->error = L"The generated position had no solution of the requested length.";
             return reply.release();
         }
 
@@ -30740,7 +30862,7 @@ private:
         reply->enPassant = enPassant;
         reply->halfmove = halfmove;
         reply->fullmove = fullmove;
-        reply->attempts = 1;
+        reply->attempts = candidateAttempts;
         reply->engineEvaluated = engineEvaluated;
         reply->solutionMoves = std::move(line);
         reply->requestedUserMoves =
@@ -43550,5 +43672,3 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd)
 
     return app.Run();
 }
-
-
